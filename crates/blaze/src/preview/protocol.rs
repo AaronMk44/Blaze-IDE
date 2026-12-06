@@ -3,7 +3,7 @@
 //! Each message is one line of JSON, `{"msg": .., "bytes": n}`, followed by n raw bytes
 //! (the pixels of a `Reply::Pixels`; zero for everything else).
 
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
