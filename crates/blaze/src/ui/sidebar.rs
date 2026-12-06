@@ -10,6 +10,7 @@ use egui::{
 
 use crate::app::{Action, App};
 use crate::config::Project;
+use crate::memory::format_memory;
 use crate::model::{LiveRef, Row, When, session_rows};
 use crate::project_info::display_path;
 use crate::theme::*;
@@ -72,6 +73,12 @@ fn totals(app: &App, ui: &mut Ui) {
                 if waiting > 0 {
                     ui.label(small(" · ".to_owned(), TEXT_FAINT));
                     ui.label(small(format!("{waiting} needs you"), NEEDS_YOU));
+                }
+                if let Some(bytes) = app.memory.bytes() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(small(format_memory(bytes), TEXT_FAINT))
+                            .on_hover_text("Memory Blaze itself uses (not counting claude)");
+                    });
                 }
             });
         });

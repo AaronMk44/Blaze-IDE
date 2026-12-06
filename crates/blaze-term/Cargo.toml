@@ -11,5 +11,8 @@ egui.workspace = true
 alacritty_terminal.workspace = true
 log.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
 eframe.workspace = true

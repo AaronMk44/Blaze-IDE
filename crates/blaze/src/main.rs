@@ -8,6 +8,7 @@ mod config;
 mod files;
 mod launch;
 mod logo;
+mod memory;
 mod model;
 mod project_info;
 mod shortcuts;
@@ -25,6 +26,10 @@ use std::sync::Arc;
 
 fn main() -> eframe::Result {
     forget_parent_claude();
+    // Killing Blaze must not leave `claude` processes behind.
+    if let Err(e) = blaze_term::end_children_with_this_process() {
+        log::warn!("programs started by Blaze may outlive it: {e}");
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Blaze")

@@ -13,11 +13,13 @@ pub mod colors;
 pub mod command;
 pub mod fonts;
 pub mod input;
+mod job;
 mod terminal;
 mod view;
 
 pub use colors::Palette;
 pub use fonts::{FontBytes, TermFont};
+pub use job::end_children_with_this_process;
 pub use terminal::{GridSize, Terminal, TerminalOptions};
 pub use view::TerminalView;
 

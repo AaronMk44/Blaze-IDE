@@ -217,6 +217,7 @@ dependencies = [
  "egui",
  "egui_dock",
  "ignore",
+ "libc",
  "log",
  "notify",
  "pollster",
@@ -227,6 +228,7 @@ dependencies = [
  "toml",
  "two-face",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -246,6 +248,7 @@ dependencies = [
  "eframe",
  "egui",
  "log",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

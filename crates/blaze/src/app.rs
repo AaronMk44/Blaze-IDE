@@ -12,6 +12,7 @@ use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 use crate::config::{self, Config, Project};
 use crate::files::project::ProjectFiles;
 use crate::launch::{Launch, LaunchMode, find_claude};
+use crate::memory::MemoryMeter;
 use crate::project_info;
 use crate::shortcuts::{self, Shortcut};
 use crate::status;
@@ -184,6 +185,7 @@ pub struct App {
     watching: Vec<PathBuf>,
     /// The "needs you" count in the window title.
     titled_waiting: usize,
+    pub memory: MemoryMeter,
     writer: ConfigWriter,
     worker: SessionWorker,
     files_worker: FilesWorker,
@@ -232,6 +234,7 @@ impl App {
             quick_open: None,
             watching: Vec::new(),
             titled_waiting: 0,
+            memory: MemoryMeter::spawn(ctx.clone()),
             writer: ConfigWriter::spawn(cfg_path),
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
             files_worker: files_worker::spawn(ctx.clone()),
@@ -945,7 +948,16 @@ fn reveal(path: &Path) {
     let program = "open";
     #[cfg(all(unix, not(target_os = "macos")))]
     let program = "xdg-open";
-    if let Err(e) = std::process::Command::new(program).arg(path).spawn() {
+    let mut command = std::process::Command::new(program);
+    command.arg(path);
+    #[cfg(windows)]
+    {
+        // Let the window outlive Blaze (see `blaze_term::end_children_with_this_process`).
+        use std::os::windows::process::CommandExt;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
+    }
+    if let Err(e) = command.spawn() {
         log::warn!("couldn't open {}: {e}", path.display());
     }
 }
