@@ -66,7 +66,10 @@ pub fn started(then: NaiveDateTime) -> String {
 
 /// Seconds since `t` (0 if `t` is in the future).
 pub fn secs_since(t: SystemTime) -> u64 {
-    SystemTime::now().duration_since(t).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(t)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// `t` in local time.
@@ -84,7 +87,10 @@ mod tests {
     const DAY: u64 = 86_400;
 
     fn at(y: i32, m: u32, d: u32, h: u32, min: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, min, 0).unwrap()
+        NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(h, min, 0)
+            .unwrap()
     }
 
     #[test]
@@ -143,7 +149,10 @@ mod tests {
 
     #[test]
     fn yesterday_just_after_midnight() {
-        assert_eq!(session_when(at(2026, 12, 5, 23, 59), at(2026, 12, 6, 0, 1)), "yesterday");
+        assert_eq!(
+            session_when(at(2026, 12, 5, 23, 59), at(2026, 12, 6, 0, 1)),
+            "yesterday"
+        );
     }
 
     #[test]

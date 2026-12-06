@@ -24,7 +24,11 @@ pub enum Cmd {
 
 #[derive(Debug)]
 pub enum Event {
-    Sessions { project: PathBuf, sessions: Vec<SessionMeta>, branch: Option<String> },
+    Sessions {
+        project: PathBuf,
+        sessions: Vec<SessionMeta>,
+        branch: Option<String>,
+    },
     History(Vec<HistoryFolder>),
     Detected(Detection),
 }
@@ -68,7 +72,10 @@ pub fn spawn(ctx: egui::Context, projects_dir: Option<PathBuf>) -> SessionWorker
         .name("blaze-sessions".into())
         .spawn(move || Worker::new(ctx, projects_dir, event_tx).run(cmd_rx, watcher_tx))
         .expect("start the sessions thread");
-    SessionWorker { tx: cmd_tx, rx: event_rx }
+    SessionWorker {
+        tx: cmd_tx,
+        rx: event_rx,
+    }
 }
 
 /// After a change, wait this long for the burst of writes to settle before re-listing.
@@ -90,12 +97,23 @@ struct Worker {
 impl Worker {
     fn new(ctx: egui::Context, root: Option<PathBuf>, tx: Sender<Event>) -> Self {
         let index = root.as_ref().map(SessionIndex::new);
-        Self { ctx, root, index, tx, tracked: Vec::new(), sent: HashMap::new(), history_open: false }
+        Self {
+            ctx,
+            root,
+            index,
+            tx,
+            tracked: Vec::new(),
+            sent: HashMap::new(),
+            history_open: false,
+        }
     }
 
     fn run(mut self, rx: Receiver<Cmd>, watcher_tx: Sender<Cmd>) {
         // Kept alive for as long as the thread runs.
-        let _watcher = self.root.as_deref().and_then(|root| watch(root, watcher_tx));
+        let _watcher = self
+            .root
+            .as_deref()
+            .and_then(|root| watch(root, watcher_tx));
         let mut dirty_since: Option<Instant> = None;
         let mut last_refresh = Instant::now();
         loop {
@@ -144,7 +162,11 @@ impl Worker {
     /// Re-list every tracked project; send the ones that changed.
     fn refresh(&mut self) {
         for project in self.tracked.clone() {
-            let sessions = self.index.as_mut().map(|i| i.list_sessions(&project)).unwrap_or_default();
+            let sessions = self
+                .index
+                .as_mut()
+                .map(|i| i.list_sessions(&project))
+                .unwrap_or_default();
             let branch = project_info::git_branch(&project);
             let now = (sessions, branch);
             if self.sent.get(&project) != Some(&now) {
@@ -159,21 +181,32 @@ impl Worker {
     }
 
     fn send_history(&mut self) {
-        let history = self.index.as_mut().map(|i| i.list_projects_with_history()).unwrap_or_default();
+        let history = self
+            .index
+            .as_mut()
+            .map(|i| i.list_projects_with_history())
+            .unwrap_or_default();
         self.send(Event::History(history));
     }
 
     fn detect(&mut self, input: &str) -> Detection {
         let home = dirs::home_dir();
         // Relative paths are taken from the home folder: a GUI app has no useful cwd.
-        let base = home.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        let base = home
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
         let result = match project_info::expand_input(input, home.as_deref(), &base) {
             None => Detected::Empty,
             Some(p) if !p.exists() => Detected::Missing,
             Some(p) if !p.is_dir() => Detected::NotAFolder,
             Some(p) => {
                 let path = project_info::canonical(&p).unwrap_or(p);
-                let sessions = self.index.as_mut().map(|i| i.list_sessions(&path)).unwrap_or_default();
+                let sessions = self
+                    .index
+                    .as_mut()
+                    .map(|i| i.list_sessions(&path))
+                    .unwrap_or_default();
                 Detected::Folder(FolderInfo {
                     sessions: sessions.len(),
                     last_activity: sessions.first().map(|s| s.last_activity),
@@ -183,7 +216,10 @@ impl Worker {
                 })
             }
         };
-        Detection { input: input.to_owned(), result }
+        Detection {
+            input: input.to_owned(),
+            result,
+        }
     }
 }
 
@@ -207,7 +243,8 @@ fn watch(root: &Path, tx: Sender<Cmd>) -> Option<notify::RecommendedWatcher> {
 }
 
 fn is_session_file(root: &Path, path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "jsonl") && path.parent().and_then(Path::parent) == Some(root)
+    path.extension().is_some_and(|e| e == "jsonl")
+        && path.parent().and_then(Path::parent) == Some(root)
 }
 
 #[cfg(test)]
@@ -236,7 +273,9 @@ mod tests {
     fn next_sessions(w: &SessionWorker) -> (PathBuf, Vec<SessionMeta>) {
         loop {
             match w.rx.recv_timeout(WAIT).expect("an event") {
-                Event::Sessions { project, sessions, .. } => return (project, sessions),
+                Event::Sessions {
+                    project, sessions, ..
+                } => return (project, sessions),
                 _ => continue,
             }
         }
@@ -302,7 +341,9 @@ mod tests {
         w.tx.send(Cmd::Detect(input.clone())).unwrap();
         let d = next_detection(&w);
         assert_eq!(d.input, input);
-        let Detected::Folder(info) = d.result else { panic!("{:?}", d.result) };
+        let Detected::Folder(info) = d.result else {
+            panic!("{:?}", d.result)
+        };
         assert_eq!(info.path, app);
         assert_eq!(info.sessions, 1);
         assert!(info.last_activity.is_some());
@@ -318,7 +359,10 @@ mod tests {
         let w = spawn(egui::Context::default(), Some(t.path().join("projects")));
         let cases = [
             ("   ".to_owned(), Detected::Empty),
-            (t.path().join("nope").to_string_lossy().into_owned(), Detected::Missing),
+            (
+                t.path().join("nope").to_string_lossy().into_owned(),
+                Detected::Missing,
+            ),
             (file.to_string_lossy().into_owned(), Detected::NotAFolder),
         ];
         for (input, want) in cases {

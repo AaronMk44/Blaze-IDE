@@ -40,7 +40,10 @@ impl ConfigWriter {
                 }
             })
             .ok();
-        Self { tx: Some(tx), thread }
+        Self {
+            tx: Some(tx),
+            thread,
+        }
     }
 
     pub fn save(&self, config: &Config) {

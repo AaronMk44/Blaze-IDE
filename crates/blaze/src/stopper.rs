@@ -25,7 +25,12 @@ pub struct Stopper {
 
 impl Stopper {
     pub fn new(now: Instant) -> Self {
-        Self { begun: now, ctrl_c_sent: 0, last_ctrl_c: now, done: false }
+        Self {
+            begun: now,
+            ctrl_c_sent: 0,
+            last_ctrl_c: now,
+            done: false,
+        }
     }
 
     /// What to do now. Call every frame while stopping.

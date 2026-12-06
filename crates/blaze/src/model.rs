@@ -91,7 +91,12 @@ pub fn session_rows(
         })
         .collect();
 
-    let newest_first = |a: &Row, b: &Row| b.when.time().cmp(&a.when.time()).then_with(|| a.id.cmp(&b.id));
+    let newest_first = |a: &Row, b: &Row| {
+        b.when
+            .time()
+            .cmp(&a.when.time())
+            .then_with(|| a.id.cmp(&b.id))
+    };
     running.sort_by(newest_first);
     earlier.sort_by(newest_first);
     Rows { running, earlier }
@@ -135,7 +140,11 @@ mod tests {
 
     #[test]
     fn earlier_is_newest_activity_first() {
-        let s = [meta("a", "A", "a", 30), meta("b", "B", "b", 5), meta("c", "C", "c", 60)];
+        let s = [
+            meta("a", "A", "a", 30),
+            meta("b", "B", "b", 5),
+            meta("c", "C", "c", 60),
+        ];
         let rows = session_rows(&s, &[], "", None);
         assert!(rows.running.is_empty());
         assert_eq!(ids(&rows.earlier), ["b", "a", "c"]);
@@ -145,9 +154,17 @@ mod tests {
 
     #[test]
     fn running_sessions_move_to_running_with_preview_and_start_time() {
-        let s = [meta("a", "Fix retries", "retries hammer the provider", 1), meta("b", "B", "b", 5)];
+        let s = [
+            meta("a", "Fix retries", "retries hammer the provider", 1),
+            meta("b", "B", "b", 5),
+        ];
         let started = ago(10);
-        let live = [LiveRef { id: "a", running: true, started, title: "ignored" }];
+        let live = [LiveRef {
+            id: "a",
+            running: true,
+            started,
+            title: "ignored",
+        }];
         let rows = session_rows(&s, &live, "", None);
         assert_eq!(ids(&rows.running), ["a"]);
         assert_eq!(ids(&rows.earlier), ["b"]);
@@ -160,7 +177,12 @@ mod tests {
 
     #[test]
     fn new_session_without_a_file_gets_a_placeholder_row() {
-        let live = [LiveRef { id: "n", running: true, started: ago(0), title: "New session" }];
+        let live = [LiveRef {
+            id: "n",
+            running: true,
+            started: ago(0),
+            title: "New session",
+        }];
         let rows = session_rows(&[], &live, "", Some("dev"));
         assert_eq!(rows.running[0].title, "New session");
         assert_eq!(rows.running[0].branch.as_deref(), Some("dev"));
@@ -171,8 +193,18 @@ mod tests {
     fn ended_terminals_fall_back_to_their_file_or_disappear() {
         let s = [meta("a", "A", "a", 1)];
         let live = [
-            LiveRef { id: "a", running: false, started: ago(5), title: "x" },
-            LiveRef { id: "gone", running: false, started: ago(5), title: "New session" },
+            LiveRef {
+                id: "a",
+                running: false,
+                started: ago(5),
+                title: "x",
+            },
+            LiveRef {
+                id: "gone",
+                running: false,
+                started: ago(5),
+                title: "New session",
+            },
         ];
         let rows = session_rows(&s, &live, "", None);
         assert!(rows.running.is_empty());
@@ -183,8 +215,18 @@ mod tests {
     #[test]
     fn running_is_newest_start_first() {
         let live = [
-            LiveRef { id: "old", running: true, started: ago(30), title: "Old" },
-            LiveRef { id: "new", running: true, started: ago(1), title: "New" },
+            LiveRef {
+                id: "old",
+                running: true,
+                started: ago(30),
+                title: "Old",
+            },
+            LiveRef {
+                id: "new",
+                running: true,
+                started: ago(1),
+                title: "New",
+            },
         ];
         let rows = session_rows(&[], &live, "", None);
         assert_eq!(ids(&rows.running), ["new", "old"]);
@@ -192,10 +234,23 @@ mod tests {
 
     #[test]
     fn search_filters_both_groups() {
-        let s = [meta("a", "Migrate to sqlx", "move db layer", 1), meta("b", "Write tests", "refunds", 2)];
+        let s = [
+            meta("a", "Migrate to sqlx", "move db layer", 1),
+            meta("b", "Write tests", "refunds", 2),
+        ];
         let live = [
-            LiveRef { id: "a", running: true, started: ago(1), title: "" },
-            LiveRef { id: "n", running: true, started: ago(0), title: "New session" },
+            LiveRef {
+                id: "a",
+                running: true,
+                started: ago(1),
+                title: "",
+            },
+            LiveRef {
+                id: "n",
+                running: true,
+                started: ago(0),
+                title: "New session",
+            },
         ];
         let rows = session_rows(&s, &live, "SQLX", None);
         assert_eq!(ids(&rows.running), ["a"]);

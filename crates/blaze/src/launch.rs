@@ -32,16 +32,28 @@ pub struct Launch {
 
 impl Launch {
     pub fn new_session() -> Self {
-        Self { mode: LaunchMode::New, id: new_id(), source: None }
+        Self {
+            mode: LaunchMode::New,
+            id: new_id(),
+            source: None,
+        }
     }
 
     pub fn resume(id: &str) -> Self {
-        Self { mode: LaunchMode::Resume, id: id.to_owned(), source: Some(id.to_owned()) }
+        Self {
+            mode: LaunchMode::Resume,
+            id: id.to_owned(),
+            source: Some(id.to_owned()),
+        }
     }
 
     /// A copy of `source` under a new id.
     pub fn fork(source: &str) -> Self {
-        Self { mode: LaunchMode::Fork, id: new_id(), source: Some(source.to_owned()) }
+        Self {
+            mode: LaunchMode::Fork,
+            id: new_id(),
+            source: Some(source.to_owned()),
+        }
     }
 
     /// Arguments for `claude`.
@@ -50,7 +62,13 @@ impl Launch {
         let args: Vec<&str> = match self.mode {
             LaunchMode::New => vec!["--session-id", &self.id],
             LaunchMode::Resume => vec!["--resume", &self.id],
-            LaunchMode::Fork => vec!["--resume", &source, "--fork-session", "--session-id", &self.id],
+            LaunchMode::Fork => vec![
+                "--resume",
+                &source,
+                "--fork-session",
+                "--session-id",
+                &self.id,
+            ],
         };
         args.into_iter().map(str::to_owned).collect()
     }
@@ -105,7 +123,16 @@ mod tests {
         let l = Launch::fork(SRC);
         assert_ne!(l.id, SRC);
         assert_eq!(l.source.as_deref(), Some(SRC));
-        assert_eq!(l.args(), ["--resume", SRC, "--fork-session", "--session-id", l.id.as_str()]);
+        assert_eq!(
+            l.args(),
+            [
+                "--resume",
+                SRC,
+                "--fork-session",
+                "--session-id",
+                l.id.as_str()
+            ]
+        );
     }
 
     #[test]
