@@ -414,6 +414,7 @@ fn code_view(ui: &mut Ui, path: &Path, file: Option<&OpenFile>, font: &TermFont)
         }
         Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
         Some(Content::Preview { .. }) => note(ui, "Loading preview…"),
+        Some(Content::Table { text, .. }) => text_view(ui, path, text, file.spans.as_deref(), font),
         Some(Content::Text(text)) => text_view(ui, path, text, file.spans.as_deref(), font),
     }
 }

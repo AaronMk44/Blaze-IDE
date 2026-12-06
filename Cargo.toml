@@ -43,6 +43,9 @@ two-face = { version = "0.5", default-features = false, features = ["syntect-fan
 windows-sys = "0.61"
 libc = "0.2"
 
+# File previews
+csv = "1.4"
+
 [profile.dev.package."*"]
 # Dependencies (egui, the VT parser) are slow unoptimized; keep our own code fast to rebuild.
 opt-level = 2

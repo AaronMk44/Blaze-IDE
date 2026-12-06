@@ -34,8 +34,14 @@ mod tests {
 
     #[test]
     fn preview_kinds_come_from_the_extension() {
-        for name in ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.bmp", "g.ico"] {
-            assert_eq!(preview_kind(Path::new(name)), Some(PreviewKind::Image), "{name}");
+        for name in [
+            "a.png", "b.JPG", "c.jpeg", "d.gif", "e.webp", "f.bmp", "g.ico",
+        ] {
+            assert_eq!(
+                preview_kind(Path::new(name)),
+                Some(PreviewKind::Image),
+                "{name}"
+            );
         }
         assert_eq!(preview_kind(Path::new("logo.SVG")), Some(PreviewKind::Svg));
         assert_eq!(preview_kind(Path::new("r.pdf")), Some(PreviewKind::Pdf));

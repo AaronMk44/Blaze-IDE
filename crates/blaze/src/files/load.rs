@@ -4,6 +4,7 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 
+use super::table::{Table, separator};
 use crate::preview::{PreviewKind, preview_kind};
 
 /// Bigger files are shown without colors.
@@ -23,6 +24,11 @@ pub enum Content {
         size: u64,
         source: Option<TextFile>,
     },
+    /// A CSV or TSV file: the table, and its text for the "Text" view.
+    Table {
+        table: Table,
+        text: TextFile,
+    },
     Binary {
         size: u64,
     },
@@ -39,6 +45,7 @@ impl Content {
         match self {
             Content::Text(file) => Some(file),
             Content::Preview { source, .. } => source.as_ref(),
+            Content::Table { text, .. } => Some(text),
             _ => None,
         }
     }
@@ -121,7 +128,14 @@ fn load_text(path: &Path, limits: &Limits) -> Content {
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
     let mut file = text_file(raw);
     file.highlight = bytes.len() as u64 <= limits.highlight;
-    Content::Text(file)
+    let first_line = raw.lines().next().unwrap_or("");
+    match separator(path, first_line) {
+        Some(sep) => Content::Table {
+            table: Table::parse(raw, sep),
+            text: file,
+        },
+        None => Content::Text(file),
+    }
 }
 
 fn text_file(raw: &str) -> TextFile {
@@ -229,6 +243,27 @@ mod tests {
     fn longest_counts_characters_not_bytes() {
         let t = TempDir::new("load-chars");
         assert_eq!(text(&t, "u.txt", "héllo\nab".as_bytes()).longest, 5);
+    }
+
+    #[test]
+    fn csv_files_load_as_a_table_and_text() {
+        let t = TempDir::new("load-csv");
+        let path = t.path().join("people.csv");
+        fs::write(&path, "name,age\nAda,36\nLin,29\n").unwrap();
+        let content = load(&path);
+        match &content {
+            Content::Table { table, .. } => assert_eq!(table.rows(), 3),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(content.text().expect("csv text").lines.len(), 3);
+    }
+
+    #[test]
+    fn a_csv_with_nul_bytes_stays_binary() {
+        let t = TempDir::new("load-csv-bin");
+        let path = t.path().join("odd.csv");
+        fs::write(&path, b"a,b\n\0\0").unwrap();
+        assert_eq!(load(&path), Content::Binary { size: 6 });
     }
 
     #[test]

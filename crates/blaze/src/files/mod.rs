@@ -8,4 +8,5 @@ pub mod ignore_rules;
 pub mod listing;
 pub mod load;
 pub mod project;
+pub mod table;
 pub mod tree;
