@@ -2,6 +2,7 @@
 
 pub mod bar;
 pub mod image;
+pub mod pdf;
 pub mod zoom;
 
 use std::path::Path;
@@ -30,14 +31,19 @@ pub fn show(
         PreviewKind::Image | PreviewKind::Svg => {
             image::show(ui, path, file, kind, size, wants, font)
         }
-        PreviewKind::Pdf | PreviewKind::Word | PreviewKind::Slides => {
-            waiting(ui, path, file, kind, wants)
-        }
+        PreviewKind::Pdf => pdf::show(ui, path, file, wants, font),
+        PreviewKind::Word | PreviewKind::Slides => waiting(ui, path, file, kind, wants),
     }
 }
 
 /// Asks for the file's info and says "Loading preview…" (or why it failed).
-fn waiting(ui: &mut Ui, path: &Path, file: &mut OpenFile, kind: PreviewKind, wants: &mut Vec<Want>) {
+fn waiting(
+    ui: &mut Ui,
+    path: &Path,
+    file: &mut OpenFile,
+    kind: PreviewKind,
+    wants: &mut Vec<Want>,
+) {
     let version = file.version;
     let state = &mut file.preview;
     state.seen(Instant::now());

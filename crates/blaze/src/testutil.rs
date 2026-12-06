@@ -44,10 +44,8 @@ pub fn in_process_helper() -> (
         let (blaze_reads, helper_writes) = std::io::pipe()?;
         let flag = flag.clone();
         std::thread::spawn(move || {
-            let _ = crate::preview::helper::serve(
-                std::io::BufReader::new(helper_reads),
-                helper_writes,
-            );
+            let _ =
+                crate::preview::helper::serve(std::io::BufReader::new(helper_reads), helper_writes);
             flag.store(true, Ordering::SeqCst);
         });
         Ok(crate::workers::preview::HelperProcess {

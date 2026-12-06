@@ -5,8 +5,7 @@ use std::sync::Arc;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
     Button, Color32, CornerRadius, FontId, Galley, Label, Margin, Painter, Pos2, Rect, Response,
-    RichText,
-    Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
+    RichText, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
 
 use crate::theme::*;

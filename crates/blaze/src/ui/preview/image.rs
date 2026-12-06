@@ -1,6 +1,5 @@
 //! Images and SVG: the picture at fit or zoomed, on a checkerboard, with a bar.
 
-
 use std::path::Path;
 use std::time::Instant;
 
@@ -57,11 +56,14 @@ pub fn show(
     if let Some(message) = state.failed(version) {
         return note(ui, message);
     }
-    let Some((info_version, Info::Image {
-        width,
-        height,
-        format,
-    })) = &state.info
+    let Some((
+        info_version,
+        Info::Image {
+            width,
+            height,
+            format,
+        },
+    )) = &state.info
     else {
         return note(ui, "Loading preview…");
     };
@@ -77,8 +79,14 @@ pub fn show(
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     let ppp = ui.ctx().pixels_per_point();
     let image_px = vec2(width as f32, height as f32);
-    let view = vec2(ui.available_width(), (ui.available_height() - BAR_HEIGHT).max(1.0));
-    let zoom = state.view.zoom.unwrap_or_else(|| fit_zoom(image_px, view, ppp));
+    let view = vec2(
+        ui.available_width(),
+        (ui.available_height() - BAR_HEIGHT).max(1.0),
+    );
+    let zoom = state
+        .view
+        .zoom
+        .unwrap_or_else(|| fit_zoom(image_px, view, ppp));
 
     // Ask for a picture drawn at the size it is shown (in steps), once the info is current.
     let long_px = image_px.max_elem() * zoom;
@@ -99,26 +107,30 @@ pub fn show(
 
     let mut zoom_to = None;
     let mut tab = usize::from(!picture_shown);
-    bar(ui, &image_bar_text(width, height, &format, size, zoom), |ui| {
-        if source.is_some() {
-            switch(ui, &["Picture", "Source"], &mut tab);
-            ui.add_space(8.0);
-        }
-        if tab == 0 {
-            if bar_button(ui, "+", "Zoom in") {
-                zoom_to = Some(ZoomTo::Zoom(zoom_by(zoom, 1.0), None));
+    bar(
+        ui,
+        &image_bar_text(width, height, &format, size, zoom),
+        |ui| {
+            if source.is_some() {
+                switch(ui, &["Picture", "Source"], &mut tab);
+                ui.add_space(8.0);
             }
-            if bar_button(ui, "−", "Zoom out") {
-                zoom_to = Some(ZoomTo::Zoom(zoom_by(zoom, -1.0), None));
+            if tab == 0 {
+                if bar_button(ui, "+", "Zoom in") {
+                    zoom_to = Some(ZoomTo::Zoom(zoom_by(zoom, 1.0), None));
+                }
+                if bar_button(ui, "−", "Zoom out") {
+                    zoom_to = Some(ZoomTo::Zoom(zoom_by(zoom, -1.0), None));
+                }
+                if bar_button(ui, "1:1", "Show real pixels") {
+                    zoom_to = Some(ZoomTo::Zoom(1.0, None));
+                }
+                if bar_button(ui, "Fit", "Fit to the tab") {
+                    zoom_to = Some(ZoomTo::Fit);
+                }
             }
-            if bar_button(ui, "1:1", "Show real pixels") {
-                zoom_to = Some(ZoomTo::Zoom(1.0, None));
-            }
-            if bar_button(ui, "Fit", "Fit to the tab") {
-                zoom_to = Some(ZoomTo::Fit);
-            }
-        }
-    });
+        },
+    );
     state.view.show_source = tab == 1;
     if state.view.show_source
         && let Some(text) = source
@@ -141,7 +153,11 @@ pub fn show(
         // On whole pixels, so 1:1 is sharp.
         let min = ((rect.center() - size_pt / 2.0) * ppp).round() / ppp;
         let image_rect = Rect::from_min_size(min, size_pt);
-        checkerboard(ui.painter(), image_rect.intersect(ui.clip_rect()), image_rect.min);
+        checkerboard(
+            ui.painter(),
+            image_rect.intersect(ui.clip_rect()),
+            image_rect.min,
+        );
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         ui.painter()
             .image(texture, image_rect, whole, Color32::WHITE);

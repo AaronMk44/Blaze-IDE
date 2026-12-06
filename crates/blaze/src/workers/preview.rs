@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::preview::PreviewKind;
@@ -485,7 +485,9 @@ mod tests {
             job: Job::Inspect,
         }]);
         match next_event(&worker).result {
-            Ok(Done::Info(Info::Image { width, height, .. })) => assert_eq!((width, height), (8, 4)),
+            Ok(Done::Info(Info::Image { width, height, .. })) => {
+                assert_eq!((width, height), (8, 4))
+            }
             Ok(_) => panic!("not image info"),
             Err(e) => panic!("{e}"),
         }

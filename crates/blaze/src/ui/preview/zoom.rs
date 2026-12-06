@@ -1,7 +1,6 @@
 //! Zoom math for pictures. Zoom 1.0 means one image pixel per physical screen pixel, so
 //! "1:1" shows the real pixels.
 
-
 use egui::Vec2;
 
 pub const MIN_ZOOM: f32 = 0.05;
@@ -15,8 +14,8 @@ pub fn fit_zoom(image_px: Vec2, area_pt: Vec2, pixels_per_point: f32) -> f32 {
     if image_px.x <= 0.0 || image_px.y <= 0.0 {
         return 1.0;
     }
-    let fit = (area_pt.x * pixels_per_point / image_px.x)
-        .min(area_pt.y * pixels_per_point / image_px.y);
+    let fit =
+        (area_pt.x * pixels_per_point / image_px.x).min(area_pt.y * pixels_per_point / image_px.y);
     if fit.is_finite() && fit > 0.0 {
         fit.min(1.0)
     } else {

@@ -1,8 +1,7 @@
 //! The thin bar above a preview: what the file is on the left, buttons on the right.
 
-
 use egui::{
-    Align, Button, Color32, CornerRadius, FontId, Label, Layout, RichText, Sense, Stroke, Ui,
+    Align, Button, Color32, CornerRadius, FontId, Label, Layout, Rect, RichText, Sense, Stroke, Ui,
     UiBuilder, vec2,
 };
 
@@ -16,9 +15,18 @@ pub const BAR_HEIGHT: f32 = 32.0;
 /// lays out from right to left, so add the rightmost widget first.
 pub fn bar(ui: &mut Ui, left: &str, right: impl FnOnce(&mut Ui)) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::hover());
+    bar_in(ui, rect, left, right);
+}
+
+/// The bar, drawn in a place set aside earlier (for text known only after the content).
+pub fn bar_in(ui: &mut Ui, rect: Rect, left: &str, right: impl FnOnce(&mut Ui)) {
     let painter = ui.painter();
     painter.rect_filled(rect, 0, BG_PANEL_ALT);
-    painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER));
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, BORDER),
+    );
     let inner = rect.shrink2(vec2(12.0, 0.0));
     let mut ui = ui.new_child(
         UiBuilder::new()
@@ -42,11 +50,15 @@ pub fn bar(ui: &mut Ui, left: &str, right: impl FnOnce(&mut Ui)) {
 /// A small button for the bar.
 pub fn bar_button(ui: &mut Ui, text: &str, hint: &str) -> bool {
     ui.add(
-        Button::new(RichText::new(text).font(FontId::proportional(SMALL_SIZE)).color(TEXT))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(vec2(26.0, 20.0)),
+        Button::new(
+            RichText::new(text)
+                .font(FontId::proportional(SMALL_SIZE))
+                .color(TEXT),
+        )
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(4))
+        .min_size(vec2(26.0, 20.0)),
     )
     .on_hover_text(hint)
     .clicked()
@@ -69,7 +81,11 @@ pub fn switch(ui: &mut Ui, options: &[&str], selected: &mut usize) -> bool {
                     .font(FontId::proportional(SMALL_SIZE))
                     .color(if on { TEXT } else { TEXT_MUTED }),
             )
-            .fill(if on { BG_SELECTED } else { Color32::TRANSPARENT })
+            .fill(if on {
+                BG_SELECTED
+            } else {
+                Color32::TRANSPARENT
+            })
             .stroke(Stroke::new(1.0, BORDER))
             .corner_radius(CornerRadius::ZERO)
             .min_size(vec2(0.0, 20.0));

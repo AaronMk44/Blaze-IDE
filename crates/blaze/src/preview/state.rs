@@ -125,7 +125,11 @@ impl PreviewState {
         if self.failed(version).is_some() {
             return false;
         }
-        if self.shot_errors.get(shot).is_some_and(|(v, _)| *v == version) {
+        if self
+            .shot_errors
+            .get(shot)
+            .is_some_and(|(v, _)| *v == version)
+        {
             return false;
         }
         !self
@@ -194,7 +198,11 @@ mod tests {
         let mut s = PreviewState::default();
         s.received(&want(1, DRAW), picture());
         assert!(s.needs(2, &Shot::Whole, &DRAW));
-        assert_eq!(s.pictures[&Shot::Whole].version, 1, "the old picture stays meanwhile");
+        assert_eq!(
+            s.pictures[&Shot::Whole].version,
+            1,
+            "the old picture stays meanwhile"
+        );
         s.received(&want(2, DRAW), picture());
         assert_eq!(s.pictures[&Shot::Whole].version, 2);
         assert!(!s.needs(2, &Shot::Whole, &DRAW));
@@ -260,7 +268,10 @@ mod tests {
         assert!(s.drop_if_hidden(t0 + Duration::from_secs(31)));
         assert!(s.pictures.is_empty());
         assert!(s.info.is_some());
-        assert!(!s.drop_if_hidden(t0 + Duration::from_secs(40)), "nothing left to drop");
+        assert!(
+            !s.drop_if_hidden(t0 + Duration::from_secs(40)),
+            "nothing left to drop"
+        );
     }
 
     #[test]
