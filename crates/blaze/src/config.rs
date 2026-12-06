@@ -1,0 +1,220 @@
+//! Blaze's own settings file: `<config dir>/blaze/config.toml`.
+//!
+//! Holds the projects you added and the window layout. This is the only file Blaze
+//! writes; it never writes to `~/.claude`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use blaze_sessions::paths::same_path;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Config {
+    /// Full path to the `claude` program, for when it isn't on PATH.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_path: Option<PathBuf>,
+    pub projects: Vec<Project>,
+    pub ui: UiState,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    /// Stored canonicalized.
+    pub path: PathBuf,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct UiState {
+    pub left_width: f32,
+    pub right_width: f32,
+    pub right_open: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_project: Option<String>,
+    /// Last selected session, per project id.
+    pub active_session: HashMap<String, String>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            left_width: 300.0,
+            right_width: 500.0,
+            right_open: true,
+            active_project: None,
+            active_session: HashMap::new(),
+        }
+    }
+}
+
+/// `<config dir>/blaze/config.toml` (e.g. `%APPDATA%\blaze\config.toml` on Windows).
+pub fn default_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("blaze").join("config.toml"))
+}
+
+pub struct Loaded {
+    pub config: Config,
+    /// Set when the file couldn't be read and was moved aside.
+    pub warning: Option<String>,
+}
+
+/// Read the config. A missing file gives the defaults. A file that can't be parsed is
+/// renamed to `config.toml.broken` (so it isn't overwritten) and the defaults are used.
+pub fn load(path: &Path) -> Loaded {
+    let defaults = |warning| Loaded { config: Config::default(), warning };
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return defaults(None),
+        Err(e) => {
+            return defaults(Some(format!("Couldn't read {}: {e}", path.display())));
+        }
+    };
+    match toml::from_str::<Config>(&text) {
+        Ok(config) => Loaded { config, warning: None },
+        Err(e) => {
+            let reason = e.to_string().lines().next().unwrap_or_default().to_owned();
+            let aside = path.with_extension("toml.broken");
+            let warning = match fs::rename(path, &aside) {
+                Ok(()) => format!(
+                    "Blaze's settings couldn't be read ({reason}). The file was renamed to {} and Blaze started fresh.",
+                    aside.display()
+                ),
+                Err(_) => format!("Blaze's settings couldn't be read ({reason}): {}", path.display()),
+            };
+            defaults(Some(warning))
+        }
+    }
+}
+
+/// Write the config (to a temp file first, then rename, so a crash can't leave half a file).
+pub fn save(path: &Path, config: &Config) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let text = toml::to_string_pretty(config).map_err(io::Error::other)?;
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)
+}
+
+impl Config {
+    pub fn project(&self, id: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+
+    pub fn find_by_path(&self, path: &Path) -> Option<&Project> {
+        self.projects.iter().find(|p| same_path(&p.path, path))
+    }
+
+    /// Add a project and return its new id.
+    pub fn add_project(&mut self, name: String, path: PathBuf) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.projects.push(Project { id: id.clone(), name, path });
+        id
+    }
+
+    /// Forget a project (its files and sessions are not touched).
+    pub fn remove_project(&mut self, id: &str) {
+        self.projects.retain(|p| p.id != id);
+        self.ui.active_session.remove(id);
+        if self.ui.active_project.as_deref() == Some(id) {
+            self.ui.active_project = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    fn sample() -> Config {
+        let mut c = Config {
+            claude_path: Some(PathBuf::from("/opt/claude/bin/claude")),
+            ..Config::default()
+        };
+        let a = c.add_project("payments-api".into(), PathBuf::from("/code/payments-api"));
+        c.add_project("blog".into(), PathBuf::from("/code/blog"));
+        c.ui.left_width = 280.0;
+        c.ui.active_project = Some(a.clone());
+        c.ui.active_session.insert(a, "7f3a91c2-0000-4000-8000-000000000000".into());
+        c
+    }
+
+    #[test]
+    fn save_then_load_gives_the_same_config() {
+        let dir = TempDir::new("cfg-roundtrip");
+        let path = dir.path().join("blaze").join("config.toml");
+        let c = sample();
+        save(&path, &c).unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.config, c);
+        assert!(loaded.warning.is_none());
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = TempDir::new("cfg-missing");
+        let loaded = load(&dir.path().join("config.toml"));
+        assert_eq!(loaded.config, Config::default());
+        assert!(loaded.warning.is_none());
+    }
+
+    #[test]
+    fn broken_file_is_moved_aside_not_overwritten() {
+        let dir = TempDir::new("cfg-broken");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "projects = [ this is not toml").unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.config, Config::default());
+        assert!(loaded.warning.is_some());
+        assert!(!path.exists());
+        let kept = std::fs::read_to_string(dir.path().join("config.toml.broken")).unwrap();
+        assert_eq!(kept, "projects = [ this is not toml");
+    }
+
+    #[test]
+    fn partial_file_fills_in_defaults_and_ignores_unknown_keys() {
+        let dir = TempDir::new("cfg-partial");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "future_setting = 1\n[[projects]]\nid = \"a\"\nname = \"x\"\npath = \"/x\"\n",
+        )
+        .unwrap();
+        let c = load(&path).config;
+        assert_eq!(c.projects.len(), 1);
+        assert_eq!(c.ui, UiState::default());
+    }
+
+    #[test]
+    fn removing_a_project_forgets_its_ui_state() {
+        let mut c = sample();
+        let id = c.ui.active_project.clone().unwrap();
+        c.remove_project(&id);
+        assert!(c.project(&id).is_none());
+        assert_eq!(c.projects.len(), 1);
+        assert!(c.ui.active_project.is_none());
+        assert!(c.ui.active_session.is_empty());
+    }
+
+    #[test]
+    fn project_ids_are_unique() {
+        let c = sample();
+        assert_ne!(c.projects[0].id, c.projects[1].id);
+    }
+
+    #[test]
+    fn find_by_path_ignores_trailing_separators() {
+        let c = sample();
+        let p = c.find_by_path(Path::new("/code/blog/")).unwrap();
+        assert_eq!(p.name, "blog");
+        assert!(c.find_by_path(Path::new("/code/other")).is_none());
+    }
+}

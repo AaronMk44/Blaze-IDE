@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.92" # rfd 0.18
 license = "MIT"
 
 [workspace.dependencies]
@@ -20,17 +20,21 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "7"
 
+# Milestone 3 (app shell)
+blaze-sessions = { path = "crates/blaze-sessions" }
+blaze-term = { path = "crates/blaze-term" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crossbeam-channel = "0.5"
+notify = "9"
+pollster = "0.4"
+rfd = "0.18"
+toml = "1"
+uuid = { version = "1", features = ["v4"] }
+
 # Added as each milestone needs them (cargo warns about unused workspace deps):
-# blaze-sessions = { path = "crates/blaze-sessions" }
-# blaze-term = { path = "crates/blaze-term" }
 # egui_dock = "0.23"
 # egui_extras = { version = "0.38", features = ["syntect"] }
 # ignore = "0.4"
-# notify = "9"
-# rfd = "0.18"
-# toml = "1"
-# uuid = { version = "1", features = ["v4"] }
-# crossbeam-channel = "0.5"
 
 [profile.dev.package."*"]
 # Dependencies (egui, the VT parser) are slow unoptimized; keep our own code fast to rebuild.
