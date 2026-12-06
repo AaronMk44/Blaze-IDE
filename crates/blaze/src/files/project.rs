@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use egui_dock::DockState;
 
@@ -14,6 +14,7 @@ use super::listing::{AllFiles, from_relative, to_relative};
 use super::load::Content;
 use super::tree::FileTree;
 use crate::config::OpenTabs;
+use crate::preview::state::PreviewState;
 use crate::workers::files::Change;
 
 /// A file shown in a tab.
@@ -24,6 +25,8 @@ pub struct OpenFile {
     pub content: Option<Arc<Content>>,
     /// Colors. After a reload the old ones stay until the new ones arrive (no flicker).
     pub spans: Option<Arc<Vec<Vec<Span>>>>,
+    /// Pictures and info for a file shown as a preview.
+    pub preview: PreviewState,
 }
 
 /// What the app should ask the files worker to do after a change on disk.
@@ -70,6 +73,7 @@ impl ProjectFiles {
                     version: 1,
                     content: None,
                     spans: None,
+                    preview: PreviewState::default(),
                 },
             );
         }
@@ -154,6 +158,13 @@ impl ProjectFiles {
         let dock = &self.dock;
         self.open
             .retain(|path, _| dock.iter_all_tabs().any(|(_, tab)| tab == path));
+    }
+
+    /// Free the pictures of previews that have been out of sight for a while.
+    pub fn drop_hidden_previews(&mut self, now: Instant) {
+        for file in self.open.values_mut() {
+            file.preview.drop_if_hidden(now);
+        }
     }
 
     fn current(&mut self, path: &Path, version: u64) -> Option<&mut OpenFile> {

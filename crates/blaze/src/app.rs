@@ -23,6 +23,7 @@ use crate::workers::files::{
     self as files_worker, Cmd as FilesCmd, Event as FilesEvent, FilesWorker,
 };
 use crate::workers::folder_picker::FolderPicker;
+use crate::workers::preview::{PreviewWorker, Timing, this_program};
 use crate::workers::sessions::{self, Cmd, Detected, Detection, Event, FolderInfo, SessionWorker};
 use crate::{theme, ui};
 
@@ -191,6 +192,8 @@ pub struct App {
     writer: ConfigWriter,
     worker: SessionWorker,
     files_worker: FilesWorker,
+    /// Runs the helper process that decodes previews.
+    preview: PreviewWorker,
     picker: FolderPicker,
 }
 
@@ -240,6 +243,7 @@ impl App {
             writer: ConfigWriter::spawn(cfg_path),
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
             files_worker: files_worker::spawn(ctx.clone()),
+            preview: PreviewWorker::spawn(ctx.clone(), this_program(), Timing::default()),
             picker: FolderPicker::default(),
         };
         app.track();
@@ -362,6 +366,21 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    /// Give each preview answer to the tabs showing that file.
+    fn drain_preview_events(&mut self) {
+        while let Ok(event) = self.preview.rx().try_recv() {
+            for pf in self.files.values_mut() {
+                if let Some(file) = pf.open.get_mut(&event.want.path) {
+                    file.preview.received(&event.want, event.result.clone());
+                }
+            }
+        }
+        let now = Instant::now();
+        for pf in self.files.values_mut() {
+            pf.drop_hidden_previews(now);
         }
     }
 
@@ -911,6 +930,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drain_events();
         self.drain_file_events();
+        self.drain_preview_events();
         self.prepare_files();
         self.poll_picker();
         self.tick_detect(&ctx);
@@ -920,7 +940,8 @@ impl eframe::App for App {
 
         let mut actions = Vec::new();
         ui::sidebar::show(self, ui, &mut actions);
-        ui::files_panel::show(self, ui, &mut actions);
+        let wants = ui::files_panel::show(self, ui, &mut actions);
+        self.preview.want(wants);
         ui::session_view::show(self, ui, &mut actions);
         if self.add.is_some() {
             ui::add_project::show(self, &ctx, &mut actions);
@@ -944,6 +965,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.writer.save(&self.cfg);
         self.writer.finish();
+        self.preview.end_helper();
         for live in &mut self.live {
             live.term.shutdown();
         }

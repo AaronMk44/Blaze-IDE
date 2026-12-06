@@ -4,11 +4,21 @@ use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    Button, Color32, CornerRadius, FontId, Galley, Margin, Painter, Pos2, Rect, Response, RichText,
+    Button, Color32, CornerRadius, FontId, Galley, Label, Margin, Painter, Pos2, Rect, Response,
+    RichText,
     Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
 
 use crate::theme::*;
+
+/// Faint centered text for empty and loading states.
+pub fn note(ui: &mut Ui, text: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.35).min(120.0));
+        ui.set_max_width(ui.available_width() - 32.0);
+        ui.add(Label::new(RichText::new(text).color(TEXT_FAINT)).wrap());
+    });
+}
 
 /// "PROJECTS", "RUNNING": 11 px semibold, uppercase, letter-spaced, faint.
 pub fn section_label(text: &str) -> LayoutJob {

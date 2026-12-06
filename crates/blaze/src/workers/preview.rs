@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
@@ -116,6 +116,7 @@ pub struct PreviewWorker {
     rx: Receiver<Event>,
     sent: Vec<Want>,
     pid: Arc<AtomicU32>,
+    child: Arc<Mutex<Option<Child>>>,
 }
 
 impl PreviewWorker {
@@ -123,6 +124,7 @@ impl PreviewWorker {
         let (tx, wants) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let pid = Arc::new(AtomicU32::new(0));
+        let child = Arc::new(Mutex::new(None));
         let mut thread = Thread {
             ctx,
             launch,
@@ -130,6 +132,7 @@ impl PreviewWorker {
             wants,
             events,
             pid: pid.clone(),
+            child: child.clone(),
             helper: None,
         };
         std::thread::Builder::new()
@@ -141,6 +144,7 @@ impl PreviewWorker {
             rx,
             sent: Vec::new(),
             pid,
+            child,
         }
     }
 
@@ -160,6 +164,19 @@ impl PreviewWorker {
     pub fn helper_pid(&self) -> Arc<AtomicU32> {
         self.pid.clone()
     }
+
+    /// End the helper process now, busy or not. For when Blaze exits: a helper stuck on a
+    /// file would otherwise keep running after Blaze is gone.
+    pub fn end_helper(&self) {
+        if let Some(mut child) = lock(&self.child).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn lock(child: &Mutex<Option<Child>>) -> std::sync::MutexGuard<'_, Option<Child>> {
+    child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The first want that isn't done.
@@ -174,11 +191,11 @@ fn prune_done(done: &mut HashSet<Want>, wanted: &[Want]) {
 
 type ReplyResult = io::Result<Option<(Reply, Vec<u8>)>>;
 
-/// A started helper, with a thread reading its replies.
+/// A started helper, with a thread reading its replies. Its process, if it has one, is in
+/// `Thread::child`.
 struct Running {
     to_helper: Box<dyn Write + Send>,
     replies: Receiver<ReplyResult>,
-    child: Option<Child>,
 }
 
 struct Thread {
@@ -188,6 +205,8 @@ struct Thread {
     wants: Receiver<Vec<Want>>,
     events: Sender<Event>,
     pid: Arc<AtomicU32>,
+    /// Shared so the app can end it on exit.
+    child: Arc<Mutex<Option<Child>>>,
     helper: Option<Running>,
 }
 
@@ -302,19 +321,18 @@ impl Thread {
             })
             .expect("start the preview reader thread");
         let pid = process.child.as_ref().map_or(0, Child::id);
+        *lock(&self.child) = process.child;
         self.pid.store(pid, Ordering::SeqCst);
         Running {
             to_helper: process.to_helper,
             replies,
-            child: process.child,
         }
     }
 
     /// End the helper now: it hung or broke.
     fn kill(&mut self) {
-        if let Some(mut running) = self.helper.take()
-            && let Some(child) = running.child.as_mut()
-        {
+        self.helper = None;
+        if let Some(mut child) = lock(&self.child).take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -324,10 +342,8 @@ impl Thread {
     /// Ask the helper to stop by closing its input; end it if it hasn't after a second.
     fn close(&mut self) {
         if let Some(running) = self.helper.take() {
-            let Running {
-                to_helper, child, ..
-            } = running;
-            drop(to_helper);
+            drop(running);
+            let child = lock(&self.child).take();
             if let Some(mut child) = child {
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(1) {
@@ -519,6 +535,36 @@ mod tests {
             job: Job::Inspect,
         }]);
         assert_eq!(next_event(&worker).result.err().as_deref(), Some(STOPPED));
+    }
+
+    #[test]
+    fn ending_the_helper_stops_a_busy_one_at_once() {
+        let t = TempDir::new("pw-end");
+        let path = png(&t);
+        let mut worker = PreviewWorker::spawn(
+            egui::Context::default(),
+            first_then_real(hanging),
+            Timing::default(),
+        );
+        worker.want(vec![Want {
+            path,
+            version: 1,
+            kind: PreviewKind::Image,
+            job: Job::Inspect,
+        }]);
+        let pid = worker.helper_pid();
+        let start = Instant::now();
+        while pid.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(pid.load(Ordering::SeqCst), 0, "the stand-in never started");
+        worker.end_helper();
+        // Without the kill, the answer would only come after the 10 s time limit.
+        let event = worker
+            .rx()
+            .recv_timeout(Duration::from_secs(3))
+            .expect("an answer soon after the kill");
+        assert_eq!(event.result.err().as_deref(), Some(STOPPED));
     }
 
     #[test]

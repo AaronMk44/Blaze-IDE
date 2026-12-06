@@ -8,6 +8,7 @@ use std::path::Path;
 pub mod helper;
 pub mod outline;
 pub mod protocol;
+pub mod state;
 
 /// Files shown as a picture or outline instead of text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

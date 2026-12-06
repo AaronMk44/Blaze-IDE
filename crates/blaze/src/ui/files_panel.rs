@@ -19,14 +19,16 @@ use crate::files::load::{Content, TextFile, format_size};
 use crate::files::project::{OpenFile, ProjectFiles};
 use crate::files::tree::{DirListing, Row, RowKind};
 use crate::theme::*;
-use crate::ui::widgets::{one_line, section_label};
+use crate::ui::widgets::{note, one_line, section_label};
+use crate::workers::preview::Want;
 
 const ROW_HEIGHT: f32 = 24.0;
 const INDENT: f32 = 16.0;
 /// Characters drawn per code line (the rest of a minified line isn't useful to draw).
 const MAX_DRAW_CHARS: usize = 2000;
 
-pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+/// Draws the panel. Returns what the visible previews want from the preview helper.
+pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> {
     let was_open = app.cfg.ui.right_open;
     let project = app.active_project().map(|p| p.id.clone());
     let changed = project.as_deref().map_or(0, |id| app.changed_count(id));
@@ -36,6 +38,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let files = project.as_deref().and_then(|id| files.get_mut(id));
     let tree_height = &mut cfg.ui.files_tree_height;
     let mut tree_resized = false;
+    let mut wants = Vec::new();
 
     let shown = Panel::right("files")
         .resizable(true)
@@ -45,7 +48,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .show_collapsible(ui, &mut cfg.ui.right_open, |ui| {
             header(ui, changed);
             match files {
-                Some(pf) => tree_resized = body(ui, pf, font, tree_height, actions),
+                Some(pf) => tree_resized = body(ui, pf, font, tree_height, actions, &mut wants),
                 None => {
                     CentralPanel::default()
                         .frame(Frame::new().inner_margin(24))
@@ -65,6 +68,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             app.cfg_dirty = true;
         }
     }
+    wants
 }
 
 fn header(ui: &mut Ui, changed: usize) {
@@ -94,6 +98,7 @@ fn body(
     font: &TermFont,
     tree_height: &mut f32,
     actions: &mut Vec<Action>,
+    wants: &mut Vec<Want>,
 ) -> bool {
     let selected = pf.active_file();
     let max = (ui.available_height() - 120.0).max(80.0);
@@ -114,17 +119,8 @@ fn body(
     }
     CentralPanel::default()
         .frame(Frame::new())
-        .show(ui, |ui| tabs(ui, pf, font, actions));
+        .show(ui, |ui| tabs(ui, pf, font, actions, wants));
     resized
-}
-
-/// Faint centered text for empty and loading states.
-fn note(ui: &mut Ui, text: &str) {
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.35).min(120.0));
-        ui.set_max_width(ui.available_width() - 32.0);
-        ui.add(Label::new(RichText::new(text).color(TEXT_FAINT)).wrap());
-    });
 }
 
 // ----- Tree -----
@@ -252,19 +248,26 @@ fn chevron(painter: &egui::Painter, c: egui::Pos2, open: bool) {
 
 // ----- Tabs -----
 
-fn tabs(ui: &mut Ui, pf: &mut ProjectFiles, font: &TermFont, actions: &mut Vec<Action>) {
+fn tabs(
+    ui: &mut Ui,
+    pf: &mut ProjectFiles,
+    font: &TermFont,
+    actions: &mut Vec<Action>,
+    wants: &mut Vec<Want>,
+) {
     if pf.dock.iter_all_tabs().next().is_none() {
         return note(ui, "Click a file in the tree to open it here.");
     }
     let active = pf.active_file();
     let mut viewer = CodeTabs {
-        open: &pf.open,
+        open: &mut pf.open,
         root: &pf.tree.root,
         font,
         active: active.as_deref(),
         active_rect: None,
         close: Vec::new(),
         actions,
+        wants,
     };
     DockArea::new(&mut pf.dock)
         .id(Id::unique("code_tabs"))
@@ -289,7 +292,7 @@ fn tabs(ui: &mut Ui, pf: &mut ProjectFiles, font: &TermFont, actions: &mut Vec<A
 }
 
 struct CodeTabs<'a> {
-    open: &'a HashMap<PathBuf, OpenFile>,
+    open: &'a mut HashMap<PathBuf, OpenFile>,
     root: &'a Path,
     font: &'a TermFont,
     active: Option<&'a Path>,
@@ -297,6 +300,8 @@ struct CodeTabs<'a> {
     /// Middle-clicked tabs.
     close: Vec<PathBuf>,
     actions: &'a mut Vec<Action>,
+    /// What the visible previews want from the preview helper.
+    wants: &'a mut Vec<Want>,
 }
 
 impl TabViewer for CodeTabs<'_> {
@@ -315,7 +320,13 @@ impl TabViewer for CodeTabs<'_> {
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut PathBuf) {
-        code_view(ui, tab, self.open.get(tab.as_path()), self.font);
+        code_view(
+            ui,
+            tab,
+            self.open.get_mut(tab.as_path()),
+            self.wants,
+            self.font,
+        );
     }
 
     fn on_tab_button(&mut self, tab: &mut PathBuf, response: &egui::Response) {
@@ -399,10 +410,20 @@ fn dock_style(base: &egui::Style) -> egui_dock::Style {
 
 // ----- Code view -----
 
-fn code_view(ui: &mut Ui, path: &Path, file: Option<&OpenFile>, font: &TermFont) {
+fn code_view(
+    ui: &mut Ui,
+    path: &Path,
+    file: Option<&mut OpenFile>,
+    wants: &mut Vec<Want>,
+    font: &TermFont,
+) {
     let Some(file) = file else {
         return note(ui, "Loading…");
     };
+    if let Some(Content::Preview { kind, size, .. }) = file.content.as_deref() {
+        let (kind, size) = (*kind, *size);
+        return crate::ui::preview::show(ui, path, file, kind, size, wants, font);
+    }
     match file.content.as_deref() {
         None => note(ui, "Loading…"),
         Some(Content::Missing) => note(ui, "This file was deleted."),
@@ -413,7 +434,7 @@ fn code_view(ui: &mut Ui, path: &Path, file: Option<&OpenFile>, font: &TermFont)
             note(ui, &format!("Too large to show — {}", format_size(*size)))
         }
         Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
-        Some(Content::Preview { .. }) => note(ui, "Loading preview…"),
+        Some(Content::Preview { .. }) => {} // drawn above
         Some(Content::Table { text, .. }) => text_view(ui, path, text, file.spans.as_deref(), font),
         Some(Content::Text(text)) => text_view(ui, path, text, file.spans.as_deref(), font),
     }
