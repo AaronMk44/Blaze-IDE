@@ -122,7 +122,8 @@ fn body(
 fn note(ui: &mut Ui, text: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.35).min(120.0));
-        ui.label(RichText::new(text).color(TEXT_FAINT));
+        ui.set_max_width(ui.available_width() - 32.0);
+        ui.add(Label::new(RichText::new(text).color(TEXT_FAINT)).wrap());
     });
 }
 

@@ -157,8 +157,11 @@ fn project_row(
     // Badge on the right: "needs you", else "N running", else how long ago the last
     // session was active.
     let running = app.running_in(&project.id);
+    let missing = app.is_missing(&project.id);
     let (badge, color) = if app.needs_you_in(&project.id) > 0 {
         ("needs you".to_owned(), NEEDS_YOU)
+    } else if missing && running == 0 {
+        ("folder gone".to_owned(), ERROR)
     } else if running > 0 {
         (format!("{running} running"), RUNNING)
     } else if let Some(t) = app.last_activity(&project.id) {
@@ -178,10 +181,11 @@ fn project_row(
     }
     painter.galley(badge_pos, badge, color);
 
-    let (font, color) = if active {
-        (strong_font(UI_SIZE), TEXT)
-    } else {
-        (ui_font(UI_SIZE), TEXT_SECONDARY)
+    let (font, color) = match (active, missing) {
+        (true, false) => (strong_font(UI_SIZE), TEXT),
+        (true, true) => (strong_font(UI_SIZE), TEXT_MUTED),
+        (false, false) => (ui_font(UI_SIZE), TEXT_SECONDARY),
+        (false, true) => (ui_font(UI_SIZE), TEXT_FAINT),
     };
     let name = one_line(
         ui,

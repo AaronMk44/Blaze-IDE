@@ -24,6 +24,13 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .selected_session(&project.id)
         .filter(|id| app.live_index(id).is_some() || app.meta(&project.id, id).is_some())
         .map(str::to_owned);
+    let live = selected
+        .as_deref()
+        .is_some_and(|id| app.live_index(id).is_some());
+    if app.is_missing(&project.id) && !live {
+        missing_folder(app, ui, &project, actions);
+        return;
+    }
     match selected {
         None => no_session(app, ui, &project, actions),
         Some(id) => {
@@ -237,12 +244,77 @@ fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Actio
                 ui.add_space(10.0);
                 ui.label(RichText::new(e).color(ERROR));
             }
-            ui.add_space(18.0);
+            ui.add_space(22.0);
+            shortcut_hints(ui);
+            ui.add_space(14.0);
             ui.label(
                 RichText::new("Right-click a session to fork it or copy its ID. Running sessions keep running when you switch.")
                     .size(SMALL_SIZE)
                     .color(TEXT_FAINT),
             );
+        });
+    });
+}
+
+/// The keyboard shortcuts, one per line.
+fn shortcut_hints(ui: &mut Ui) {
+    let ctrl = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    };
+    let rows = [
+        (format!("{ctrl}N"), "new session"),
+        (format!("{ctrl}P"), "find a file"),
+        (format!("{ctrl}1…9"), "switch project"),
+        (format!("{ctrl}B"), "show or hide files"),
+        (format!("{ctrl}W"), "close the code tab"),
+        (
+            format!("{ctrl}Shift+[ ]"),
+            "previous / next running session",
+        ),
+    ];
+    for (keys, what) in rows {
+        let mut job = egui::text::LayoutJob::default();
+        let key_format = egui::TextFormat::simple(mono_font(SMALL_SIZE), TEXT_SECONDARY);
+        job.append(&keys, 0.0, key_format);
+        let text_format = egui::TextFormat::simple(ui_font(SMALL_SIZE), TEXT_FAINT);
+        job.append(what, 8.0, text_format);
+        ui.label(job);
+    }
+    if !cfg!(target_os = "macos") {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Inside a session add Shift (Ctrl+Shift+N, P, B, W): Claude Code uses the Ctrl ones.")
+                .size(SMALL_SIZE)
+                .color(TEXT_FAINT),
+        );
+    }
+}
+
+/// The project's folder was deleted or moved.
+fn missing_folder(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Action>) {
+    CentralPanel::default().frame(Frame::new().fill(BG_WINDOW)).show(ui, |ui| {
+        centered(ui, |ui| {
+            ui.label(RichText::new(&project.name).font(strong_font(18.0)).color(TEXT));
+            ui.add_space(4.0);
+            ui.label(RichText::new("This project's folder is gone.").color(ERROR));
+            ui.add_space(8.0);
+            let path = crate::project_info::display_path(&project.path, app.home.as_deref());
+            ui.label(RichText::new(path).font(mono_font(MONO_SIZE)).color(TEXT_SECONDARY));
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("It was deleted, moved or renamed, or its drive isn't connected. Blaze looks again every 30 seconds. Your Claude sessions are untouched.")
+                    .color(TEXT_FAINT),
+            );
+            ui.add_space(16.0);
+            if app.running_in(&project.id) == 0
+                && outlined_button(ui, "Remove from Blaze")
+                    .on_hover_text("Blaze forgets the project. No files are deleted.")
+                    .clicked()
+            {
+                actions.push(Action::RemoveProject(project.id.clone()));
+            }
         });
     });
 }

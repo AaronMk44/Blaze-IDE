@@ -37,6 +37,8 @@ pub struct ProjectSessions {
     pub list: Vec<SessionMeta>,
     pub branch: Option<String>,
     pub loaded: bool,
+    /// The project folder was deleted or moved.
+    pub missing: bool,
 }
 
 /// A `claude` process Blaze started, running or ended.
@@ -309,6 +311,11 @@ impl App {
             .map(|s| s.last_activity)
     }
 
+    /// The project's folder was deleted or moved (as of the last check).
+    pub fn is_missing(&self, project_id: &str) -> bool {
+        self.sessions.get(project_id).is_some_and(|s| s.missing)
+    }
+
     pub fn picker_open(&self) -> bool {
         self.picker.is_open()
     }
@@ -336,12 +343,14 @@ impl App {
                     project,
                     sessions,
                     branch,
+                    exists,
                 } => {
                     if let Some(p) = self.cfg.projects.iter().find(|p| p.path == project) {
                         let entry = ProjectSessions {
                             list: sessions,
                             branch,
                             loaded: true,
+                            missing: !exists,
                         };
                         self.sessions.insert(p.id.clone(), entry);
                     }

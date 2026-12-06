@@ -28,6 +28,8 @@ pub enum Event {
         project: PathBuf,
         sessions: Vec<SessionMeta>,
         branch: Option<String>,
+        /// False when the folder was deleted or moved.
+        exists: bool,
     },
     History(Vec<HistoryFolder>),
     Detected(Detection),
@@ -90,7 +92,7 @@ struct Worker {
     tx: Sender<Event>,
     tracked: Vec<PathBuf>,
     /// What the UI last got per project, so unchanged lists aren't sent again.
-    sent: HashMap<PathBuf, (Vec<SessionMeta>, Option<String>)>,
+    sent: HashMap<PathBuf, (Vec<SessionMeta>, Option<String>, bool)>,
     history_open: bool,
 }
 
@@ -168,12 +170,13 @@ impl Worker {
                 .map(|i| i.list_sessions(&project))
                 .unwrap_or_default();
             let branch = project_info::git_branch(&project);
-            let now = (sessions, branch);
+            let now = (sessions, branch, project.is_dir());
             if self.sent.get(&project) != Some(&now) {
                 self.send(Event::Sessions {
                     project: project.clone(),
                     sessions: now.0.clone(),
                     branch: now.1.clone(),
+                    exists: now.2,
                 });
                 self.sent.insert(project, now);
             }
@@ -303,6 +306,28 @@ mod tests {
         assert_eq!(project, app);
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].title, "first prompt");
+    }
+
+    #[test]
+    fn a_project_folder_that_is_gone_is_reported() {
+        let t = TempDir::new("worker-gone");
+        let app = t.path().join("app");
+        fs::create_dir_all(&app).unwrap();
+        let gone = t.path().join("gone");
+        let w = spawn(egui::Context::default(), None);
+        w.tx.send(Cmd::Track(vec![app.clone(), gone.clone()]))
+            .unwrap();
+        let mut seen = HashMap::new();
+        while seen.len() < 2 {
+            if let Event::Sessions {
+                project, exists, ..
+            } = w.rx.recv_timeout(WAIT).expect("an event")
+            {
+                seen.insert(project, exists);
+            }
+        }
+        assert!(seen[&app]);
+        assert!(!seen[&gone]);
     }
 
     #[test]
