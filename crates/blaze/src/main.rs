@@ -28,6 +28,13 @@ mod testutil;
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
+    // `blaze --preview-helper` decodes files for the previews; it never opens a window.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == preview::helper::HELPER_FLAG)
+    {
+        std::process::exit(preview::helper::run_helper());
+    }
     forget_parent_claude();
     // Killing Blaze must not leave `claude` processes behind.
     if let Err(e) = blaze_term::end_children_with_this_process() {
