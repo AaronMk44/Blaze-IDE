@@ -1,0 +1,9 @@
+this is not json
+{"type":"brand-new-record-type","whatever":[1,2,3]}
+
+{"type":"summary","summary":"Fix flaky test","leafUuid":"55555555-0000-4000-8000-000000000009"}
+{"parentUuid":null,"isSidechain":false,"type":"attachment","attachment":{"type":"hook_success"},"uuid":"55555555-0000-4000-8000-000000000001","timestamp":"not-a-time","cwd":"C:\\work\\demo-app","sessionId":"eeeeeeee-0000-4000-8000-000000000005","gitBranch":"main"}
+{"type":"user","cwd":12345,"message":{"role":"user","content":"a line with a wrong field type"}}
+{"parentUuid":"55555555-0000-4000-8000-000000000001","isSidechain":false,"type":"user","message":{"role":"user","content":"The date test fails about once in ten runs"},"uuid":"55555555-0000-4000-8000-000000000002","timestamp":"2026-12-04T16:30:00.000Z","turnOrigin":"human","cwd":"C:\\work\\demo-app\\server","sessionId":"eeeeeeee-0000-4000-8000-000000000005","gitBranch":"fix/flaky"}
+{"parentUuid":"55555555-0000-4000-8000-000000000002","isSidechain":false,"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Found it."}]},"timestamp":"2026-12-04T16:31:00.000Z","cwd":"C:\\other\\place","sessionId":"eeeeeeee-0000-4000-8000-000000000005","gitBranch":"fix/flaky"}
+{"type":"user","message":{"role":"user","content":"truncated li
