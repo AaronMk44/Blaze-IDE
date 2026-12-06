@@ -10,6 +10,7 @@ mod launch;
 mod logo;
 mod memory;
 mod model;
+mod preview;
 mod project_info;
 mod shortcuts;
 mod status;

@@ -413,6 +413,7 @@ fn code_view(ui: &mut Ui, path: &Path, file: Option<&OpenFile>, font: &TermFont)
             note(ui, &format!("Too large to show — {}", format_size(*size)))
         }
         Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
+        Some(Content::Preview { .. }) => note(ui, "Loading preview…"),
         Some(Content::Text(text)) => text_view(ui, path, text, file.spans.as_deref(), font),
     }
 }

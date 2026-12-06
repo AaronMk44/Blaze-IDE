@@ -175,7 +175,7 @@ impl Worker {
             }
             Cmd::Load { path, version } => {
                 let content = Arc::new(load(&path));
-                if matches!(&*content, Content::Text(f) if f.highlight) {
+                if content.text().is_some_and(|f| f.highlight) {
                     self.latest.lock().unwrap().insert(path.clone(), version);
                     let _ = self.jobs.send(Job {
                         path: path.clone(),
@@ -323,7 +323,7 @@ impl Colorer {
             if !current() {
                 continue;
             }
-            let Content::Text(file) = &*job.content else {
+            let Some(file) = job.content.text() else {
                 continue;
             };
             let h = highlighter.get_or_insert_with(Highlighter::new);

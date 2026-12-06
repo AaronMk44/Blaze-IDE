@@ -4,19 +4,50 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 
+use crate::preview::{PreviewKind, preview_kind};
+
 /// Bigger files are shown without colors.
 pub const HIGHLIGHT_LIMIT: u64 = 2 * 1024 * 1024;
 /// Bigger files aren't shown at all (they'd only cost memory).
 pub const SHOW_LIMIT: u64 = 20 * 1024 * 1024;
+/// Bigger images, PDFs and Office files aren't previewed. Blaze doesn't read them itself.
+pub const PREVIEW_LIMIT: u64 = 100 * 1024 * 1024;
 pub const TAB_WIDTH: usize = 4;
 
 #[derive(Debug, PartialEq)]
 pub enum Content {
     Text(TextFile),
-    Binary { size: u64 },
-    TooLarge { size: u64 },
+    /// Drawn by the preview helper. `source` is the text of an SVG (if under SHOW_LIMIT).
+    Preview {
+        kind: PreviewKind,
+        size: u64,
+        source: Option<TextFile>,
+    },
+    Binary {
+        size: u64,
+    },
+    TooLarge {
+        size: u64,
+    },
     Missing,
     Error(String),
+}
+
+impl Content {
+    /// The text to show and color, if the file has one.
+    pub fn text(&self) -> Option<&TextFile> {
+        match self {
+            Content::Text(file) => Some(file),
+            Content::Preview { source, .. } => source.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+struct Limits {
+    highlight: u64,
+    show: u64,
+    preview: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -38,19 +69,43 @@ impl TextFile {
 }
 
 pub fn load(path: &Path) -> Content {
-    load_with_limits(path, HIGHLIGHT_LIMIT, SHOW_LIMIT)
+    let limits = Limits {
+        highlight: HIGHLIGHT_LIMIT,
+        show: SHOW_LIMIT,
+        preview: PREVIEW_LIMIT,
+    };
+    load_with_limits(path, &limits)
 }
 
-fn load_with_limits(path: &Path, highlight_limit: u64, show_limit: u64) -> Content {
+fn load_with_limits(path: &Path, limits: &Limits) -> Content {
     let size = match std::fs::metadata(path) {
         Ok(m) if m.is_dir() => return Content::Error("That's a folder, not a file.".into()),
         Ok(m) => m.len(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Content::Missing,
         Err(e) => return Content::Error(e.to_string()),
     };
-    if size > show_limit {
+    if let Some(kind) = preview_kind(path) {
+        if size > limits.preview {
+            return Content::TooLarge { size };
+        }
+        let source = if kind == PreviewKind::Svg && size <= limits.show {
+            match load_text(path, limits) {
+                Content::Text(file) => Some(file),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        return Content::Preview { kind, size, source };
+    }
+    if size > limits.show {
         return Content::TooLarge { size };
     }
+    load_text(path, limits)
+}
+
+/// Read a file that's known to be small enough to show.
+fn load_text(path: &Path, limits: &Limits) -> Content {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Content::Missing,
@@ -65,7 +120,7 @@ fn load_with_limits(path: &Path, highlight_limit: u64, show_limit: u64) -> Conte
     let raw = String::from_utf8_lossy(&bytes);
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
     let mut file = text_file(raw);
-    file.highlight = bytes.len() as u64 <= highlight_limit;
+    file.highlight = bytes.len() as u64 <= limits.highlight;
     Content::Text(file)
 }
 
@@ -179,9 +234,17 @@ mod tests {
     #[test]
     fn nul_bytes_mean_binary() {
         let t = TempDir::new("load-bin");
-        let path = t.path().join("a.png");
+        let path = t.path().join("data.bin");
         fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
         assert_eq!(load(&path), Content::Binary { size: 16 });
+    }
+
+    fn limits(highlight: u64, show: u64, preview: u64) -> Limits {
+        Limits {
+            highlight,
+            show,
+            preview,
+        }
     }
 
     #[test]
@@ -189,13 +252,77 @@ mod tests {
         let t = TempDir::new("load-big");
         let path = t.path().join("big.txt");
         fs::write(&path, "x".repeat(100)).unwrap();
-        match load_with_limits(&path, 50, 1000) {
+        match load_with_limits(&path, &limits(50, 1000, 1000)) {
             Content::Text(f) => assert!(!f.highlight),
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            load_with_limits(&path, 10, 50),
+            load_with_limits(&path, &limits(10, 50, 1000)),
             Content::TooLarge { size: 100 }
+        );
+    }
+
+    #[test]
+    fn images_are_sized_not_read() {
+        let t = TempDir::new("load-png");
+        let path = t.path().join("a.png");
+        fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+        assert_eq!(
+            load(&path),
+            Content::Preview {
+                kind: PreviewKind::Image,
+                size: 16,
+                source: None
+            }
+        );
+    }
+
+    #[test]
+    fn svg_keeps_its_source() {
+        let t = TempDir::new("load-svg");
+        let path = t.path().join("icon.svg");
+        fs::write(&path, "<svg/>").unwrap();
+        let content = load(&path);
+        assert!(
+            matches!(
+                content,
+                Content::Preview {
+                    kind: PreviewKind::Svg,
+                    ..
+                }
+            ),
+            "{content:?}"
+        );
+        assert_eq!(lines(content.text().expect("svg source")), ["<svg/>"]);
+    }
+
+    #[test]
+    fn previews_have_their_own_size_limit() {
+        let t = TempDir::new("load-preview-limit");
+        let path = t.path().join("big.png");
+        fs::write(&path, [7u8; 100]).unwrap();
+        assert!(matches!(
+            load_with_limits(&path, &limits(10, 50, 1000)),
+            Content::Preview { size: 100, .. }
+        ));
+        assert_eq!(
+            load_with_limits(&path, &limits(10, 50, 50)),
+            Content::TooLarge { size: 100 }
+        );
+    }
+
+    #[test]
+    fn big_svg_previews_without_source() {
+        let t = TempDir::new("load-big-svg");
+        let path = t.path().join("big.svg");
+        fs::write(&path, "x".repeat(100)).unwrap();
+        assert_eq!(
+            load_with_limits(&path, &limits(10, 50, 1000)),
+            Content::Preview {
+                kind: PreviewKind::Svg,
+                size: 100,
+                source: None
+            }
         );
     }
 
