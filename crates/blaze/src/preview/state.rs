@@ -58,6 +58,8 @@ pub struct PreviewState {
     pub pictures: HashMap<Shot, Shown>,
     pub last_seen: Option<Instant>,
     pub view: ViewChoices,
+    /// Frames since the tab was last drawn (counted by `drop_if_hidden`).
+    unseen_frames: u32,
 }
 
 impl PreviewState {
@@ -141,13 +143,18 @@ impl PreviewState {
     /// The tab was drawn at `now`.
     pub fn seen(&mut self, now: Instant) {
         self.last_seen = Some(now);
+        self.unseen_frames = 0;
     }
 
     /// Drop pictures (not info) when unseen for HIDE_AFTER. True if any were dropped.
+    /// Call once per frame. A tab drawn in the previous frame is on screen, however long
+    /// ago that frame was: the window doesn't repaint while nothing changes.
     pub fn drop_if_hidden(&mut self, now: Instant) -> bool {
-        let hidden = self
-            .last_seen
-            .is_some_and(|seen| now.saturating_duration_since(seen) > HIDE_AFTER);
+        self.unseen_frames = self.unseen_frames.saturating_add(1);
+        let hidden = self.unseen_frames > 1
+            && self
+                .last_seen
+                .is_some_and(|seen| now.saturating_duration_since(seen) > HIDE_AFTER);
         if !hidden || self.pictures.is_empty() {
             return false;
         }
@@ -272,6 +279,18 @@ mod tests {
             !s.drop_if_hidden(t0 + Duration::from_secs(40)),
             "nothing left to drop"
         );
+    }
+
+    #[test]
+    fn a_preview_drawn_in_the_last_frame_keeps_its_pictures_after_a_long_pause() {
+        // The window may not repaint for over 30 s while a preview sits on screen. The
+        // check runs before the tabs are drawn, so it must not take that pause for hiding.
+        let mut s = PreviewState::default();
+        let t0 = Instant::now();
+        s.received(&want(1, DRAW), picture());
+        s.seen(t0);
+        assert!(!s.drop_if_hidden(t0 + Duration::from_secs(61)));
+        assert_eq!(s.pictures.len(), 1);
     }
 
     #[test]
