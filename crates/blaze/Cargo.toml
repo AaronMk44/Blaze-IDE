@@ -24,12 +24,14 @@ notify.workspace = true
 pollster.workspace = true
 resvg.workspace = true
 rfd.workspace = true
+roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 syntect.workspace = true
 toml.workspace = true
 two-face.workspace = true
 uuid.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
