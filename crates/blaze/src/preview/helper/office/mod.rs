@@ -2,6 +2,7 @@
 //! not drawn like Office does.
 
 pub mod docx;
+pub mod pptx;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -114,6 +115,7 @@ pub fn inspect(path: &Path, kind: PreviewKind) -> Result<Info, String> {
     let mut pkg = Package::open(path)?;
     let outline = match kind {
         PreviewKind::Word => docx::outline(&mut pkg)?,
+        PreviewKind::Slides => pptx::outline(&mut pkg)?,
         _ => return Err("This isn't a Word or PowerPoint file.".into()),
     };
     Ok(Info::Outline(outline))
