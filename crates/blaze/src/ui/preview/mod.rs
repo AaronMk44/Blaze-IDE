@@ -3,6 +3,7 @@
 pub mod bar;
 pub mod image;
 pub mod pdf;
+pub mod table;
 pub mod zoom;
 
 use std::path::Path;

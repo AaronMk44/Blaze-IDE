@@ -40,8 +40,6 @@ impl Table {
     }
 }
 
-// The table view (coming in the next commits) reads these.
-#[allow(dead_code)]
 impl Table {
     /// All rows, the header included.
     pub fn rows(&self) -> usize {

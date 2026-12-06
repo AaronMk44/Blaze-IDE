@@ -45,6 +45,7 @@ libc = "0.2"
 
 # File previews
 csv = "1.4"
+egui_extras = { version = "0.38", default-features = false }
 hayro = { version = "0.9", features = ["embed-fonts"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "raster-images"] }
