@@ -440,7 +440,7 @@ fn code_view(
     }
 }
 
-fn text_view(
+pub(crate) fn text_view(
     ui: &mut Ui,
     path: &Path,
     file: &TextFile,

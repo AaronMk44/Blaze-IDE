@@ -1,0 +1,105 @@
+//! The thin bar above a preview: what the file is on the left, buttons on the right.
+
+
+use egui::{
+    Align, Button, Color32, CornerRadius, FontId, Label, Layout, RichText, Sense, Stroke, Ui,
+    UiBuilder, vec2,
+};
+
+use super::zoom::percent;
+use crate::files::load::format_size;
+use crate::theme::*;
+
+pub const BAR_HEIGHT: f32 = 32.0;
+
+/// The bar: `left` text, cut with "…" if it doesn't fit, and `right`'s widgets. `right`
+/// lays out from right to left, so add the rightmost widget first.
+pub fn bar(ui: &mut Ui, left: &str, right: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0, BG_PANEL_ALT);
+    painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, BORDER));
+    let inner = rect.shrink2(vec2(12.0, 0.0));
+    let mut ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    ui.spacing_mut().item_spacing.x = 4.0;
+    right(&mut ui);
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(
+            Label::new(
+                RichText::new(left)
+                    .font(FontId::proportional(SMALL_SIZE))
+                    .color(TEXT_MUTED),
+            )
+            .truncate(),
+        );
+    });
+}
+
+/// A small button for the bar.
+pub fn bar_button(ui: &mut Ui, text: &str, hint: &str) -> bool {
+    ui.add(
+        Button::new(RichText::new(text).font(FontId::proportional(SMALL_SIZE)).color(TEXT))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(vec2(26.0, 20.0)),
+    )
+    .on_hover_text(hint)
+    .clicked()
+}
+
+/// Segmented switch, e.g. ["Picture", "Source"]. Returns true when changed.
+pub fn switch(ui: &mut Ui, options: &[&str], selected: &mut usize) -> bool {
+    let mut changed = false;
+    let order: Vec<usize> = if ui.layout().prefer_right_to_left() {
+        (0..options.len()).rev().collect()
+    } else {
+        (0..options.len()).collect()
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for i in order {
+            let on = *selected == i;
+            let button = Button::new(
+                RichText::new(options[i])
+                    .font(FontId::proportional(SMALL_SIZE))
+                    .color(if on { TEXT } else { TEXT_MUTED }),
+            )
+            .fill(if on { BG_SELECTED } else { Color32::TRANSPARENT })
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::ZERO)
+            .min_size(vec2(0.0, 20.0));
+            if ui.add(button).clicked() && !on {
+                *selected = i;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// "1920 × 1080 · PNG · 245.0 KB · 63%".
+pub fn image_bar_text(width: u32, height: u32, format: &str, size: u64, zoom: f32) -> String {
+    format!(
+        "{width} × {height} · {format} · {} · {}",
+        format_size(size),
+        percent(zoom)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_bar_reads_size_format_and_zoom() {
+        assert_eq!(
+            image_bar_text(1920, 1080, "PNG", 250_880, 0.63),
+            "1920 × 1080 · PNG · 245.0 KB · 63%"
+        );
+    }
+}

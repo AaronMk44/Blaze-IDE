@@ -1,5 +1,9 @@
 //! The tab body for files shown as a preview: images, SVG, PDF, Word and PowerPoint.
 
+pub mod bar;
+pub mod image;
+pub mod zoom;
+
 use std::path::Path;
 use std::time::Instant;
 
@@ -18,10 +22,22 @@ pub fn show(
     path: &Path,
     file: &mut OpenFile,
     kind: PreviewKind,
-    _size: u64,
+    size: u64,
     wants: &mut Vec<Want>,
-    _font: &TermFont,
+    font: &TermFont,
 ) {
+    match kind {
+        PreviewKind::Image | PreviewKind::Svg => {
+            image::show(ui, path, file, kind, size, wants, font)
+        }
+        PreviewKind::Pdf | PreviewKind::Word | PreviewKind::Slides => {
+            waiting(ui, path, file, kind, wants)
+        }
+    }
+}
+
+/// Asks for the file's info and says "Loading preview…" (or why it failed).
+fn waiting(ui: &mut Ui, path: &Path, file: &mut OpenFile, kind: PreviewKind, wants: &mut Vec<Want>) {
     let version = file.version;
     let state = &mut file.preview;
     state.seen(Instant::now());
