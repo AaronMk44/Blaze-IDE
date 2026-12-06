@@ -54,6 +54,16 @@ pub fn show(
         });
     }
     if let Some(message) = state.failed(version) {
+        // A broken SVG is still text: show it under the note.
+        if let Some(Content::Preview {
+            source: Some(text), ..
+        }) = content.as_deref()
+            && kind == PreviewKind::Svg
+        {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            bar(ui, message, |_| {});
+            return text_view(ui, path, text, spans.as_deref(), font);
+        }
         return note(ui, message);
     }
     let Some((
@@ -90,11 +100,9 @@ pub fn show(
 
     // Ask for a picture drawn at the size it is shown (in steps), once the info is current.
     let long_px = image_px.max_elem() * zoom;
-    let long_side = match kind {
-        PreviewKind::Svg => size_step(long_px, STEPS[STEPS.len() - 1]),
-        _ => size_step(long_px, width.max(height)),
+    let job = Job::Draw {
+        long_side: draw_side(kind, long_px, width.max(height)),
     };
-    let job = Job::Draw { long_side };
     let picture_shown = !state.view.show_source || source.is_none();
     if picture_shown && info_version == version && state.needs(version, &Shot::Whole, &job) {
         wants.push(Want {
@@ -185,6 +193,16 @@ pub fn show(
     }
 }
 
+/// The long side to draw the picture at, shown `long_px` pixels long.
+fn draw_side(kind: PreviewKind, long_px: f32, original_long: u32) -> u32 {
+    match kind {
+        // Below the first step, an SVG is drawn at exactly the shown size: sharp.
+        PreviewKind::Svg if long_px < STEPS[0] as f32 => long_px.ceil().max(1.0) as u32,
+        PreviewKind::Svg => size_step(long_px, STEPS[STEPS.len() - 1]),
+        _ => size_step(long_px, original_long),
+    }
+}
+
 /// Squares of BG_HOVER and BORDER over `visible`, lined up with `origin`.
 fn checkerboard(painter: &Painter, visible: Rect, origin: Pos2) {
     if !visible.is_positive() {
@@ -268,5 +286,70 @@ mod tests {
                 .any(|w| matches!(w.job, crate::preview::protocol::Job::Draw { .. })),
             "{wants:?}"
         );
+    }
+
+    #[test]
+    fn a_broken_svg_still_shows_its_text() {
+        let t = crate::testutil::TempDir::new("broken-svg");
+        let path = t.path().join("logo.svg");
+        std::fs::write(&path, "<svg oops").unwrap();
+        let mut file = OpenFile {
+            version: 1,
+            content: Some(Arc::new(crate::files::load::load(&path))),
+            spans: None,
+            preview: PreviewState::default(),
+        };
+        let inspect = Want {
+            path: path.clone(),
+            version: 1,
+            kind: PreviewKind::Svg,
+            job: Job::Inspect,
+        };
+        file.preview
+            .received(&inspect, Err("Couldn't show this SVG: bad".into()));
+
+        let ctx = egui::Context::default();
+        let font = crate::theme::install_fonts(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(
+                ui,
+                &path,
+                &mut file,
+                PreviewKind::Svg,
+                9,
+                &mut Vec::new(),
+                &font,
+            );
+        });
+        output.textures_delta.clear();
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        for expected in ["Couldn't show this SVG: bad", "<svg oops"] {
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "{expected} not in {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_svg_is_drawn_at_the_size_it_is_shown() {
+        // Drawn bigger and shrunk, a small icon comes out rough.
+        assert_eq!(draw_side(PreviewKind::Svg, 16.0, 16), 16);
+        assert_eq!(draw_side(PreviewKind::Svg, 15.2, 16), 16);
+        // Bigger SVGs are drawn in steps, and may grow past their own size.
+        assert_eq!(draw_side(PreviewKind::Svg, 700.0, 16), 1024);
+        // Photos keep their steps, never above the original.
+        assert_eq!(draw_side(PreviewKind::Image, 16.0, 4000), 512);
+        assert_eq!(draw_side(PreviewKind::Image, 900.0, 600), 600);
     }
 }

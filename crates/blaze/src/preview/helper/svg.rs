@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{Options, Tree, fontdb};
+use resvg::usvg::{ImageHrefResolver, Options, Tree, fontdb};
 
 use crate::preview::Rgba;
 use crate::preview::protocol::Info;
@@ -48,7 +48,15 @@ pub fn draw(bytes: &[u8], long_side: u32) -> Result<Rgba, String> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Tree, String> {
-    let mut options = Options::default();
+    let mut options = Options {
+        // `<image href="...">` may name any path, even a network share that Windows would
+        // sign in to. Only pictures inside the SVG itself (data: URLs) are drawn.
+        image_href_resolver: ImageHrefResolver {
+            resolve_data: ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..Options::default()
+    };
     // Loading the system fonts takes a moment, so only for SVGs with text, once.
     if bytes.windows(5).any(|w| w == b"<text") {
         static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
@@ -102,6 +110,33 @@ mod tests {
     fn svg_text_does_not_fail() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><text x="1" y="15">Hi</text></svg>"#;
         assert!(draw(svg, 40).is_ok());
+    }
+
+    /// An SVG showing `href` in a 4×4 `<image>`.
+    fn svg_with_image(href: &str) -> String {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="4"><image width="4" height="4" xlink:href="{href}"/></svg>"#
+        )
+    }
+
+    #[test]
+    fn an_svg_cannot_pull_in_files_from_disk() {
+        // A path in an SVG could point anywhere, even at a network share.
+        let t = crate::testutil::TempDir::new("svg-href");
+        let red = t.path().join("red.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+            .save_with_format(&red, image::ImageFormat::Png)
+            .unwrap();
+        let svg = svg_with_image(&red.to_string_lossy());
+        let out = draw(svg.as_bytes(), 4).unwrap();
+        assert_eq!(out.pixels[..4], [0, 0, 0, 0], "the file was read");
+    }
+
+    #[test]
+    fn pictures_inside_the_svg_still_draw() {
+        let inner = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Crect width='4' height='4' fill='%23ff0000'/%3E%3C/svg%3E";
+        let out = draw(svg_with_image(inner).as_bytes(), 4).unwrap();
+        assert_eq!(out.pixels[..4], [255, 0, 0, 255]);
     }
 
     #[test]

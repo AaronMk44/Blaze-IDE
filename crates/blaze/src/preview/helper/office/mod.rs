@@ -13,6 +13,7 @@ use roxmltree::{Document, Node};
 
 use super::raster;
 use crate::files::load::PREVIEW_LIMIT;
+use crate::preview::outline::{Block, Outline};
 use crate::preview::protocol::Info;
 use crate::preview::{PreviewKind, Rgba};
 
@@ -20,6 +21,19 @@ use crate::preview::{PreviewKind, Rgba};
 pub const MAX_PART: u64 = 50 * 1024 * 1024;
 pub const NOT_A_ZIP: &str =
     "Couldn't read this file: it may be password-protected, or an old .doc/.ppt file.";
+
+// Blaze lays out the outline's text, so it must stay a size Blaze can hold: a small file
+// can unpack to a 50 MB paragraph.
+/// Most characters kept in one paragraph or title; the rest becomes "…".
+pub const MAX_PARAGRAPH: usize = 20_000;
+/// Most characters kept in one table cell.
+pub const MAX_CELL: usize = 2_000;
+/// Most characters in the whole outline.
+pub const MAX_TEXT: usize = 2_000_000;
+/// Most blocks (paragraphs, pictures, table rows) in the whole outline.
+pub const MAX_BLOCKS: usize = 50_000;
+/// Ends an outline that was cut short.
+pub const REST_NOT_SHOWN: &str = "[the rest isn't shown]";
 
 /// An open Office file.
 pub struct Package {
@@ -113,12 +127,113 @@ pub fn resolve(part: &str, target: &str) -> String {
 
 pub fn inspect(path: &Path, kind: PreviewKind) -> Result<Info, String> {
     let mut pkg = Package::open(path)?;
-    let outline = match kind {
+    let mut outline = match kind {
         PreviewKind::Word => docx::outline(&mut pkg)?,
         PreviewKind::Slides => pptx::outline(&mut pkg)?,
         _ => return Err("This isn't a Word or PowerPoint file.".into()),
     };
+    cap(&mut outline);
     Ok(Info::Outline(outline))
+}
+
+/// What's left of the outline's limits.
+struct Budget {
+    chars: usize,
+    blocks: usize,
+}
+
+/// Cut the outline to the limits above.
+fn cap(outline: &mut Outline) {
+    let mut budget = Budget {
+        chars: MAX_TEXT,
+        blocks: MAX_BLOCKS,
+    };
+    match outline {
+        Outline::Document(blocks) => {
+            cap_blocks(blocks, &mut budget);
+        }
+        Outline::Slides(slides) => {
+            for i in 0..slides.len() {
+                let slide = &mut slides[i];
+                cap_runs(&mut slide.title, MAX_PARAGRAPH, &mut budget);
+                if cap_blocks(&mut slide.body, &mut budget) {
+                    slide.notes.clear();
+                    slides.truncate(i + 1);
+                    return;
+                }
+                if cap_blocks(&mut slide.notes, &mut budget) {
+                    slides.truncate(i + 1);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// True if the limits ran out: the blocks from there on are replaced by a note.
+fn cap_blocks(blocks: &mut Vec<Block>, budget: &mut Budget) -> bool {
+    for i in 0..blocks.len() {
+        if budget.blocks == 0 || budget.chars == 0 {
+            blocks.truncate(i);
+            blocks.push(Block::Placeholder(REST_NOT_SHOWN.into()));
+            return true;
+        }
+        budget.blocks -= 1;
+        match &mut blocks[i] {
+            Block::Heading { runs, .. } | Block::Paragraph { runs, .. } => {
+                cap_runs(runs, MAX_PARAGRAPH, budget);
+            }
+            Block::Table { rows } => {
+                // Each row after the first counts as a block too.
+                rows.truncate(budget.blocks + 1);
+                budget.blocks -= rows.len().saturating_sub(1);
+                for cell in rows.iter_mut().flatten() {
+                    cap_text(cell, MAX_CELL, budget);
+                }
+            }
+            Block::Picture { .. } | Block::Placeholder(_) => {}
+        }
+    }
+    false
+}
+
+/// Keep at most `limit` characters of the runs (and what the budget allows), then "…".
+fn cap_runs(runs: &mut Vec<crate::preview::outline::Run>, limit: usize, budget: &mut Budget) {
+    let mut left = limit.min(budget.chars);
+    for (i, run) in runs.iter_mut().enumerate() {
+        let n = run.text.chars().count();
+        if n <= left {
+            left -= n;
+            budget.chars -= n;
+            continue;
+        }
+        cut(&mut run.text, left);
+        budget.chars -= left;
+        runs.truncate(i + 1);
+        return;
+    }
+}
+
+/// Keep at most `limit` characters of `text` (and what the budget allows), then "…".
+fn cap_text(text: &mut String, limit: usize, budget: &mut Budget) {
+    let keep = limit.min(budget.chars);
+    let n = text.chars().count();
+    if n <= keep {
+        budget.chars -= n;
+    } else {
+        cut(text, keep);
+        budget.chars -= keep;
+    }
+}
+
+/// Cut `text` to its first `chars` characters and add "…".
+fn cut(text: &mut String, chars: usize) {
+    let end = text
+        .char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(i, _)| i);
+    text.truncate(end);
+    text.push('…');
 }
 
 /// A picture inside the file, drawn like any image.
@@ -252,6 +367,127 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::testutil::TempDir;
+
+    use crate::preview::outline::{Block, Outline, Run, Slide};
+
+    fn para(text: &str) -> Block {
+        Block::Paragraph {
+            runs: vec![Run {
+                text: text.into(),
+                bold: false,
+                italic: false,
+            }],
+            list_level: None,
+        }
+    }
+
+    fn para_text(block: &Block) -> &str {
+        match block {
+            Block::Paragraph { runs, .. } => &runs[0].text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_long_paragraph_is_cut() {
+        let mut outline = Outline::Document(vec![para(&"é".repeat(MAX_PARAGRAPH + 500))]);
+        cap(&mut outline);
+        let Outline::Document(blocks) = &outline else {
+            unreachable!()
+        };
+        let text = para_text(&blocks[0]);
+        assert_eq!(text.chars().count(), MAX_PARAGRAPH + 1);
+        assert!(text.ends_with('…'));
+    }
+
+    #[test]
+    fn a_long_table_cell_is_cut() {
+        let mut outline = Outline::Document(vec![Block::Table {
+            rows: vec![vec!["x".repeat(MAX_CELL * 2), "short".into()]],
+        }]);
+        cap(&mut outline);
+        let Outline::Document(blocks) = &outline else {
+            unreachable!()
+        };
+        let Block::Table { rows } = &blocks[0] else {
+            unreachable!()
+        };
+        assert_eq!(rows[0][0].chars().count(), MAX_CELL + 1);
+        assert_eq!(rows[0][1], "short");
+    }
+
+    #[test]
+    fn a_huge_document_stops_with_a_note() {
+        let mut outline = Outline::Document(vec![para("word"); MAX_BLOCKS + 10]);
+        cap(&mut outline);
+        let Outline::Document(blocks) = &outline else {
+            unreachable!()
+        };
+        assert_eq!(blocks.len(), MAX_BLOCKS + 1);
+        assert_eq!(
+            blocks[MAX_BLOCKS],
+            Block::Placeholder(REST_NOT_SHOWN.into())
+        );
+    }
+
+    #[test]
+    fn the_whole_outline_has_a_text_limit() {
+        let count = MAX_TEXT / MAX_PARAGRAPH + 5;
+        let mut outline = Outline::Document(vec![para(&"x".repeat(MAX_PARAGRAPH)); count]);
+        cap(&mut outline);
+        let Outline::Document(blocks) = &outline else {
+            unreachable!()
+        };
+        let total: usize = blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Paragraph { .. }))
+            .map(|b| para_text(b).chars().count())
+            .sum();
+        assert!(total <= MAX_TEXT + 1, "{total}");
+        assert_eq!(
+            blocks.last(),
+            Some(&Block::Placeholder(REST_NOT_SHOWN.into()))
+        );
+    }
+
+    #[test]
+    fn slides_after_the_limit_are_dropped() {
+        let slide = Slide {
+            title: vec![Run {
+                text: "t".repeat(MAX_PARAGRAPH * 2),
+                bold: false,
+                italic: false,
+            }],
+            body: vec![para("x"); MAX_BLOCKS / 2],
+            notes: Vec::new(),
+        };
+        let mut outline = Outline::Slides(vec![slide; 5]);
+        cap(&mut outline);
+        let Outline::Slides(slides) = &outline else {
+            unreachable!()
+        };
+        assert_eq!(slides[0].title[0].text.chars().count(), MAX_PARAGRAPH + 1);
+        assert!(slides.len() < 5, "{} slides kept", slides.len());
+        assert_eq!(
+            slides.last().unwrap().body.last(),
+            Some(&Block::Placeholder(REST_NOT_SHOWN.into()))
+        );
+    }
+
+    #[test]
+    fn inspect_cuts_long_paragraphs() {
+        let t = TempDir::new("office-cap");
+        let long = "a".repeat(MAX_PARAGRAPH + 100);
+        let doc = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{long}</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let path = package(&t, "x.docx", &[("word/document.xml", doc.as_bytes())]);
+        let Info::Outline(Outline::Document(blocks)) = inspect(&path, PreviewKind::Word).unwrap()
+        else {
+            panic!("not a document outline")
+        };
+        assert_eq!(para_text(&blocks[0]).chars().count(), MAX_PARAGRAPH + 1);
+    }
 
     #[test]
     fn resolve_handles_relative_and_absolute_targets() {

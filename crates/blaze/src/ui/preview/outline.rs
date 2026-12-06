@@ -7,8 +7,8 @@ use std::time::Instant;
 use blaze_term::TermFont;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Color32, CornerRadius, FontId, Frame, Id, Label, Margin, Rect, RichText, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use super::bar::bar;
@@ -91,7 +91,17 @@ pub fn show(
         return note(ui, "Loading preview…");
     };
     ui.spacing_mut().item_spacing = Vec2::ZERO;
-    bar(ui, &outline_bar_text(outline), |_| {});
+    let cache_id = Id::unique(("preview-outline-heights", path));
+    let mut cache = ui
+        .data_mut(|d| d.remove_temp::<Heights>(cache_id))
+        .filter(|c| c.version == *info_version)
+        .unwrap_or_else(|| Heights {
+            version: *info_version,
+            bar: outline_bar_text(outline),
+            width: 0.0,
+            items: Vec::new(),
+        });
+    bar(ui, &cache.bar, |_| {});
     match outline {
         Outline::Document(blocks) if blocks.is_empty() => {
             return note(ui, "This document has no text.");
@@ -103,39 +113,70 @@ pub fn show(
     }
 
     let mut draw = Drawer {
-        path,
         version,
-        kind,
         state,
-        wants,
-        ask: *info_version == version,
         ppp: ui.ctx().pixels_per_point(),
+        measuring: false,
         near: Vec::new(),
+        asked: Vec::new(),
+    };
+    let items = match outline {
+        Outline::Document(blocks) => blocks.len(),
+        Outline::Slides(slides) => slides.len(),
     };
     ScrollArea::vertical()
         .id_salt(Id::unique(("preview-outline", path)))
         .auto_shrink(false)
-        .show(ui, |ui| {
+        .show_viewport(ui, |ui, viewport| {
             let room = ui.available_width();
             let width = (room - 32.0).clamp(80.0, COLUMN);
             let side = ((room - width) / 2.0).max(0.0);
-            ui.add_space(16.0);
-            ui.horizontal_top(|ui| {
-                ui.add_space(side);
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    match outline {
-                        Outline::Document(blocks) => draw.blocks(ui, blocks, TEXT),
-                        Outline::Slides(slides) => {
-                            for (i, slide) in slides.iter().enumerate() {
-                                draw.slide(ui, i, slide);
-                            }
-                        }
+            if cache.width != width || cache.items.len() != items {
+                cache.width = width;
+                cache.items = draw.measure(ui, outline, width);
+            }
+            let total = TOP_GAP + cache.items.iter().sum::<f32>() + BOTTOM_GAP;
+            let (rect, _) = ui.allocate_exact_size(vec2(room, total), Sense::hover());
+            // Items in view, and one view height either side so pictures load early.
+            let near = viewport.expand2(vec2(0.0, viewport.height()));
+            let mut top = TOP_GAP;
+            for (i, height) in cache.items.iter_mut().enumerate() {
+                if top + *height >= near.top() && top <= near.bottom() {
+                    let min = rect.min + vec2(side, top);
+                    let mut item = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt(("outline-item", i))
+                            .max_rect(Rect::from_min_size(min, vec2(width, f32::INFINITY)))
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    draw.item(&mut item, outline, i);
+                    let drawn = item.cursor().top() - min.y;
+                    // A picture's shape is known only once it arrives.
+                    if (drawn - *height).abs() > 0.5 {
+                        *height = drawn;
+                        ui.ctx().request_repaint();
                     }
-                });
-            });
-            ui.add_space(24.0);
+                }
+                top += *height;
+            }
         });
+    ui.data_mut(|d| d.insert_temp(cache_id, cache));
+
+    // One ask per picture, at the biggest size it's shown at.
+    if *info_version == version {
+        for (entry, long_side) in draw.asked {
+            let shot = Shot::Embedded(entry.clone());
+            let job = Job::Embedded { entry, long_side };
+            if state.needs(version, &shot, &job) {
+                wants.push(Want {
+                    path: path.to_path_buf(),
+                    version,
+                    kind,
+                    job,
+                });
+            }
+        }
+    }
 
     // Keep only the pictures in or near the view.
     let near = draw.near;
@@ -144,21 +185,70 @@ pub fn show(
         .retain(|shot, _| !matches!(shot, Shot::Embedded(e) if !near.contains(e)));
 }
 
+/// Space above the first item and below the last.
+const TOP_GAP: f32 = 16.0;
+const BOTTOM_GAP: f32 = 24.0;
+
+/// Each item's height (a block, or a slide card) at one column width, so only the items in
+/// view are drawn. Also the bar text, so the words aren't counted every frame.
+#[derive(Clone, Default)]
+struct Heights {
+    version: u64,
+    bar: String,
+    width: f32,
+    items: Vec<f32>,
+}
+
 /// Draws blocks and collects the pictures to ask for.
 struct Drawer<'a> {
-    path: &'a Path,
     version: u64,
-    kind: PreviewKind,
     state: &'a PreviewState,
-    wants: &'a mut Vec<Want>,
-    /// The info is for the current version, so pictures can be asked for.
-    ask: bool,
     ppp: f32,
+    /// Only finding sizes: nothing is asked for or kept.
+    measuring: bool,
     /// Pictures in or near the view this frame.
     near: Vec<String>,
+    /// Pictures to ask for, each at the biggest size it's shown at this frame.
+    asked: Vec<(String, u32)>,
 }
 
 impl Drawer<'_> {
+    /// Every item's height at `width`, found by laying them out unseen.
+    fn measure(&mut self, ui: &mut Ui, outline: &Outline, width: f32) -> Vec<f32> {
+        let mut unseen = ui.new_child(
+            UiBuilder::new()
+                .id_salt("outline-measure")
+                .max_rect(Rect::from_min_size(
+                    ui.min_rect().min,
+                    vec2(width, f32::INFINITY),
+                ))
+                .layout(Layout::top_down(Align::Min))
+                .invisible(),
+        );
+        self.measuring = true;
+        let count = match outline {
+            Outline::Document(blocks) => blocks.len(),
+            Outline::Slides(slides) => slides.len(),
+        };
+        let heights = (0..count)
+            .map(|i| {
+                let top = unseen.cursor().top();
+                self.item(&mut unseen, outline, i);
+                unseen.cursor().top() - top
+            })
+            .collect();
+        self.measuring = false;
+        heights
+    }
+
+    /// One top-level block, or one slide card.
+    fn item(&mut self, ui: &mut Ui, outline: &Outline, i: usize) {
+        match outline {
+            Outline::Document(blocks) => self.block(ui, &blocks[i], TEXT),
+            Outline::Slides(slides) => self.slide(ui, i, &slides[i]),
+        }
+    }
+
     fn blocks(&mut self, ui: &mut Ui, blocks: &[Block], color: Color32) {
         for block in blocks {
             self.block(ui, block, color);
@@ -256,7 +346,7 @@ impl Drawer<'_> {
         let size = vec2(width, width * aspect);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let view = ui.clip_rect();
-        if !view.expand2(vec2(0.0, view.height())).intersects(rect) {
+        if self.measuring || !view.expand2(vec2(0.0, view.height())).intersects(rect) {
             return; // far from the view: not asked for, not drawn
         }
         self.near.push(entry.to_string());
@@ -272,20 +362,10 @@ impl Drawer<'_> {
                     .rect_stroke(rect, 4, Stroke::new(1.0, BORDER), StrokeKind::Inside);
             }
         }
-        if self.ask {
-            let long_side = size_step(size.max_elem() * self.ppp, STEPS[STEPS.len() - 1]);
-            let job = Job::Embedded {
-                entry: entry.to_string(),
-                long_side,
-            };
-            if self.state.needs(self.version, &shot, &job) {
-                self.wants.push(Want {
-                    path: self.path.to_path_buf(),
-                    version: self.version,
-                    kind: self.kind,
-                    job,
-                });
-            }
+        let long_side = size_step(size.max_elem() * self.ppp, STEPS[STEPS.len() - 1]);
+        match self.asked.iter_mut().find(|(e, _)| e == entry) {
+            Some((_, biggest)) => *biggest = (*biggest).max(long_side),
+            None => self.asked.push((entry.to_string(), long_side)),
         }
     }
 }
@@ -381,6 +461,7 @@ mod tests {
     use crate::preview::outline::{Block, Run, Slide};
     use crate::preview::protocol::Info;
     use crate::preview::state::PreviewState;
+    use crate::workers::preview::{Done, Picture};
     use std::sync::Arc;
 
     fn run(text: &str) -> Run {
@@ -438,6 +519,189 @@ mod tests {
         assert_eq!(heading_size(9), 13.0);
     }
 
+    fn file_with(outline: Outline) -> OpenFile {
+        let kind = match outline {
+            Outline::Document(_) => PreviewKind::Word,
+            Outline::Slides(_) => PreviewKind::Slides,
+        };
+        let mut file = OpenFile {
+            version: 1,
+            content: Some(Arc::new(Content::Preview {
+                kind,
+                size: 9000,
+                source: None,
+            })),
+            spans: None,
+            preview: PreviewState::default(),
+        };
+        file.preview.info = Some((1, Info::Outline(outline)));
+        file
+    }
+
+    /// A context whose fonts are in place (they take effect from the next frame).
+    fn ready_ctx() -> (egui::Context, TermFont) {
+        let ctx = egui::Context::default();
+        let font = crate::theme::install_fonts(&ctx);
+        ctx.run_ui(tab_input(), |_| {}).textures_delta.clear();
+        (ctx, font)
+    }
+
+    fn tab_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 900.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// One frame of the outline in an 800×900 tab; returns every painted shape.
+    fn draw_frame(
+        ctx: &egui::Context,
+        file: &mut OpenFile,
+        wants: &mut Vec<Want>,
+        font: &TermFont,
+    ) -> Vec<egui::Shape> {
+        let path = match file.content.as_deref() {
+            Some(Content::Preview {
+                kind: PreviewKind::Slides,
+                ..
+            }) => "deck.pptx",
+            _ => "plan.docx",
+        };
+        let mut output = ctx.run_ui(tab_input(), |ui| {
+            show(ui, Path::new(path), file, wants, font);
+        });
+        output.textures_delta.clear(); // no painter here
+        // Unseen drawing leaves empty placeholders: not painted.
+        output
+            .shapes
+            .into_iter()
+            .map(|s| s.shape)
+            .filter(|s| !matches!(s, egui::Shape::Noop))
+            .collect()
+    }
+
+    fn texts(shapes: &[egui::Shape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn embedded(wants: &[Want]) -> Vec<Want> {
+        wants
+            .iter()
+            .filter(|w| matches!(w.job, Job::Embedded { .. }))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn a_picture_shown_twice_is_asked_for_once_at_the_bigger_size() {
+        // Two sizes for one picture used to ask for each in turn, forever.
+        let logo = |side: f32| Block::Picture {
+            entry: "word/media/logo.png".into(),
+            size_pt: Some([side, side]),
+        };
+        let mut file = file_with(Outline::Document(vec![logo(100.0), logo(400.0)]));
+        let (ctx, font) = ready_ctx();
+        let mut wants = Vec::new();
+        draw_frame(&ctx, &mut file, &mut wants, &font);
+        let asked = embedded(&wants);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(
+            matches!(asked[0].job, Job::Embedded { long_side, .. } if long_side >= 400),
+            "{asked:?}"
+        );
+
+        let texture = ctx.load_texture(
+            "logo",
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 255]),
+            egui::TextureOptions::LINEAR,
+        );
+        let picture = Picture {
+            texture,
+            size: [1, 1],
+        };
+        file.preview.received(&asked[0], Ok(Done::Picture(picture)));
+        wants.clear();
+        draw_frame(&ctx, &mut file, &mut wants, &font);
+        assert_eq!(embedded(&wants), Vec::new(), "asked again once it arrived");
+    }
+
+    #[test]
+    fn a_long_document_only_draws_what_is_in_view() {
+        let blocks = (0..3000)
+            .map(|i| Block::Table {
+                rows: vec![vec![format!("Cell {i}")]],
+            })
+            .collect();
+        let mut file = file_with(Outline::Document(blocks));
+        let (ctx, font) = ready_ctx();
+        // The first frame finds the sizes; the next ones reuse them.
+        for _ in 0..2 {
+            let shapes = draw_frame(&ctx, &mut file, &mut Vec::new(), &font);
+            assert!(texts(&shapes).iter().any(|t| t == "Cell 0"));
+            assert!(shapes.len() < 500, "{} shapes painted", shapes.len());
+        }
+    }
+
+    #[test]
+    fn the_outline_stops_repainting_once_its_sizes_are_found() {
+        // If drawn heights didn't match the found ones, it would repaint forever.
+        let mut blocks = Vec::new();
+        for i in 0..40 {
+            blocks.push(Block::Heading {
+                level: 2,
+                runs: vec![run(&format!("Part {i}"))],
+            });
+            blocks.push(Block::Paragraph {
+                runs: vec![run(&"some words here ".repeat(30))],
+                list_level: Some(1),
+            });
+            blocks.push(Block::Table {
+                rows: vec![
+                    vec!["Name".into(), "Count".into()],
+                    vec!["a".into(), "1".into()],
+                ],
+            });
+            blocks.push(Block::Picture {
+                entry: format!("word/media/{i}.png"),
+                size_pt: Some([123.4, 77.7]),
+            });
+            blocks.push(Block::Placeholder("[chart]".into()));
+        }
+        let mut file = file_with(Outline::Document(blocks));
+        let (ctx, font) = ready_ctx();
+        ctx.set_pixels_per_point(1.25);
+        let mut settled = false;
+        for frame in 0..5 {
+            // A second per frame, so the scroll bar's fade-in animation ends.
+            let input = egui::RawInput {
+                time: Some(f64::from(frame)),
+                ..tab_input()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                show(
+                    ui,
+                    Path::new("plan.docx"),
+                    &mut file,
+                    &mut Vec::new(),
+                    &font,
+                );
+            });
+            output.textures_delta.clear();
+            settled = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                == std::time::Duration::MAX;
+        }
+        assert!(settled, "still repainting after 5 frames");
+    }
+
     #[test]
     fn slide_cards_are_painted() {
         let outline = Outline::Slides(vec![
@@ -461,42 +725,10 @@ mod tests {
                 notes: Vec::new(),
             },
         ]);
-        let mut file = OpenFile {
-            version: 1,
-            content: Some(Arc::new(Content::Preview {
-                kind: PreviewKind::Slides,
-                size: 9000,
-                source: None,
-            })),
-            spans: None,
-            preview: PreviewState::default(),
-        };
-        file.preview.info = Some((1, Info::Outline(outline)));
-
-        let ctx = egui::Context::default();
-        let font = crate::theme::install_fonts(&ctx);
-        let input = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(800.0, 900.0),
-            )),
-            ..Default::default()
-        };
-        // The fonts take effect from the next frame.
-        ctx.run_ui(input(), |_| {}).textures_delta.clear();
+        let mut file = file_with(outline);
+        let (ctx, font) = ready_ctx();
         let mut wants = Vec::new();
-        let mut output = ctx.run_ui(input(), |ui| {
-            show(ui, Path::new("deck.pptx"), &mut file, &mut wants, &font);
-        });
-        output.textures_delta.clear(); // no painter here
-        let texts: Vec<String> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-                _ => None,
-            })
-            .collect();
+        let texts = texts(&draw_frame(&ctx, &mut file, &mut wants, &font));
         for expected in [
             "Slide 1",
             "Slide 2",

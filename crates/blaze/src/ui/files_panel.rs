@@ -424,6 +424,9 @@ fn code_view(
         let (kind, size) = (*kind, *size);
         return crate::ui::preview::show(ui, path, file, kind, size, wants, font);
     }
+    if let Some(Content::Table { .. }) = file.content.as_deref() {
+        return crate::ui::preview::table::show(ui, path, file, font);
+    }
     match file.content.as_deref() {
         None => note(ui, "Loading…"),
         Some(Content::Missing) => note(ui, "This file was deleted."),
@@ -434,16 +437,7 @@ fn code_view(
             note(ui, &format!("Too large to show — {}", format_size(*size)))
         }
         Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
-        Some(Content::Preview { .. }) => {} // drawn above
-        Some(Content::Table { table, text }) => crate::ui::preview::table::show(
-            ui,
-            path,
-            table,
-            text,
-            file.spans.as_deref(),
-            &mut file.preview.view,
-            font,
-        ),
+        Some(Content::Preview { .. } | Content::Table { .. }) => {} // drawn above
         Some(Content::Text(text)) => text_view(ui, path, text, file.spans.as_deref(), font),
     }
 }

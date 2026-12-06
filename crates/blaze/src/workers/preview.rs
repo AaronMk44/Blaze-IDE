@@ -189,6 +189,28 @@ fn prune_done(done: &mut HashSet<Want>, wanted: &[Want]) {
     done.retain(|w| wanted.contains(w));
 }
 
+/// Take every waiting list and keep the newest. A false return means the app is gone.
+fn take_newest(
+    lists: &Receiver<Vec<Want>>,
+    wanted: &mut Vec<Want>,
+    done: &mut HashSet<Want>,
+) -> bool {
+    loop {
+        match lists.try_recv() {
+            Ok(list) => use_list(list, wanted, done),
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+/// Switch to `list`. Every list prunes `done`, even one replaced at once: a want that left
+/// and came back has lost its picture, so it must be asked again.
+fn use_list(list: Vec<Want>, wanted: &mut Vec<Want>, done: &mut HashSet<Want>) {
+    prune_done(done, &list);
+    *wanted = list;
+}
+
 type ReplyResult = io::Result<Option<(Reply, Vec<u8>)>>;
 
 /// A started helper, with a thread reading its replies. Its process, if it has one, is in
@@ -217,14 +239,9 @@ impl Thread {
         let mut last_work = Instant::now();
         loop {
             // Always work from the newest list.
-            loop {
-                match self.wants.try_recv() {
-                    Ok(list) => wanted = list,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return self.close(),
-                }
+            if !take_newest(&self.wants, &mut wanted, &mut done) {
+                return self.close();
             }
-            prune_done(&mut done, &wanted);
             let Some(want) = next_want(&wanted, &done).cloned() else {
                 // Nothing to do: wait for a new list, closing the helper once it sits idle.
                 let next = if self.helper.is_some() {
@@ -236,7 +253,7 @@ impl Thread {
                         .map_err(|_| RecvTimeoutError::Disconnected)
                 };
                 match next {
-                    Ok(list) => wanted = list,
+                    Ok(list) => use_list(list, &mut wanted, &mut done),
                     Err(RecvTimeoutError::Timeout) => self.close(),
                     Err(RecvTimeoutError::Disconnected) => return self.close(),
                 }
@@ -448,6 +465,20 @@ mod tests {
         let mut done = HashSet::from([a, b.clone()]);
         prune_done(&mut done, std::slice::from_ref(&b));
         assert_eq!(done, HashSet::from([b]));
+    }
+
+    #[test]
+    fn a_want_that_left_and_came_back_while_busy_is_asked_again() {
+        // A was done; then [B] and [A] arrive together. The page dropped A's picture when it
+        // left, so A must be asked again.
+        let (a, b) = (want("a", Job::Inspect), want("b", Job::Inspect));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut wanted = vec![a.clone()];
+        let mut done = HashSet::from([a.clone()]);
+        tx.send(vec![b]).unwrap();
+        tx.send(vec![a.clone()]).unwrap();
+        assert!(take_newest(&rx, &mut wanted, &mut done));
+        assert_eq!(next_want(&wanted, &done), Some(&a));
     }
 
     #[test]
