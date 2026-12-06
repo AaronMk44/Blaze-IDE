@@ -221,6 +221,7 @@ impl App {
             cfg.ui.active_project = cfg.projects.first().map(|p| p.id.clone());
         }
 
+        let preview = PreviewWorker::spawn(ctx.clone(), this_program(), Timing::default());
         let app = Self {
             claude: find_claude(cfg.claude_path.as_deref()),
             cfg,
@@ -239,11 +240,11 @@ impl App {
             quick_open: None,
             watching: Vec::new(),
             titled_waiting: 0,
-            memory: MemoryMeter::spawn(ctx.clone()),
+            memory: MemoryMeter::spawn(ctx.clone(), preview.helper_pid()),
             writer: ConfigWriter::spawn(cfg_path),
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
             files_worker: files_worker::spawn(ctx.clone()),
-            preview: PreviewWorker::spawn(ctx.clone(), this_program(), Timing::default()),
+            preview,
             picker: FolderPicker::default(),
         };
         app.track();

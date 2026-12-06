@@ -10,8 +10,6 @@ mod launch;
 mod logo;
 mod memory;
 mod model;
-// Built up over several commits; the files panel uses all of it at the end.
-#[allow(dead_code)]
 mod preview;
 mod project_info;
 mod shortcuts;

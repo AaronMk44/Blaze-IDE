@@ -28,6 +28,10 @@ cargo test -p blaze            # config, launch args, session rows, workers
 - Right: the project's files. Click a folder to open it, click a file to show it in a tab.
   Middle-click or × closes a tab. Files changed on disk since Blaze started get a green **M**;
   the header counts files changed since the selected session started.
+- Previews: images (PNG, JPEG, GIF, WebP, BMP, ICO) and SVG show as pictures you can zoom
+  (Fit, 1:1, −/+, Ctrl+wheel). PDFs show their pages. CSV and TSV files show as a table.
+  Word (.docx) and PowerPoint (.pptx) files show as a readable outline. SVG, CSV and TSV can
+  switch to their text. Previews refresh when the file changes on disk.
 - Add a project with the `+` next to PROJECTS. It finds the Claude sessions you already ran there,
   and lists other folders that have Claude history so you can add them in one click.
 - An orange dot and **needs you** mean a session is waiting on a choice from you (a permission
@@ -140,9 +144,25 @@ It only reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). It never 
     only redraws. The rules and the screens they were tuned on are in
     `crates/blaze/src/status.rs` and `crates/blaze/tests/fixtures/screens/`. To capture a
     screen: `cargo run -p blaze-term --example screen -- <seconds> <program> [args...]`.
-  - Memory in the footer is what Blaze alone uses: private bytes on Windows (what Task
-    Manager shows), anonymous resident memory on Linux, the physical footprint on macOS.
-    Measured in a debug build with one project and three code tabs open: about 44 MB.
+  - Memory in the footer is what Blaze uses, plus the preview helper while it runs: private
+    bytes on Windows (what Task Manager shows), anonymous resident memory on Linux, the
+    physical footprint on macOS. Measured in a debug build with one project and three code
+    tabs open: about 44 MB.
+  - Previews:
+    - Blaze never decodes an image, PDF or Office file itself. A helper process (the same
+      program, started as `blaze --preview-helper`) does it, so a broken file can't crash
+      Blaze or its sessions. The helper starts when a preview needs it and quits after 30 s
+      with nothing to do. An answer that takes over 10 s ends the helper, and the tab says
+      the file took too long.
+    - Files over 100 MB, and images over 50 megapixels, aren't previewed. Pictures are drawn
+      at most 4096 px on their long side, at the size they are shown. PDFs draw only the
+      pages in view. A preview out of sight for 30 s drops its pixels.
+    - CSV and TSV use the text limits above (no table over 20 MB). Column widths come from
+      the first 200 rows.
+    - Word and PowerPoint files are shown as an outline: headings, paragraphs, lists,
+      tables, pictures and speaker notes, in order. The page layout, fonts and charts are
+      not drawn (charts and diagrams show as `[chart]` / `[diagram]`). Old `.doc` / `.ppt`
+      files and password-protected files aren't supported.
   - Killing Blaze ends the `claude` processes it started. On Windows Blaze puts itself in a
     job object that ends everything it started if Blaze crashes or is killed. On a normal exit
     Blaze closes the terminals and Windows then ends the sessions in them (a few seconds later
