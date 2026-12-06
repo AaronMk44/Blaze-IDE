@@ -13,6 +13,7 @@ use crate::config::{self, Config, Project};
 use crate::files::project::ProjectFiles;
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::project_info;
+use crate::status;
 use crate::stopper::{StopAction, Stopper};
 use crate::workers::config_writer::ConfigWriter;
 use crate::workers::files::{
@@ -24,6 +25,8 @@ use crate::{theme, ui};
 
 /// Wait this long after the last keystroke in the Folder field before checking it.
 const DETECT_DELAY: Duration = Duration::from_millis(250);
+/// A terminal this quiet may be waiting on you; check its screen.
+const QUIET_BEFORE_CHECK: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub struct ProjectSessions {
@@ -42,6 +45,10 @@ pub struct Live {
     pub started: SystemTime,
     pub term: Terminal,
     pub stopper: Option<Stopper>,
+    /// Waiting on a choice from you (see [`status::needs_you`]).
+    pub needs_you: bool,
+    /// The output time the screen was last checked at, so a quiet screen is checked once.
+    checked: Option<Instant>,
 }
 
 impl Live {
@@ -170,6 +177,8 @@ pub struct App {
     pub files: HashMap<String, ProjectFiles>,
     /// Project folders the files worker watches now.
     watching: Vec<PathBuf>,
+    /// The "needs you" count in the window title.
+    titled_waiting: usize,
     writer: ConfigWriter,
     worker: SessionWorker,
     files_worker: FilesWorker,
@@ -216,6 +225,7 @@ impl App {
             focus_terminal: false,
             files: HashMap::new(),
             watching: Vec::new(),
+            titled_waiting: 0,
             writer: ConfigWriter::spawn(cfg_path),
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
             files_worker: files_worker::spawn(ctx.clone()),
@@ -264,6 +274,22 @@ impl App {
 
     pub fn total_running(&self) -> usize {
         self.live.iter().filter(|l| l.running()).count()
+    }
+
+    pub fn needs_you_in(&self, project_id: &str) -> usize {
+        self.live
+            .iter()
+            .filter(|l| l.project == project_id && l.needs_you)
+            .count()
+    }
+
+    pub fn total_needs_you(&self) -> usize {
+        self.live.iter().filter(|l| l.needs_you).count()
+    }
+
+    /// The session whose terminal is on screen.
+    fn shown_session(&self) -> Option<&str> {
+        self.selected_session(&self.active_project()?.id)
     }
 
     pub fn last_activity(&self, project_id: &str) -> Option<SystemTime> {
@@ -433,6 +459,51 @@ impl App {
         if add.sent.as_deref() != Some(add.folder.as_str()) {
             add.sent = Some(add.folder.clone());
             let _ = self.worker.tx.send(Cmd::Detect(add.folder.clone()));
+        }
+    }
+
+    /// Check quiet terminals for a choice Claude is waiting on. Flash the taskbar when a
+    /// session you aren't looking at starts waiting.
+    fn tick_needs_you(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let shown = self.shown_session().map(str::to_owned);
+        let mut alert = false;
+        for live in &mut self.live {
+            if !live.running() || live.stopping() {
+                live.needs_you = false;
+                continue;
+            }
+            let last = live.term.last_output();
+            let quiet = now.saturating_duration_since(last);
+            if quiet < QUIET_BEFORE_CHECK {
+                // Printing, so not waiting. Look again once it goes quiet.
+                live.needs_you = false;
+                ctx.request_repaint_after(QUIET_BEFORE_CHECK - quiet);
+                continue;
+            }
+            if live.checked == Some(last) {
+                continue;
+            }
+            live.checked = Some(last);
+            let was = live.needs_you;
+            live.needs_you = status::needs_you(&live.term.screen_text());
+            let in_view = focused && shown.as_deref() == Some(live.id());
+            alert |= live.needs_you && !was && !in_view;
+        }
+        if alert {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        let waiting = self.total_needs_you();
+        if waiting != self.titled_waiting {
+            self.titled_waiting = waiting;
+            let title = match waiting {
+                0 => "Blaze".to_owned(),
+                n => format!("Blaze · {n} needs you"),
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
     }
 
@@ -623,6 +694,8 @@ impl App {
                     started: SystemTime::now(),
                     term,
                     stopper: None,
+                    needs_you: false,
+                    checked: None,
                 });
                 self.select_session(project_id, &id);
                 self.focus_terminal = true;
@@ -694,6 +767,7 @@ impl eframe::App for App {
         self.poll_picker();
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);
+        self.tick_needs_you(&ctx);
 
         let mut actions = Vec::new();
         ui::sidebar::show(self, ui, &mut actions);

@@ -60,13 +60,19 @@ fn totals(app: &App, ui: &mut Ui) {
         .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let n = app.total_running();
-                let (text, color) = if n > 0 {
-                    (format!("{n} running"), RUNNING)
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let small = |text: String, color| RichText::new(text).size(SMALL_SIZE).color(color);
+                let running = app.total_running();
+                let waiting = app.total_needs_you();
+                if running == 0 {
+                    ui.label(small("Nothing running".to_owned(), TEXT_FAINT));
                 } else {
-                    ("Nothing running".to_owned(), TEXT_FAINT)
-                };
-                ui.label(RichText::new(text).size(SMALL_SIZE).color(color));
+                    ui.label(small(format!("{running} running"), RUNNING));
+                }
+                if waiting > 0 {
+                    ui.label(small(" · ".to_owned(), TEXT_FAINT));
+                    ui.label(small(format!("{waiting} needs you"), NEEDS_YOU));
+                }
             });
         });
 }
@@ -141,9 +147,12 @@ fn project_row(
     let painter = ui.painter();
     row_background(painter, rect, active, response.hovered());
 
-    // Badge on the right: "N running", else how long ago the last session was active.
+    // Badge on the right: "needs you", else "N running", else how long ago the last
+    // session was active.
     let running = app.running_in(&project.id);
-    let (badge, color) = if running > 0 {
+    let (badge, color) = if app.needs_you_in(&project.id) > 0 {
+        ("needs you".to_owned(), NEEDS_YOU)
+    } else if running > 0 {
         (format!("{running} running"), RUNNING)
     } else if let Some(t) = app.last_activity(&project.id) {
         (ago_short(secs_since(t)), TEXT_FAINT)
@@ -157,7 +166,7 @@ fn project_row(
     );
     let mut used = badge.size().x + 10.0;
     if running > 0 {
-        dot(painter, pos2(badge_pos.x - 8.0, rect.center().y), RUNNING);
+        dot(painter, pos2(badge_pos.x - 8.0, rect.center().y), color);
         used += 12.0;
     }
     painter.galley(badge_pos, badge, color);
@@ -243,6 +252,7 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .map(|l| LiveRef {
             id: l.id(),
             running: l.running(),
+            needs_you: l.needs_you,
             started: l.started,
             title: &l.title,
         })
@@ -323,7 +333,8 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
     let width = rect.right() - 10.0 - x;
     let mut y = rect.top() + 8.0;
     if row.running {
-        dot(painter, pos2(rect.left() + 13.0, y + 8.0), RUNNING);
+        let color = if row.needs_you { NEEDS_YOU } else { RUNNING };
+        dot(painter, pos2(rect.left() + 13.0, y + 8.0), color);
     }
     let (font, color) = if row.running {
         (strong_font(UI_SIZE), TEXT)

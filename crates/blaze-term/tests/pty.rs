@@ -93,3 +93,28 @@ fn shutdown_marks_the_terminal_as_ended() {
         "terminal still says it is running after shutdown"
     );
 }
+
+#[test]
+fn screen_text_is_the_bottom_screen_even_when_scrolled_up() {
+    use blaze_term::alacritty_terminal::grid::Scroll;
+    let mut t = if cfg!(windows) {
+        spawn("cmd.exe", &["/c", "for /L %i in (1,1,80) do @echo line-%i"])
+    } else {
+        spawn(
+            "sh",
+            &[
+                "-c",
+                "i=1; while [ $i -le 80 ]; do echo line-$i; i=$((i+1)); done",
+            ],
+        )
+    };
+    t.resize(80, 20, 8.0, 16.0);
+    let done = |t: &Terminal| t.screen_text().lines().any(|l| l.trim() == "line-80");
+    assert!(
+        wait_for(Duration::from_secs(15), || done(&t)),
+        "screen was:\n{}",
+        t.screen_text()
+    );
+    t.scroll(Scroll::Delta(30));
+    assert!(done(&t), "screen was:\n{}", t.screen_text());
+}

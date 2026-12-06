@@ -323,26 +323,27 @@ impl Terminal {
         &self.shared.palette
     }
 
-    /// The visible screen as plain text, one line per row (trailing spaces trimmed).
+    /// The program's screen as plain text, one line per row (trailing spaces trimmed).
+    /// Always the live bottom screen, even if the view is scrolled up into history.
     pub fn screen_text(&self) -> String {
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::cell::Flags;
         let term = self.term.lock();
-        let content = term.renderable_content();
-        let mut lines = vec![String::new(); term.screen_lines()];
-        let offset = content.display_offset as i32;
-        for cell in content.display_iter {
-            let row = (cell.point.line.0 + offset) as usize;
-            if let Some(line) = lines.get_mut(row) {
-                use alacritty_terminal::term::cell::Flags;
+        let grid = term.grid();
+        let mut lines = Vec::with_capacity(grid.screen_lines());
+        for row in 0..grid.screen_lines() {
+            let cells = &grid[Line(row as i32)];
+            let mut line = String::with_capacity(grid.columns());
+            for col in 0..grid.columns() {
+                let cell = &cells[Column(col)];
                 if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     line.push(cell.c);
                 }
             }
+            line.truncate(line.trim_end().len());
+            lines.push(line);
         }
-        lines
-            .iter()
-            .map(|l| l.trim_end())
-            .collect::<Vec<_>>()
-            .join("\n")
+        lines.join("\n")
     }
 
     /// Stop the reader thread, which closes the PTY and ends the child process.

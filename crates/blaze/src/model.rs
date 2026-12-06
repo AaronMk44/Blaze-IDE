@@ -9,6 +9,8 @@ use blaze_sessions::SessionMeta;
 pub struct LiveRef<'a> {
     pub id: &'a str,
     pub running: bool,
+    /// Waiting on a choice from the user.
+    pub needs_you: bool,
     pub started: SystemTime,
     /// Shown until the session file has a title ("New session", "Fork of …").
     pub title: &'a str,
@@ -31,6 +33,7 @@ pub struct Row {
     pub branch: Option<String>,
     pub when: When,
     pub running: bool,
+    pub needs_you: bool,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +65,7 @@ pub fn session_rows(
                 branch: s.git_branch.clone().or_else(|| branch.clone()),
                 when: When::Started(l.started),
                 running: true,
+                needs_you: l.needs_you,
             },
             Some(_) => continue,
             None if q.is_empty() || l.title.to_lowercase().contains(&q) => Row {
@@ -71,6 +75,7 @@ pub fn session_rows(
                 branch: branch.clone(),
                 when: When::Started(l.started),
                 running: true,
+                needs_you: l.needs_you,
             },
             None => continue,
         };
@@ -88,6 +93,7 @@ pub fn session_rows(
             branch: s.git_branch.clone(),
             when: When::LastActive(s.last_activity),
             running: false,
+            needs_you: false,
         })
         .collect();
 
@@ -162,6 +168,7 @@ mod tests {
         let live = [LiveRef {
             id: "a",
             running: true,
+            needs_you: false,
             started,
             title: "ignored",
         }];
@@ -176,10 +183,34 @@ mod tests {
     }
 
     #[test]
+    fn a_session_waiting_on_you_is_marked() {
+        let s = [meta("a", "A", "a", 1)];
+        let live = [
+            LiveRef {
+                id: "a",
+                running: true,
+                needs_you: true,
+                started: ago(3),
+                title: "",
+            },
+            LiveRef {
+                id: "n",
+                running: true,
+                needs_you: true,
+                started: ago(0),
+                title: "New session",
+            },
+        ];
+        let rows = session_rows(&s, &live, "", None);
+        assert!(rows.running.iter().all(|r| r.needs_you), "{rows:?}");
+    }
+
+    #[test]
     fn new_session_without_a_file_gets_a_placeholder_row() {
         let live = [LiveRef {
             id: "n",
             running: true,
+            needs_you: false,
             started: ago(0),
             title: "New session",
         }];
@@ -196,12 +227,14 @@ mod tests {
             LiveRef {
                 id: "a",
                 running: false,
+                needs_you: false,
                 started: ago(5),
                 title: "x",
             },
             LiveRef {
                 id: "gone",
                 running: false,
+                needs_you: false,
                 started: ago(5),
                 title: "New session",
             },
@@ -218,12 +251,14 @@ mod tests {
             LiveRef {
                 id: "old",
                 running: true,
+                needs_you: false,
                 started: ago(30),
                 title: "Old",
             },
             LiveRef {
                 id: "new",
                 running: true,
+                needs_you: false,
                 started: ago(1),
                 title: "New",
             },
@@ -242,12 +277,14 @@ mod tests {
             LiveRef {
                 id: "a",
                 running: true,
+                needs_you: false,
                 started: ago(1),
                 title: "",
             },
             LiveRef {
                 id: "n",
                 running: true,
+                needs_you: false,
                 started: ago(0),
                 title: "New session",
             },

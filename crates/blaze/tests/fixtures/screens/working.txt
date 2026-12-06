@@ -1,0 +1,14 @@
+> add exponential backoff with jitter
+
+● Here's the plan:
+
+  1. Replace the fixed 2s sleep with next_delay(attempt).
+  2. Cap the delay at 2^10 × 500 ms.
+  3. Add tests for the delay range.
+
+✻ Thinking… (12s · ↓ 340 tokens · esc to interrupt)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts

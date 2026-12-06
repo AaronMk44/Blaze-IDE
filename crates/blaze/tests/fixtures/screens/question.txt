@@ -1,0 +1,11 @@
+☐ Storage
+
+Where should retry state be kept?
+
+❯ 1. In memory
+     Lost on restart, simplest.
+  2. Redis
+     Shared across instances.
+  3. Type something.
+
+Enter to select · ↑/↓ to navigate · Esc to cancel

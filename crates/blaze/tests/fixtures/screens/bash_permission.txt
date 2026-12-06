@@ -1,0 +1,12 @@
+● I'll run the webhook tests to check the new backoff.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+
+   cargo test webhooks::retry
+   Run the retry tests
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for cargo test commands in C:\work\payments-api
+   3. No, and tell Claude what to do differently (esc)
