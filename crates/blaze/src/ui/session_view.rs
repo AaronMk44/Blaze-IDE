@@ -117,7 +117,7 @@ fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec
                 let painter = ui.painter();
                 let mut x = rest.left();
                 if running {
-                    let waiting = live.is_some_and(|l| l.needs_you);
+                    let waiting = live.is_some_and(|l| l.needs_you());
                     let color = if waiting { NEEDS_YOU } else { RUNNING };
                     dot(painter, pos2(x + 3.0, rest.center().y - 8.0), color);
                     x += 14.0;

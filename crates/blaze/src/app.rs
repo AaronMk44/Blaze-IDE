@@ -28,8 +28,6 @@ use crate::{theme, ui};
 
 /// Wait this long after the last keystroke in the Folder field before checking it.
 const DETECT_DELAY: Duration = Duration::from_millis(250);
-/// A terminal this quiet may be waiting on you; check its screen.
-const QUIET_BEFORE_CHECK: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub struct ProjectSessions {
@@ -50,10 +48,8 @@ pub struct Live {
     pub started: SystemTime,
     pub term: Terminal,
     pub stopper: Option<Stopper>,
-    /// Waiting on a choice from you (see [`status::needs_you`]).
-    pub needs_you: bool,
-    /// The output time the screen was last checked at, so a quiet screen is checked once.
-    checked: Option<Instant>,
+    /// Whether it waits on a choice from you (see [`status::needs_you`]).
+    pub watch: status::Watch,
 }
 
 impl Live {
@@ -67,6 +63,10 @@ impl Live {
 
     pub fn stopping(&self) -> bool {
         self.stopper.is_some() && self.running()
+    }
+
+    pub fn needs_you(&self) -> bool {
+        self.watch.waiting
     }
 }
 
@@ -290,12 +290,12 @@ impl App {
     pub fn needs_you_in(&self, project_id: &str) -> usize {
         self.live
             .iter()
-            .filter(|l| l.project == project_id && l.needs_you)
+            .filter(|l| l.project == project_id && l.needs_you())
             .count()
     }
 
     pub fn total_needs_you(&self) -> usize {
-        self.live.iter().filter(|l| l.needs_you).count()
+        self.live.iter().filter(|l| l.needs_you()).count()
     }
 
     /// The session whose terminal is on screen.
@@ -452,6 +452,12 @@ impl App {
         let mut paths: Vec<PathBuf> = roots.into_iter().map(|(_, p)| p).collect();
         paths.sort();
         if paths != self.watching {
+            for pf in self.files.values_mut() {
+                let root = &pf.tree.root;
+                if self.watching.contains(root) && !paths.contains(root) {
+                    pf.unwatched();
+                }
+            }
             let _ = self.files_worker.tx.send(FilesCmd::Watch(paths.clone()));
             self.watching = paths;
         }
@@ -501,25 +507,18 @@ impl App {
         let mut alert = false;
         for live in &mut self.live {
             if !live.running() || live.stopping() {
-                live.needs_you = false;
+                live.watch.waiting = false;
                 continue;
             }
-            let last = live.term.last_output();
-            let quiet = now.saturating_duration_since(last);
-            if quiet < QUIET_BEFORE_CHECK {
-                // Printing, so not waiting. Look again once it goes quiet.
-                live.needs_you = false;
-                ctx.request_repaint_after(QUIET_BEFORE_CHECK - quiet);
-                continue;
+            let term = &live.term;
+            let tick = live
+                .watch
+                .tick(now, term.last_output(), || term.screen_text());
+            if let Some(wait) = tick.again_in {
+                ctx.request_repaint_after(wait);
             }
-            if live.checked == Some(last) {
-                continue;
-            }
-            live.checked = Some(last);
-            let was = live.needs_you;
-            live.needs_you = status::needs_you(&live.term.screen_text());
             let in_view = focused && shown.as_deref() == Some(live.id());
-            alert |= live.needs_you && !was && !in_view;
+            alert |= tick.started && !in_view;
         }
         if alert {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
@@ -717,7 +716,10 @@ impl App {
                     self.cfg_dirty = true;
                 }
                 Shortcut::CloseTab => {
-                    if let Some(pf) = self.active_files() {
+                    // Not a tab you can't see.
+                    if self.cfg.ui.right_open
+                        && let Some(pf) = self.active_files()
+                    {
                         pf.close_active_tab();
                     }
                 }
@@ -841,8 +843,7 @@ impl App {
                     started: SystemTime::now(),
                     term,
                     stopper: None,
-                    needs_you: false,
-                    checked: None,
+                    watch: status::Watch::default(),
                 });
                 self.select_session(project_id, &id);
                 self.focus_terminal = true;

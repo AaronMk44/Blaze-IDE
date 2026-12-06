@@ -135,16 +135,19 @@ It only reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). It never 
     the list is fetched again only after files are added or removed.
   - "Needs you": once a running session has printed nothing for 1.5 s, Blaze reads its screen
     once. It counts as waiting when there is a numbered choice list with one option selected
-    (`❯ 1. Yes`) and no input box below it. The rules and the screens they were tuned on are in
+    (`❯ 1. Yes`) and no input box below it. While it waits, new output is checked at once, so
+    the badge goes away as soon as you answer but stays (with no second alert) when the menu
+    only redraws. The rules and the screens they were tuned on are in
     `crates/blaze/src/status.rs` and `crates/blaze/tests/fixtures/screens/`. To capture a
     screen: `cargo run -p blaze-term --example screen -- <seconds> <program> [args...]`.
   - Memory in the footer is what Blaze alone uses: private bytes on Windows (what Task
     Manager shows), anonymous resident memory on Linux, the physical footprint on macOS.
     Measured in a debug build with one project and three code tabs open: about 44 MB.
   - Killing Blaze ends the `claude` processes it started. On Windows Blaze puts itself in a
-    job object that ends everything it started if Blaze crashes or is killed. A normal exit
-    closes the terminals (which ends the sessions) and leaves anything else running, such as a
-    browser Claude opened. Elsewhere the closed terminal hangs the sessions up.
+    job object that ends everything it started if Blaze crashes or is killed. On a normal exit
+    Blaze closes the terminals and Windows then ends the sessions in them (a few seconds later
+    in testing); anything else they started, such as a browser Claude opened, keeps running.
+    Elsewhere the closed terminal hangs the sessions up.
   - A project whose folder was deleted or moved shows "folder gone", with a button to remove
     it from Blaze. The folder is checked again at least every 30 s.
   - If Blaze is started from inside Claude Code, it clears `CLAUDECODE`,

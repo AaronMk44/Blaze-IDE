@@ -263,7 +263,7 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .map(|l| LiveRef {
             id: l.id(),
             running: l.running(),
-            needs_you: l.needs_you,
+            needs_you: l.needs_you(),
             started: l.started,
             title: &l.title,
         })

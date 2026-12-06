@@ -107,12 +107,6 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let list = index.as_ref().expect("hits come from the list");
         from_relative(&root, &list.files[hit.index])
     };
-    if enter && let Some(hit) = open.hits.get(open.selected) {
-        actions.push(Action::OpenFile(chosen(hit)));
-        actions.push(Action::CloseQuickOpen);
-        return;
-    }
-
     let frame = Frame::new()
         .fill(BG_PANEL)
         .stroke(Stroke::new(1.0, BORDER))
@@ -138,6 +132,13 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
             );
             if !edit.has_focus() {
                 edit.request_focus();
+            }
+            // Rank again with what was typed this frame, so the list and Enter match it.
+            open.refresh(index.as_ref());
+            if enter && let Some(hit) = open.hits.get(open.selected) {
+                actions.push(Action::OpenFile(chosen(hit)));
+                actions.push(Action::CloseQuickOpen);
+                return;
             }
             ui.add_space(6.0);
             match &index {

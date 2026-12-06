@@ -85,7 +85,6 @@ impl ProjectFiles {
         self.dock.find_active_focused().map(|(_, tab)| tab.clone())
     }
 
-    /// Drop the contents of tabs that were closed.
     /// Should the app ask for the file list? True once until the answer arrives, then
     /// again only after files are added or removed.
     pub fn wants_index(&mut self) -> bool {
@@ -95,6 +94,11 @@ impl ProjectFiles {
         self.index_loading = true;
         self.index_fresh = true; // until a file comes or goes
         true
+    }
+
+    /// The watcher stopped watching this project, so changes from now on go unseen.
+    pub fn unwatched(&mut self) {
+        self.index_fresh = false;
     }
 
     pub fn indexed(&mut self, all: Arc<AllFiles>) {
@@ -145,6 +149,7 @@ impl ProjectFiles {
         true
     }
 
+    /// Drop the contents of tabs that were closed.
     pub fn forget_closed(&mut self) {
         let dock = &self.dock;
         self.open
@@ -268,6 +273,16 @@ mod tests {
             vec![change("/p/b.rs", ChangeKind::Created, false)],
             SystemTime::now(),
         );
+        assert!(p.wants_index());
+    }
+
+    #[test]
+    fn a_project_that_stopped_being_watched_is_listed_again() {
+        // While nobody watched, files may have come or gone (a `git checkout`, say).
+        let mut p = sample();
+        assert!(p.wants_index());
+        p.indexed(Arc::new(AllFiles::default()));
+        p.unwatched();
         assert!(p.wants_index());
     }
 

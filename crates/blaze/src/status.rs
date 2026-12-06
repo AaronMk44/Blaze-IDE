@@ -1,6 +1,64 @@
 //! Telling from a session's screen whether Claude is waiting on a choice from you
 //! (a permission prompt, a question, a menu).
 
+use std::time::{Duration, Instant};
+
+/// A session this quiet may be waiting on you; read its screen.
+pub const QUIET_BEFORE_CHECK: Duration = Duration::from_millis(1500);
+
+/// One session's "needs you" state, kept up to date from its output and screen.
+#[derive(Debug, Default)]
+pub struct Watch {
+    pub waiting: bool,
+    /// The output time the screen was last read at, so a quiet screen is read once.
+    checked: Option<Instant>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Tick {
+    /// It just started waiting (time to tell the user).
+    pub started: bool,
+    /// Call again after this long, once the output has been quiet long enough.
+    pub again_in: Option<Duration>,
+}
+
+impl Watch {
+    /// Look at the session after new output, or once it goes quiet. `screen` is only
+    /// called when the screen needs reading.
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        last_output: Instant,
+        screen: impl FnOnce() -> String,
+    ) -> Tick {
+        if self.checked == Some(last_output) {
+            return Tick::default();
+        }
+        if self.waiting {
+            // New output while waiting: still waiting if the menu is still there (it redrew),
+            // not waiting once it's gone (you answered). Checked at once, so the badge
+            // doesn't blink and nobody is told twice.
+            self.checked = Some(last_output);
+            self.waiting = needs_you(&screen());
+            return Tick::default();
+        }
+        let quiet = now.saturating_duration_since(last_output);
+        if quiet < QUIET_BEFORE_CHECK {
+            // Still printing (a numbered list may be streaming in). Look once it settles.
+            return Tick {
+                started: false,
+                again_in: Some(QUIET_BEFORE_CHECK - quiet),
+            };
+        }
+        self.checked = Some(last_output);
+        self.waiting = needs_you(&screen());
+        Tick {
+            started: self.waiting,
+            again_in: None,
+        }
+    }
+}
+
 /// How far apart the options of one menu can be (options may have a description line).
 const MENU_SPAN: usize = 8;
 
@@ -70,6 +128,71 @@ mod tests {
         ($name:literal) => {
             include_str!(concat!("../tests/fixtures/screens/", $name, ".txt"))
         };
+    }
+
+    fn t(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    fn menu() -> String {
+        screen!("bash_permission").to_owned()
+    }
+
+    fn working() -> String {
+        screen!("working").to_owned()
+    }
+
+    #[test]
+    fn the_screen_is_read_only_once_output_is_quiet() {
+        let t0 = Instant::now();
+        let mut w = Watch::default();
+        let tick = w.tick(t(t0, 500), t0, || panic!("read too early"));
+        assert_eq!(tick.again_in, Some(Duration::from_millis(1000)));
+        assert!(!w.waiting);
+    }
+
+    #[test]
+    fn a_quiet_menu_starts_waiting_once() {
+        let t0 = Instant::now();
+        let mut w = Watch::default();
+        assert_eq!(
+            w.tick(t(t0, 2000), t0, menu),
+            Tick {
+                started: true,
+                again_in: None
+            }
+        );
+        assert!(w.waiting);
+        // Nothing new printed: the screen isn't read again.
+        assert_eq!(
+            w.tick(t(t0, 5000), t0, || panic!("read twice")),
+            Tick::default()
+        );
+    }
+
+    #[test]
+    fn output_while_waiting_is_checked_at_once_without_a_new_alert() {
+        let t0 = Instant::now();
+        let mut w = Watch::default();
+        w.tick(t(t0, 2000), t0, menu);
+        // The menu redraws (an arrow key, a title update): still waiting, no second alert.
+        let tick = w.tick(t(t0, 3010), t(t0, 3000), menu);
+        assert!(!tick.started);
+        assert!(w.waiting);
+        // You answered and Claude went back to work: not waiting, right away.
+        w.tick(t(t0, 4010), t(t0, 4000), working);
+        assert!(!w.waiting);
+    }
+
+    #[test]
+    fn a_later_prompt_starts_waiting_again() {
+        let t0 = Instant::now();
+        let mut w = Watch::default();
+        w.tick(t(t0, 2000), t0, menu);
+        w.tick(t(t0, 3010), t(t0, 3000), working);
+        let tick = w.tick(t(t0, 9000), t(t0, 7000), menu);
+        assert!(tick.started);
+        assert!(w.waiting);
     }
 
     #[test]
