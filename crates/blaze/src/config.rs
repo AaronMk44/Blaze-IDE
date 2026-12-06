@@ -35,6 +35,8 @@ pub struct UiState {
     pub left_width: f32,
     pub right_width: f32,
     pub right_open: bool,
+    /// Height of the file tree above the code tabs.
+    pub files_tree_height: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_project: Option<String>,
     /// Last selected session, per project id.
@@ -47,6 +49,7 @@ impl Default for UiState {
             left_width: 300.0,
             right_width: 500.0,
             right_open: true,
+            files_tree_height: 250.0,
             active_project: None,
             active_session: HashMap::new(),
         }

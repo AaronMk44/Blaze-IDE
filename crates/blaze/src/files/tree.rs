@@ -87,6 +87,7 @@ impl FileTree {
         }
     }
 
+    #[cfg(test)]
     pub fn is_expanded(&self, dir: &Path) -> bool {
         self.expanded.contains(dir)
     }

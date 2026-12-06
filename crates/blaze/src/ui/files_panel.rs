@@ -1,41 +1,59 @@
-//! Right column. The file tree and code tabs come in Milestone 4; for now it holds the
-//! layout (resizable, collapsible by dragging its edge).
+//! Right column (BLAZE_SPEC.md §4.3): "FILES" header, the project's file tree, and code tabs.
 
-use egui::{CentralPanel, Frame, Margin, Panel, RichText, Ui};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
-use crate::app::App;
+use blaze_term::TermFont;
+use egui::text::LayoutJob;
+use egui::{
+    Align, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin,
+    Panel, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, TextWrapMode, Ui, WidgetText,
+    pos2, vec2,
+};
+use egui_dock::{DockArea, TabViewer};
+
+use crate::app::{Action, App};
+use crate::files::changes::ChangeLog;
+use crate::files::highlight::{Span, Token};
+use crate::files::load::{Content, TextFile, format_size};
+use crate::files::project::{OpenFile, ProjectFiles};
+use crate::files::tree::{DirListing, Row, RowKind};
 use crate::theme::*;
-use crate::ui::widgets::section_label;
+use crate::ui::widgets::{one_line, section_label};
 
-pub fn show(app: &mut App, ui: &mut Ui) {
+const ROW_HEIGHT: f32 = 24.0;
+const INDENT: f32 = 16.0;
+/// Characters drawn per code line (the rest of a minified line isn't useful to draw).
+const MAX_DRAW_CHARS: usize = 2000;
+
+pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let was_open = app.cfg.ui.right_open;
+    let project = app.active_project().map(|p| p.id.clone());
+    let changed = project.as_deref().map_or(0, |id| app.changed_count(id));
+    let App {
+        cfg, files, font, ..
+    } = app;
+    let files = project.as_deref().and_then(|id| files.get_mut(id));
+    let tree_height = &mut cfg.ui.files_tree_height;
+    let mut tree_resized = false;
+
     let shown = Panel::right("files")
         .resizable(true)
-        .default_size(app.cfg.ui.right_width)
+        .default_size(cfg.ui.right_width)
         .size_range(320.0..=900.0)
         .frame(Frame::new().fill(BG_PANEL_ALT))
-        .show_collapsible(ui, &mut app.cfg.ui.right_open, |ui| {
-            Panel::top("files_header")
-                .exact_size(52.0)
-                .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
-                .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| ui.label(section_label("Files")));
-                });
-            CentralPanel::default()
-                .frame(Frame::new().inner_margin(24))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(ui.available_height() * 0.3);
-                        ui.label(RichText::new("File tree and code tabs").color(TEXT_MUTED));
-                        ui.label(
-                            RichText::new("Coming in the next milestone.")
-                                .size(SMALL_SIZE)
-                                .color(TEXT_FAINT),
-                        );
-                    });
-                });
+        .show_collapsible(ui, &mut cfg.ui.right_open, |ui| {
+            header(ui, changed);
+            match files {
+                Some(pf) => tree_resized = body(ui, pf, font, tree_height, actions),
+                None => {
+                    CentralPanel::default()
+                        .frame(Frame::new().inner_margin(24))
+                        .show(ui, |ui| note(ui, "Add a project to see its files here."));
+                }
+            }
         });
-    if app.cfg.ui.right_open != was_open {
+    if cfg.ui.right_open != was_open || tree_resized {
         app.cfg_dirty = true;
     }
     if let Some(shown) = shown
@@ -46,5 +64,461 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             app.cfg.ui.right_width = width;
             app.cfg_dirty = true;
         }
+    }
+}
+
+fn header(ui: &mut Ui, changed: usize) {
+    Panel::top("files_header")
+        .exact_size(52.0)
+        .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(section_label("Files"));
+                if changed > 0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{changed} changed by Claude"))
+                                .size(SMALL_SIZE)
+                                .color(RUNNING),
+                        );
+                    });
+                }
+            });
+        });
+}
+
+/// Tree on top, tabs below. Returns true if the tree's height changed.
+fn body(
+    ui: &mut Ui,
+    pf: &mut ProjectFiles,
+    font: &TermFont,
+    tree_height: &mut f32,
+    actions: &mut Vec<Action>,
+) -> bool {
+    let selected = pf.active_file();
+    let max = (ui.available_height() - 120.0).max(80.0);
+    let tree = Panel::top("files_tree")
+        .resizable(true)
+        .default_size(tree_height.clamp(80.0, max))
+        .size_range(80.0..=max)
+        .frame(Frame::new())
+        .show(ui, |ui| {
+            // A top panel takes its content's height; fill it so "Loading…" doesn't shrink it.
+            ui.set_min_height(ui.max_rect().height());
+            tree(ui, pf, selected.as_deref(), actions);
+        });
+    let height = tree.response.rect.height();
+    let resized = (height - *tree_height).abs() > 0.5;
+    if resized {
+        *tree_height = height;
+    }
+    CentralPanel::default()
+        .frame(Frame::new())
+        .show(ui, |ui| tabs(ui, pf, font, actions));
+    resized
+}
+
+/// Faint centered text for empty and loading states.
+fn note(ui: &mut Ui, text: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.35).min(120.0));
+        ui.label(RichText::new(text).color(TEXT_FAINT));
+    });
+}
+
+// ----- Tree -----
+
+fn tree(ui: &mut Ui, pf: &ProjectFiles, selected: Option<&Path>, actions: &mut Vec<Action>) {
+    match pf.tree.root_listing() {
+        None | Some(DirListing::Loading) => return note(ui, "Loading files…"),
+        Some(DirListing::Failed(e)) => return note(ui, &format!("Couldn't read this folder: {e}")),
+        Some(DirListing::Ready(entries)) if entries.is_empty() => {
+            return note(ui, "This folder is empty.");
+        }
+        Some(DirListing::Ready(_)) => {}
+    }
+    let rows = pf.tree.rows();
+    ui.add_space(6.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ScrollArea::vertical()
+        .id_salt("files_tree_scroll")
+        .auto_shrink(false)
+        .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+            for row in &rows[range] {
+                tree_row(ui, row, &pf.changes, &pf.tree.root, selected, actions);
+            }
+        });
+}
+
+fn tree_row(
+    ui: &mut Ui,
+    row: &Row,
+    changes: &ChangeLog,
+    root: &Path,
+    selected: Option<&Path>,
+    actions: &mut Vec<Action>,
+) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+    let x = rect.left() + 12.0 + row.depth as f32 * INDENT;
+    let painter = ui.painter().clone();
+    let (entry, expanded) = match &row.kind {
+        RowKind::Error(e) => {
+            let text = one_line(ui, e, ui_font(SMALL_SIZE), ERROR, rect.right() - x - 28.0);
+            painter.galley(
+                pos2(x + 16.0, rect.center().y - text.size().y / 2.0),
+                text,
+                ERROR,
+            );
+            return;
+        }
+        RowKind::Entry { entry, expanded } => (entry, *expanded),
+    };
+    let is_selected = selected == Some(entry.path.as_path());
+    if is_selected {
+        painter.rect_filled(rect, 0, BG_SELECTED);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 0, BG_HOVER);
+    }
+    if entry.is_dir {
+        chevron(&painter, pos2(x + 5.0, rect.center().y), expanded);
+    }
+    let changed = !entry.is_dir && changes.is_changed(&entry.path);
+    let right = rect.right() - if changed { 34.0 } else { 12.0 };
+    let color = if is_selected { TEXT } else { TEXT_SECONDARY };
+    let name = one_line(
+        ui,
+        &entry.name,
+        mono_font(MONO_SIZE),
+        color,
+        right - x - 16.0,
+    );
+    painter.galley(
+        pos2(x + 16.0, rect.center().y - name.size().y / 2.0),
+        name,
+        color,
+    );
+    if changed {
+        painter.text(
+            pos2(rect.right() - 16.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            "M",
+            mono_font(MONO_SIZE),
+            RUNNING,
+        );
+    }
+
+    if response.clicked() {
+        actions.push(if entry.is_dir {
+            Action::ToggleDir(entry.path.clone())
+        } else {
+            Action::OpenFile(entry.path.clone())
+        });
+    }
+    response.context_menu(|ui| {
+        if ui.button("Copy path").clicked() {
+            actions.push(Action::CopyText(entry.path.display().to_string()));
+            ui.close();
+        }
+        if let Ok(rel) = entry.path.strip_prefix(root)
+            && ui.button("Copy relative path").clicked()
+        {
+            actions.push(Action::CopyText(rel.display().to_string()));
+            ui.close();
+        }
+    });
+}
+
+/// "›" when closed, "⌄" when open, drawn with lines.
+fn chevron(painter: &egui::Painter, c: egui::Pos2, open: bool) {
+    let stroke = Stroke::new(1.3, TEXT_FAINT);
+    let points = if open {
+        [
+            c + vec2(-3.5, -1.5),
+            c + vec2(0.0, 2.0),
+            c + vec2(3.5, -1.5),
+        ]
+    } else {
+        [
+            c + vec2(-1.5, -3.5),
+            c + vec2(2.0, 0.0),
+            c + vec2(-1.5, 3.5),
+        ]
+    };
+    painter.line_segment([points[0], points[1]], stroke);
+    painter.line_segment([points[1], points[2]], stroke);
+}
+
+// ----- Tabs -----
+
+fn tabs(ui: &mut Ui, pf: &mut ProjectFiles, font: &TermFont, actions: &mut Vec<Action>) {
+    if pf.dock.iter_all_tabs().next().is_none() {
+        return note(ui, "Click a file in the tree to open it here.");
+    }
+    let active = pf.active_file();
+    let mut viewer = CodeTabs {
+        open: &pf.open,
+        root: &pf.tree.root,
+        font,
+        active: active.as_deref(),
+        active_rect: None,
+        close: Vec::new(),
+        actions,
+    };
+    DockArea::new(&mut pf.dock)
+        .id(Id::unique("code_tabs"))
+        .style(dock_style(ui.style()))
+        .show_add_buttons(false)
+        .show_leaf_collapse_buttons(false)
+        .show_leaf_close_all_buttons(false)
+        .show_inside(ui, &mut viewer);
+
+    // 2 px accent line on top of the active tab.
+    if let Some(rect) = viewer.active_rect {
+        let bar = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + 2.0));
+        ui.painter().rect_filled(bar, 0, ACCENT);
+    }
+    let close = std::mem::take(&mut viewer.close);
+    for path in close {
+        if let Some(at) = pf.dock.find_tab(&path) {
+            pf.dock.remove_tab(at);
+        }
+    }
+    pf.forget_closed();
+}
+
+struct CodeTabs<'a> {
+    open: &'a HashMap<PathBuf, OpenFile>,
+    root: &'a Path,
+    font: &'a TermFont,
+    active: Option<&'a Path>,
+    active_rect: Option<Rect>,
+    /// Middle-clicked tabs.
+    close: Vec<PathBuf>,
+    actions: &'a mut Vec<Action>,
+}
+
+impl TabViewer for CodeTabs<'_> {
+    type Tab = PathBuf;
+
+    fn id(&mut self, tab: &mut PathBuf) -> Id {
+        Id::unique(("code_tab", &*tab))
+    }
+
+    fn title(&mut self, tab: &mut PathBuf) -> WidgetText {
+        let name = tab.file_name().map_or_else(
+            || tab.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        RichText::new(name).size(MONO_SIZE).into()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, tab: &mut PathBuf) {
+        code_view(ui, tab, self.open.get(tab.as_path()), self.font);
+    }
+
+    fn on_tab_button(&mut self, tab: &mut PathBuf, response: &egui::Response) {
+        if response.middle_clicked() {
+            self.close.push(tab.clone());
+        }
+        if self.active == Some(tab.as_path()) {
+            self.active_rect = Some(response.rect);
+        }
+        if response.hovered() {
+            let path = tab.strip_prefix(self.root).unwrap_or(tab);
+            response.clone().on_hover_text(path.display().to_string());
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut Ui, tab: &mut PathBuf, _path: egui_dock::NodePath) {
+        if ui.button("Copy path").clicked() {
+            self.actions
+                .push(Action::CopyText(tab.display().to_string()));
+            ui.close();
+        }
+        if let Ok(rel) = tab.strip_prefix(self.root)
+            && ui.button("Copy relative path").clicked()
+        {
+            self.actions
+                .push(Action::CopyText(rel.display().to_string()));
+            ui.close();
+        }
+    }
+
+    fn allowed_in_windows(&self, _tab: &mut PathBuf) -> bool {
+        false
+    }
+
+    fn scroll_bars(&self, _tab: &PathBuf) -> [bool; 2] {
+        [false, false] // the code view scrolls itself
+    }
+}
+
+fn dock_style(base: &egui::Style) -> egui_dock::Style {
+    let mut s = egui_dock::Style::from_egui(base);
+    s.dock_area_padding = None;
+    s.main_surface_border_stroke = Stroke::NONE;
+    s.main_surface_border_rounding = CornerRadius::ZERO;
+
+    s.tab_bar.bg_fill = BG_PANEL_ALT;
+    s.tab_bar.height = 34.0;
+    s.tab_bar.hline_color = BORDER;
+    s.tab_bar.corner_radius = CornerRadius::ZERO;
+    s.tab_bar.fill_tab_bar = false;
+
+    let tab = |bg: Color32, text: Color32| egui_dock::TabInteractionStyle {
+        bg_fill: bg,
+        text_color: text,
+        outline_color: Color32::TRANSPARENT,
+        corner_radius: CornerRadius::ZERO,
+    };
+    s.tab.active = tab(BG_PANEL, TEXT);
+    s.tab.focused = tab(BG_PANEL, TEXT);
+    s.tab.active_with_kb_focus = tab(BG_PANEL, TEXT);
+    s.tab.focused_with_kb_focus = tab(BG_PANEL, TEXT);
+    s.tab.inactive = tab(BG_PANEL_ALT, TEXT_MUTED);
+    s.tab.inactive_with_kb_focus = tab(BG_PANEL_ALT, TEXT_MUTED);
+    s.tab.hovered = tab(BG_HOVER, TEXT);
+    s.tab.hline_below_active_tab_name = false;
+    s.tab.tab_body.bg_fill = BG_PANEL;
+    s.tab.tab_body.stroke = Stroke::NONE;
+    s.tab.tab_body.corner_radius = CornerRadius::ZERO;
+    s.tab.tab_body.inner_margin = Margin::ZERO;
+
+    s.buttons.close_tab_color = TEXT_FAINT;
+    s.buttons.close_tab_active_color = TEXT;
+    s.buttons.close_tab_bg_fill = BG_HOVER;
+
+    s.separator.color_idle = BORDER;
+    s.separator.color_hovered = BORDER_INPUT;
+    s.separator.color_dragged = ACCENT;
+    s.overlay.selection_color = ACCENT.gamma_multiply(0.25);
+    s
+}
+
+// ----- Code view -----
+
+fn code_view(ui: &mut Ui, path: &Path, file: Option<&OpenFile>, font: &TermFont) {
+    let Some(file) = file else {
+        return note(ui, "Loading…");
+    };
+    match file.content.as_deref() {
+        None => note(ui, "Loading…"),
+        Some(Content::Missing) => note(ui, "This file was deleted."),
+        Some(Content::Binary { size }) => {
+            note(ui, &format!("Binary file — {}", format_size(*size)))
+        }
+        Some(Content::TooLarge { size }) => {
+            note(ui, &format!("Too large to show — {}", format_size(*size)))
+        }
+        Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
+        Some(Content::Text(text)) => text_view(ui, path, text, file.spans.as_deref(), font),
+    }
+}
+
+fn text_view(
+    ui: &mut Ui,
+    path: &Path,
+    file: &TextFile,
+    spans: Option<&Vec<Vec<Span>>>,
+    font: &TermFont,
+) {
+    let mono = mono_font(MONO_SIZE);
+    let (char_w, line_h) = ui
+        .ctx()
+        .fonts_mut(|f| (f.glyph_width(&mono, '0'), f.row_height(&mono)));
+    let row_h = (line_h + 5.0).round();
+    let digits = file.lines.len().to_string().len().max(2);
+    let gutter = 16.0 + digits as f32 * char_w + 16.0;
+    let code_w = file.longest.min(MAX_DRAW_CHARS) as f32 * char_w + 24.0;
+    let fonts = CodeFonts {
+        regular: mono.clone(),
+        bold: FontId::new(MONO_SIZE, font.bold.clone()),
+        italic: FontId::new(MONO_SIZE, font.italic.clone()),
+    };
+
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ScrollArea::both()
+        .id_salt(("code", path))
+        .auto_shrink(false)
+        .show_rows(ui, row_h, file.lines.len(), |ui, range| {
+            let width = (gutter + code_w).max(ui.available_width());
+            ui.set_min_width(width);
+            for i in range {
+                let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+                ui.painter().text(
+                    pos2(rect.left() + gutter - 16.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    (i + 1).to_string(),
+                    mono.clone(),
+                    CODE_GUTTER,
+                );
+                let line_spans = spans.and_then(|s| s.get(i)).map(Vec::as_slice);
+                let job = line_job(file.line(i), line_spans, &fonts);
+                let code = Rect::from_min_max(pos2(rect.left() + gutter, rect.top()), rect.max);
+                ui.put(
+                    code,
+                    Label::new(job)
+                        .wrap_mode(TextWrapMode::Extend)
+                        .selectable(true),
+                );
+            }
+        });
+}
+
+struct CodeFonts {
+    regular: FontId,
+    bold: FontId,
+    italic: FontId,
+}
+
+fn line_job(line: &str, spans: Option<&[Span]>, fonts: &CodeFonts) -> LayoutJob {
+    let line = match line.char_indices().nth(MAX_DRAW_CHARS) {
+        Some((cut, _)) => &line[..cut],
+        None => line,
+    };
+    let mut job = LayoutJob::default();
+    let mut at = 0;
+    for span in spans.unwrap_or_default() {
+        let (start, end) = (span.start as usize, (span.end as usize).min(line.len()));
+        // Colors from before a reload can be off for a moment; skip what doesn't fit.
+        if start < at
+            || start >= end
+            || !line.is_char_boundary(start)
+            || !line.is_char_boundary(end)
+        {
+            continue;
+        }
+        if start > at {
+            job.append(&line[at..start], 0.0, format(Token::Plain, fonts));
+        }
+        job.append(&line[start..end], 0.0, format(span.token, fonts));
+        at = end;
+    }
+    if at < line.len() || job.sections.is_empty() {
+        job.append(&line[at..], 0.0, format(Token::Plain, fonts));
+    }
+    job
+}
+
+fn format(token: Token, fonts: &CodeFonts) -> TextFormat {
+    let (color, font) = match token {
+        Token::Plain => (TEXT, &fonts.regular),
+        Token::Comment => (CODE_COMMENT, &fonts.regular),
+        Token::String => (CODE_STRING, &fonts.regular),
+        Token::Number => (CODE_NUMBER, &fonts.regular),
+        Token::Keyword => (CODE_KEYWORD, &fonts.regular),
+        Token::Type => (CODE_TYPE, &fonts.regular),
+        Token::Function => (CODE_FUNCTION, &fonts.regular),
+        Token::Meta => (TEXT_MUTED, &fonts.regular),
+        Token::Heading => (ACCENT, &fonts.bold),
+        Token::Emphasis => (TEXT, &fonts.italic),
+        Token::Strong => (TEXT, &fonts.bold),
+        Token::Invalid => (ERROR, &fonts.regular),
+    };
+    TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
     }
 }

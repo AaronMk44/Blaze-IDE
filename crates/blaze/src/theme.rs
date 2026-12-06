@@ -44,6 +44,15 @@ pub const OK_BORDER: Color32 = hex(0x2B4A36);
 pub const BAD_FILL: Color32 = hex(0x261A1B);
 pub const BAD_BORDER: Color32 = hex(0x4E2E30);
 
+// Code viewer (files panel).
+pub const CODE_GUTTER: Color32 = hex(0x5F626A);
+pub const CODE_COMMENT: Color32 = hex(0x7D8089);
+pub const CODE_STRING: Color32 = hex(0xA9C98A);
+pub const CODE_NUMBER: Color32 = hex(0xE5866E);
+pub const CODE_KEYWORD: Color32 = ACCENT;
+pub const CODE_TYPE: Color32 = hex(0x7FAEE6);
+pub const CODE_FUNCTION: Color32 = hex(0xE6C580);
+
 pub const UI_SIZE: f32 = 13.0;
 pub const SMALL_SIZE: f32 = 11.5;
 pub const MONO_SIZE: f32 = 12.5;

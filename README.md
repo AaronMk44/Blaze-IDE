@@ -25,7 +25,9 @@ cargo test -p blaze            # config, launch args, session rows, workers
 - Left: your projects, then the sessions of the selected project (running ones first).
 - Center: the selected session's terminal. `+ New` starts `claude`; click an old session to resume it.
   Right-click a session to fork it, copy its ID or stop it.
-- Right: the files panel (Milestone 4).
+- Right: the project's files. Click a folder to open it, click a file to show it in a tab.
+  Middle-click or × closes a tab. Files changed on disk since Blaze started get a green **M**;
+  the header counts files changed since the selected session started.
 - Add a project with the `+` next to PROJECTS. It finds the Claude sessions you already ran there,
   and lists other folders that have Claude history so you can add them in one click.
 
@@ -60,7 +62,7 @@ It only reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). It never 
 - [x] 1. Terminal spike (`blaze-term` demo)
 - [x] 2. Sessions library (`blaze-sessions` + `list` example)
 - [x] 3. App shell
-- [ ] 4. Files
+- [x] 4. Files
 - [ ] 5. Polish
 
 ## Notes
@@ -87,6 +89,15 @@ It only reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). It never 
     Fork: `claude --resume <id> --fork-session --session-id <new>`.
   - Stop sends Ctrl+C, then Ctrl+C again after 250 ms, and kills the process if it is still
     running after 3 s.
+  - Files panel:
+    - The tree follows `.gitignore` (and `.ignore`, `.git/info/exclude`, the global gitignore)
+      and always hides `.git`. Folders are listed when you open them.
+    - Blaze watches the shown project, and any project with a running session (Claude only
+      edits while it runs). Changes settle for 200 ms before the tree and open tabs refresh.
+      Changes under ignored paths (`target/`, `node_modules/`) are not counted.
+    - Colors come from syntect with the `two-face` grammars (TypeScript, TOML and more),
+      on their own thread. Files over 2 MB are shown without colors; over 20 MB they aren't
+      read. Coloring stops at a line over 5,000 bytes (minified files).
   - If Blaze is started from inside Claude Code, it clears `CLAUDECODE`,
     `CLAUDE_CODE_ENTRYPOINT` and `CLAUDE_CODE_SSE_PORT` so the sessions it starts don't think
     they are nested.

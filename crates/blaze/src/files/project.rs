@@ -137,7 +137,7 @@ mod tests {
     fn text(s: &str) -> Arc<Content> {
         Arc::new(Content::Text(TextFile {
             text: s.into(),
-            lines: vec![0..s.len()],
+            lines: std::iter::once(0..s.len()).collect(),
             longest: s.len(),
             highlight: true,
         }))

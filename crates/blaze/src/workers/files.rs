@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, Sender};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecursiveMode, Watcher};
 
@@ -417,9 +417,10 @@ mod tests {
     fn changes_until(w: &FilesWorker, path: &Path) -> Vec<Change> {
         let mut all = Vec::new();
         while !has(&all, path) {
-            match w.rx.recv_timeout(WAIT).expect("a change in time") {
-                Event::Changed { changes, .. } => all.extend(changes),
-                _ => {}
+            if let Event::Changed { changes, .. } =
+                w.rx.recv_timeout(WAIT).expect("a change in time")
+            {
+                all.extend(changes);
             }
         }
         all

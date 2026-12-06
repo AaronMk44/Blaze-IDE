@@ -144,6 +144,7 @@ impl Highlighter {
     }
 
     /// The language name for a file, or None for plain text.
+    #[cfg(test)]
     pub fn language(&self, path: &Path, first_line: &str) -> Option<&str> {
         self.syntax(path, first_line).map(|s| s.name.as_str())
     }

@@ -10,10 +10,14 @@ use blaze_sessions::{HistoryFolder, SessionMeta};
 use blaze_term::{TermFont, Terminal, TerminalOptions};
 
 use crate::config::{self, Config, Project};
+use crate::files::project::ProjectFiles;
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::project_info;
 use crate::stopper::{StopAction, Stopper};
 use crate::workers::config_writer::ConfigWriter;
+use crate::workers::files::{
+    self as files_worker, Cmd as FilesCmd, Event as FilesEvent, FilesWorker,
+};
 use crate::workers::folder_picker::FolderPicker;
 use crate::workers::sessions::{self, Cmd, Detected, Detection, Event, FolderInfo, SessionWorker};
 use crate::{theme, ui};
@@ -137,6 +141,11 @@ pub enum Action {
     Stop(String),
     CopyId(String),
     DismissNotice,
+    /// Files panel: open or close a folder in the tree.
+    ToggleDir(PathBuf),
+    /// Files panel: show a file in a tab.
+    OpenFile(PathBuf),
+    CopyText(String),
 }
 
 pub struct App {
@@ -157,8 +166,13 @@ pub struct App {
     pub notice: Option<String>,
     /// Give the visible terminal keyboard focus on the next frame.
     pub focus_terminal: bool,
+    /// Files panel state, per project id (created when a project is shown or watched).
+    pub files: HashMap<String, ProjectFiles>,
+    /// Project folders the files worker watches now.
+    watching: Vec<PathBuf>,
     writer: ConfigWriter,
     worker: SessionWorker,
+    files_worker: FilesWorker,
     picker: FolderPicker,
 }
 
@@ -200,8 +214,11 @@ impl App {
             renaming: None,
             notice: loaded.warning,
             focus_terminal: false,
+            files: HashMap::new(),
+            watching: Vec::new(),
             writer: ConfigWriter::spawn(cfg_path),
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
+            files_worker: files_worker::spawn(ctx.clone()),
             picker: FolderPicker::default(),
         };
         app.track();
@@ -261,6 +278,20 @@ impl App {
         self.picker.is_open()
     }
 
+    /// Files changed in the project since the selected session started (if Blaze started it).
+    pub fn changed_count(&self, project_id: &str) -> usize {
+        let Some(files) = self.files.get(project_id) else {
+            return 0;
+        };
+        let Some(session) = self.selected_session(project_id) else {
+            return 0;
+        };
+        self.live
+            .iter()
+            .find(|l| l.id() == session)
+            .map_or(0, |l| files.changes.count_since(l.started))
+    }
+
     // ----- Frame -----
 
     fn drain_events(&mut self) {
@@ -287,6 +318,96 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    fn drain_file_events(&mut self) {
+        while let Ok(event) = self.files_worker.rx.try_recv() {
+            match event {
+                FilesEvent::Listed { dir, result } => {
+                    for pf in self.files.values_mut() {
+                        if dir.starts_with(&pf.tree.root) {
+                            pf.tree.listed(dir.clone(), result.clone());
+                        }
+                    }
+                }
+                FilesEvent::Loaded {
+                    path,
+                    version,
+                    content,
+                } => {
+                    for pf in self.files.values_mut() {
+                        pf.loaded(&path, version, content.clone());
+                    }
+                }
+                FilesEvent::Highlighted {
+                    path,
+                    version,
+                    spans,
+                } => {
+                    for pf in self.files.values_mut() {
+                        pf.highlighted(&path, version, spans.clone());
+                    }
+                }
+                FilesEvent::Changed { root, changes } => {
+                    let Some(id) = self
+                        .cfg
+                        .projects
+                        .iter()
+                        .find(|p| p.path == root)
+                        .map(|p| p.id.clone())
+                    else {
+                        continue;
+                    };
+                    let Some(pf) = self.files.get_mut(&id) else {
+                        continue;
+                    };
+                    let refresh = pf.changed(changes, SystemTime::now());
+                    for dir in refresh.list {
+                        let _ = self.files_worker.tx.send(FilesCmd::List(dir));
+                    }
+                    for (path, version) in refresh.load {
+                        let _ = self.files_worker.tx.send(FilesCmd::Load { path, version });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Watch the shown project and any with a running session (Claude only edits while it
+    /// runs), and list the shown project's folder the first time the panel needs it.
+    fn prepare_files(&mut self) {
+        let mut roots: Vec<(String, PathBuf)> = Vec::new();
+        if let Some(p) = self.active_project() {
+            roots.push((p.id.clone(), p.path.clone()));
+        }
+        for live in self.live.iter().filter(|l| l.running()) {
+            if let Some(p) = self.cfg.project(&live.project)
+                && !roots.iter().any(|(id, _)| *id == p.id)
+            {
+                roots.push((p.id.clone(), p.path.clone()));
+            }
+        }
+        for (id, path) in &roots {
+            self.files
+                .entry(id.clone())
+                .or_insert_with(|| ProjectFiles::new(path.clone()));
+        }
+        let mut paths: Vec<PathBuf> = roots.into_iter().map(|(_, p)| p).collect();
+        paths.sort();
+        if paths != self.watching {
+            let _ = self.files_worker.tx.send(FilesCmd::Watch(paths.clone()));
+            self.watching = paths;
+        }
+        if self.cfg.ui.right_open
+            && let Some(id) = self.cfg.ui.active_project.clone()
+            && let Some(pf) = self.files.get_mut(&id)
+            && pf.tree.start_root()
+        {
+            let _ = self
+                .files_worker
+                .tx
+                .send(FilesCmd::List(pf.tree.root.clone()));
         }
     }
 
@@ -430,7 +551,27 @@ impl App {
             }
             Action::CopyId(session) => ctx.copy_text(session),
             Action::DismissNotice => self.notice = None,
+            Action::ToggleDir(dir) => {
+                if let Some(pf) = self.active_files()
+                    && let Some(dir) = pf.tree.toggle(&dir)
+                {
+                    let _ = self.files_worker.tx.send(FilesCmd::List(dir));
+                }
+            }
+            Action::OpenFile(path) => {
+                if let Some(pf) = self.active_files()
+                    && let Some(version) = pf.open_file(path.clone())
+                {
+                    let _ = self.files_worker.tx.send(FilesCmd::Load { path, version });
+                }
+            }
+            Action::CopyText(text) => ctx.copy_text(text),
         }
+    }
+
+    fn active_files(&mut self) -> Option<&mut ProjectFiles> {
+        let id = self.cfg.ui.active_project.as_deref()?;
+        self.files.get_mut(id)
     }
 
     fn select_session(&mut self, project: &str, session: &str) {
@@ -528,6 +669,7 @@ impl App {
         }
         self.live.retain(|l| l.project != id);
         self.sessions.remove(id);
+        self.files.remove(id);
         self.cfg.remove_project(id);
         if self.cfg.ui.active_project.is_none() {
             self.cfg.ui.active_project = self.cfg.projects.first().map(|p| p.id.clone());
@@ -547,13 +689,15 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events();
+        self.drain_file_events();
+        self.prepare_files();
         self.poll_picker();
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);
 
         let mut actions = Vec::new();
         ui::sidebar::show(self, ui, &mut actions);
-        ui::files_panel::show(self, ui);
+        ui::files_panel::show(self, ui, &mut actions);
         ui::session_view::show(self, ui, &mut actions);
         if self.add.is_some() {
             ui::add_project::show(self, &ctx, &mut actions);
