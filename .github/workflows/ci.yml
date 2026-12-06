@@ -1,10 +1,8 @@
 # Format, lint and test on Windows, macOS and Linux.
+# Runs only when started by hand (Actions tab → CI → Run workflow), never on push.
 name: CI
 
 on:
-  push:
-    branches: [main, "milestone-*"]
-  pull_request:
   workflow_dispatch:
 
 env:

@@ -1,11 +1,9 @@
-# Build Blaze for Windows, macOS and Linux. Pushing a tag like v0.1.0 also publishes a
-# GitHub release with the builds attached; running it by hand only uploads them as
-# workflow artifacts.
+# Build Blaze for Windows, macOS and Linux. Runs only when started by hand (Actions tab →
+# Release → Run workflow), never on push. Started on a tag like v0.1.0, it also publishes a
+# GitHub release with the builds attached; on a branch it only uploads them as artifacts.
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 env:

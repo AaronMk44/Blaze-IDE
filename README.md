@@ -59,7 +59,9 @@ macOS (Apple silicon and Intel) and Linux (x64). You still need Claude Code inst
 The builds are not signed: Windows SmartScreen may warn the first time, and on macOS run
 `xattr -d com.apple.quarantine blaze` once (or right-click → Open).
 
-To publish one, push a tag like `v0.1.0`; the Release workflow builds all four and attaches them.
+The CI and Release workflows only run when started by hand (Actions tab → Run workflow),
+never on push. Run Release on a tag like `v0.1.0` to build all four and attach them to a
+GitHub release.
 
 Settings live in `config.toml` in your config folder (`%APPDATA%\blaze\` on Windows,
 `~/.config/blaze/` on Linux, `~/Library/Application Support/blaze/` on macOS). Set `BLAZE_CONFIG`
