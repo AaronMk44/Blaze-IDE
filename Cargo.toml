@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+
+[workspace.dependencies]
+# Milestone 1 (terminal widget)
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+egui = "0.38"
+alacritty_terminal = "0.26" # we use its own tty module for the PTY (not portable-pty)
+log = "0.4"
+
+# Added as each milestone needs them (cargo warns about unused workspace deps):
+# blaze-sessions = { path = "crates/blaze-sessions" }
+# blaze-term = { path = "crates/blaze-term" }
+# egui_dock = "0.23"
+# egui_extras = { version = "0.38", features = ["syntect"] }
+# ignore = "0.4"
+# notify = "9"
+# rfd = "0.18"
+# serde = { version = "1", features = ["derive"] }
+# serde_json = "1"
+# toml = "1"
+# dirs = "7"
+# uuid = { version = "1", features = ["v4"] }
+# crossbeam-channel = "0.5"
+
+[profile.dev.package."*"]
+# Dependencies (egui, the VT parser) are slow unoptimized; keep our own code fast to rebuild.
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

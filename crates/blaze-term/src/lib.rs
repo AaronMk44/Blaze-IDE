@@ -1,0 +1,25 @@
+//! `blaze-term`: a terminal widget for egui, built on `alacritty_terminal` and its PTY.
+//!
+//! ```ignore
+//! let mut terminal = Terminal::spawn(ctx, TerminalOptions::default())?;
+//! // every frame:
+//! TerminalView::new(&mut terminal, &font).show(ui);
+//! ```
+//!
+//! Try it on its own with `cargo run -p blaze-term --example demo`.
+
+mod boxdraw;
+pub mod colors;
+pub mod command;
+pub mod fonts;
+pub mod input;
+mod terminal;
+mod view;
+
+pub use colors::Palette;
+pub use fonts::{FontBytes, TermFont};
+pub use terminal::{GridSize, Terminal, TerminalOptions};
+pub use view::TerminalView;
+
+/// Re-exported so callers can use `Scroll`, `TermMode` etc. without a direct dependency.
+pub use alacritty_terminal;

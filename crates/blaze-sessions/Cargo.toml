@@ -1,0 +1,9 @@
+[package]
+name = "blaze-sessions"
+description = "Discover and parse Claude Code sessions (no GUI deps)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

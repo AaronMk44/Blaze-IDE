@@ -1,0 +1,15 @@
+[package]
+name = "blaze-term"
+description = "egui terminal widget on alacritty_terminal + its PTY"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+egui.workspace = true
+alacritty_terminal.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+eframe.workspace = true

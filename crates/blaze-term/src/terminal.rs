@@ -1,0 +1,363 @@
+//! A running terminal: alacritty's `Term`, a PTY, and the reader thread that connects them.
+//!
+//! The reader thread (alacritty's `EventLoop`) reads the PTY, feeds the parser and tells us
+//! about new output. We turn that into a throttled egui repaint. Replies the terminal must
+//! send back to the program (cursor position, colors, size) are written straight from that
+//! thread, so they still work when the terminal isn't on screen.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg, State};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{self, Term, TermMode};
+use alacritty_terminal::tty;
+
+use crate::colors::Palette;
+use crate::command;
+use crate::view::ViewState;
+
+/// Minimum time between repaints caused by terminal output (~60 fps).
+const FRAME: Duration = Duration::from_millis(16);
+
+/// How to start a terminal.
+#[derive(Clone, Debug)]
+pub struct TerminalOptions {
+    /// Program to run. `None` runs the default shell (see [`command::default_shell`]).
+    pub program: Option<String>,
+    pub args: Vec<String>,
+    /// Working directory. `None` uses the current one.
+    pub cwd: Option<PathBuf>,
+    /// Extra environment variables. `TERM=xterm-256color`, `COLORTERM=truecolor` and
+    /// `TERM_PROGRAM=blaze` are always added unless set here.
+    pub env: HashMap<String, String>,
+    /// Lines of scrollback to keep.
+    pub scrollback: usize,
+    pub palette: Palette,
+}
+
+impl Default for TerminalOptions {
+    fn default() -> Self {
+        Self {
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            env: HashMap::new(),
+            scrollback: 10_000,
+            palette: Palette::default(),
+        }
+    }
+}
+
+/// Grid size in cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSize {
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// State shared between the UI thread and the PTY reader thread.
+pub(crate) struct Shared {
+    ctx: egui::Context,
+    sender: OnceLock<EventLoopSender>,
+    palette: Palette,
+    exited: AtomicBool,
+    exit_code: Mutex<Option<i32>>,
+    title: Mutex<Option<String>>,
+    clipboard: Mutex<Option<String>>,
+    window_size: Mutex<WindowSize>,
+    last_output: Mutex<Instant>,
+    last_repaint: Mutex<Instant>,
+}
+
+impl Shared {
+    fn write(&self, bytes: Cow<'static, [u8]>) {
+        if let Some(sender) = self.sender.get() {
+            // Fails only after the reader thread has stopped; nothing to do then.
+            let _ = sender.send(Msg::Input(bytes));
+        }
+    }
+
+    /// Ask egui for a repaint, at most once per `FRAME`.
+    fn repaint(&self) {
+        let mut last = self.last_repaint.lock().unwrap();
+        let elapsed = last.elapsed();
+        if elapsed >= FRAME {
+            *last = Instant::now();
+            self.ctx.request_repaint();
+        } else {
+            self.ctx.request_repaint_after(FRAME - elapsed);
+        }
+    }
+}
+
+/// Receives events from `Term` and the reader thread.
+#[derive(Clone)]
+pub struct EventProxy(Arc<Shared>);
+
+impl EventListener for EventProxy {
+    fn send_event(&self, event: Event) {
+        let s = &self.0;
+        match event {
+            Event::Wakeup => {
+                *s.last_output.lock().unwrap() = Instant::now();
+                s.repaint();
+            }
+            Event::PtyWrite(text) => s.write(Cow::Owned(text.into_bytes())),
+            Event::ColorRequest(index, format) => {
+                s.write(Cow::Owned(format(s.palette.rgb(index)).into_bytes()));
+            }
+            Event::TextAreaSizeRequest(format) => {
+                let size = *s.window_size.lock().unwrap();
+                s.write(Cow::Owned(format(size).into_bytes()));
+            }
+            Event::Title(title) => {
+                *s.title.lock().unwrap() = Some(title);
+                s.repaint();
+            }
+            Event::ResetTitle => {
+                *s.title.lock().unwrap() = None;
+                s.repaint();
+            }
+            Event::ClipboardStore(_, text) => {
+                *s.clipboard.lock().unwrap() = Some(text);
+                s.repaint();
+            }
+            // Never let a program read the user's clipboard.
+            Event::ClipboardLoad(..) => {}
+            Event::ChildExit(status) => {
+                *s.exit_code.lock().unwrap() = status.code();
+            }
+            Event::Exit => {
+                s.exited.store(true, Ordering::SeqCst);
+                s.ctx.request_repaint();
+            }
+            Event::Bell | Event::CursorBlinkingChange | Event::MouseCursorDirty => {}
+        }
+    }
+}
+
+type IoThread = JoinHandle<(EventLoop<tty::Pty, EventProxy>, State)>;
+
+/// A terminal with a live (or finished) child process.
+pub struct Terminal {
+    pub(crate) term: Arc<FairMutex<Term<EventProxy>>>,
+    shared: Arc<Shared>,
+    size: GridSize,
+    io_thread: Option<IoThread>,
+    id: u64,
+    pub(crate) view: ViewState,
+}
+
+impl Terminal {
+    /// Start `options.program` (or the default shell) in a new PTY.
+    pub fn spawn(ctx: &egui::Context, options: TerminalOptions) -> io::Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+        let size = GridSize { cols: 80, rows: 24 };
+        let window_size = WindowSize {
+            num_lines: 24,
+            num_cols: 80,
+            cell_width: 8,
+            cell_height: 16,
+        };
+
+        let shared = Arc::new(Shared {
+            ctx: ctx.clone(),
+            sender: OnceLock::new(),
+            palette: options.palette.clone(),
+            exited: AtomicBool::new(false),
+            exit_code: Mutex::new(None),
+            title: Mutex::new(None),
+            clipboard: Mutex::new(None),
+            window_size: Mutex::new(window_size),
+            last_output: Mutex::new(Instant::now()),
+            last_repaint: Mutex::new(Instant::now() - FRAME),
+        });
+        let proxy = EventProxy(shared.clone());
+
+        let config = term::Config {
+            scrolling_history: options.scrollback,
+            ..Default::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &size, proxy.clone())));
+
+        let mut env = options.env.clone();
+        env.entry("TERM".into())
+            .or_insert_with(|| "xterm-256color".into());
+        env.entry("COLORTERM".into())
+            .or_insert_with(|| "truecolor".into());
+        // Say who we are, instead of passing on the parent terminal's name.
+        env.entry("TERM_PROGRAM".into())
+            .or_insert_with(|| "blaze".into());
+        env.entry("TERM_PROGRAM_VERSION".into())
+            .or_insert_with(|| env!("CARGO_PKG_VERSION").into());
+
+        let program = options.program.clone().or_else(command::default_shell);
+        let shell = match program {
+            Some(p) => {
+                let launch = command::launch(&p, &options.args)?;
+                Some(tty::Shell::new(launch.program, launch.args))
+            }
+            None => None,
+        };
+
+        let pty_options = tty::Options {
+            shell,
+            working_directory: options.cwd.clone(),
+            drain_on_exit: true,
+            env,
+            #[cfg(windows)]
+            escape_args: false, // `command::launch` already quoted everything
+        };
+        let pty = tty::new(&pty_options, window_size, 0)?;
+
+        let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
+        let _ = shared.sender.set(event_loop.channel());
+        let io_thread = event_loop.spawn();
+
+        Ok(Self {
+            term,
+            shared,
+            size,
+            io_thread: Some(io_thread),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            view: ViewState::default(),
+        })
+    }
+
+    /// Unique id, stable for the life of this terminal (used for egui ids).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Send bytes to the program, as if typed.
+    pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        self.shared.write(bytes.into());
+    }
+
+    /// Resize the grid and the PTY. Does nothing if the size is unchanged.
+    pub fn resize(&mut self, cols: usize, rows: usize, cell_width: f32, cell_height: f32) {
+        let new = GridSize {
+            cols: cols.max(2),
+            rows: rows.max(1),
+        };
+        if new == self.size {
+            return;
+        }
+        self.size = new;
+        let window_size = WindowSize {
+            num_lines: new.rows as u16,
+            num_cols: new.cols as u16,
+            cell_width: cell_width.round() as u16,
+            cell_height: cell_height.round() as u16,
+        };
+        *self.shared.window_size.lock().unwrap() = window_size;
+        self.term.lock().resize(new);
+        if let Some(sender) = self.shared.sender.get() {
+            let _ = sender.send(Msg::Resize(window_size));
+        }
+    }
+
+    pub fn size(&self) -> GridSize {
+        self.size
+    }
+
+    /// Scroll the view through the scrollback.
+    pub fn scroll(&self, scroll: Scroll) {
+        self.term.lock().scroll_display(scroll);
+        self.shared.ctx.request_repaint();
+    }
+
+    /// Current terminal modes (bracketed paste, app cursor, mouse reporting, …).
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
+    }
+
+    /// True while the child process is alive.
+    pub fn is_running(&self) -> bool {
+        !self.shared.exited.load(Ordering::SeqCst)
+    }
+
+    /// Exit code once the child has exited (not always known on Windows).
+    pub fn exit_code(&self) -> Option<i32> {
+        *self.shared.exit_code.lock().unwrap()
+    }
+
+    /// Window title set by the program (OSC 0/2), if any.
+    pub fn title(&self) -> Option<String> {
+        self.shared.title.lock().unwrap().clone()
+    }
+
+    /// When the program last printed something.
+    pub fn last_output(&self) -> Instant {
+        *self.shared.last_output.lock().unwrap()
+    }
+
+    /// Text the program asked to copy (OSC 52). Taken once.
+    pub(crate) fn take_clipboard(&self) -> Option<String> {
+        self.shared.clipboard.lock().unwrap().take()
+    }
+
+    pub fn palette(&self) -> &Palette {
+        &self.shared.palette
+    }
+
+    /// The visible screen as plain text, one line per row (trailing spaces trimmed).
+    pub fn screen_text(&self) -> String {
+        let term = self.term.lock();
+        let content = term.renderable_content();
+        let mut lines = vec![String::new(); term.screen_lines()];
+        let offset = content.display_offset as i32;
+        for cell in content.display_iter {
+            let row = (cell.point.line.0 + offset) as usize;
+            if let Some(line) = lines.get_mut(row) {
+                use alacritty_terminal::term::cell::Flags;
+                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    line.push(cell.c);
+                }
+            }
+        }
+        lines
+            .iter()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Stop the reader thread, which closes the PTY and ends the child process.
+    pub fn shutdown(&mut self) {
+        if let Some(sender) = self.shared.sender.get() {
+            let _ = sender.send(Msg::Shutdown);
+        }
+        // Don't join here: closing a ConPTY can block briefly, and this may run on the UI
+        // thread. The thread exits on its own once it sees `Shutdown`.
+        self.io_thread.take();
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
