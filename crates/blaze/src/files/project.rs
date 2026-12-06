@@ -10,6 +10,7 @@ use egui_dock::DockState;
 
 use super::changes::{ChangeKind, ChangeLog};
 use super::highlight::Span;
+use super::listing::AllFiles;
 use super::load::Content;
 use super::tree::FileTree;
 use crate::workers::files::Change;
@@ -37,6 +38,11 @@ pub struct ProjectFiles {
     pub dock: DockState<PathBuf>,
     pub open: HashMap<PathBuf, OpenFile>,
     pub changes: ChangeLog,
+    /// Every file in the project, for quick-open.
+    pub index: Option<Arc<AllFiles>>,
+    /// No file came or went since the index was asked for.
+    index_fresh: bool,
+    index_loading: bool,
 }
 
 impl ProjectFiles {
@@ -46,6 +52,9 @@ impl ProjectFiles {
             dock: DockState::new(Vec::new()),
             open: HashMap::new(),
             changes: ChangeLog::default(),
+            index: None,
+            index_fresh: false,
+            index_loading: false,
         }
     }
 
@@ -76,6 +85,35 @@ impl ProjectFiles {
     }
 
     /// Drop the contents of tabs that were closed.
+    /// Should the app ask for the file list? True once until the answer arrives, then
+    /// again only after files are added or removed.
+    pub fn wants_index(&mut self) -> bool {
+        if self.index_fresh || self.index_loading {
+            return false;
+        }
+        self.index_loading = true;
+        self.index_fresh = true; // until a file comes or goes
+        true
+    }
+
+    pub fn indexed(&mut self, all: Arc<AllFiles>) {
+        self.index = Some(all);
+        self.index_loading = false;
+    }
+
+    /// Close the tab in front. False if there are no tabs.
+    pub fn close_active_tab(&mut self) -> bool {
+        let Some(tab) = self
+            .active_file()
+            .and_then(|path| self.dock.find_tab(&path))
+        else {
+            return false;
+        };
+        self.dock.remove_tab(tab);
+        self.forget_closed();
+        true
+    }
+
     pub fn forget_closed(&mut self) {
         let dock = &self.dock;
         self.open
@@ -104,6 +142,7 @@ impl ProjectFiles {
         for change in changes {
             let known_dir = change.is_dir || self.tree.knows_dir(&change.path);
             if change.kind != ChangeKind::Modified {
+                self.index_fresh = false;
                 for dir in self.tree.dirs_to_refresh([change.path.as_path()]) {
                     if !refresh.list.contains(&dir) {
                         refresh.list.push(dir);
@@ -179,6 +218,49 @@ mod tests {
         p.tree.listed("/p/src".into(), Ok(vec![]));
         assert_eq!(p.open_file("/p/a.rs".into()), Some(1));
         p
+    }
+
+    #[test]
+    fn the_quick_open_list_is_fetched_again_only_after_files_come_or_go() {
+        let mut p = sample();
+        assert!(p.wants_index());
+        assert!(!p.wants_index(), "already asked");
+        p.indexed(Arc::new(AllFiles::default()));
+        assert!(p.index.is_some());
+        assert!(!p.wants_index());
+        p.changed(
+            vec![change("/p/a.rs", ChangeKind::Modified, false)],
+            SystemTime::now(),
+        );
+        assert!(!p.wants_index(), "edits don't change the list");
+        p.changed(
+            vec![change("/p/b.rs", ChangeKind::Created, false)],
+            SystemTime::now(),
+        );
+        assert!(p.wants_index());
+    }
+
+    #[test]
+    fn a_file_added_while_listing_makes_the_list_stale() {
+        let mut p = sample();
+        assert!(p.wants_index());
+        p.changed(
+            vec![change("/p/b.rs", ChangeKind::Created, false)],
+            SystemTime::now(),
+        );
+        p.indexed(Arc::new(AllFiles::default()));
+        assert!(p.wants_index());
+    }
+
+    #[test]
+    fn closing_the_active_tab_forgets_its_file() {
+        let mut p = sample();
+        p.open_file("/p/b.rs".into());
+        assert!(p.close_active_tab());
+        assert_eq!(tabs(&p), [PathBuf::from("/p/a.rs")]);
+        assert!(!p.open.contains_key(Path::new("/p/b.rs")));
+        assert!(p.close_active_tab());
+        assert!(!p.close_active_tab(), "no tabs left");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use notify::{RecursiveMode, Watcher};
 use crate::files::changes::ChangeKind;
 use crate::files::highlight::{Highlighter, Span};
 use crate::files::ignore_rules::IgnoreRules;
-use crate::files::listing::{Entry, list_dir};
+use crate::files::listing::{AllFiles, Entry, list_all, list_dir};
 use crate::files::load::{Content, load};
 
 pub enum Cmd {
@@ -23,6 +23,8 @@ pub enum Cmd {
     Load { path: PathBuf, version: u64 },
     /// Watch these project folders (replaces the previous set).
     Watch(Vec<PathBuf>),
+    /// List every file in a project, for quick-open.
+    ListAll(PathBuf),
 }
 
 #[derive(Debug)]
@@ -50,7 +52,14 @@ pub enum Event {
         spans: Arc<Vec<Vec<Span>>>,
     },
     /// Things changed under a watched project folder (ignored paths left out).
-    Changed { root: PathBuf, changes: Vec<Change> },
+    Changed {
+        root: PathBuf,
+        changes: Vec<Change>,
+    },
+    AllFiles {
+        root: PathBuf,
+        all: Arc<AllFiles>,
+    },
 }
 
 pub struct FilesWorker {
@@ -62,6 +71,8 @@ pub struct FilesWorker {
 const DEBOUNCE: Duration = Duration::from_millis(200);
 /// ...or at least this often while it keeps changing.
 const MAX_DELAY: Duration = Duration::from_secs(1);
+/// Quick-open lists at most this many files.
+const ALL_FILES_CAP: usize = 20_000;
 
 pub fn spawn(ctx: egui::Context) -> FilesWorker {
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
@@ -177,6 +188,10 @@ impl Worker {
                     version,
                     content,
                 });
+            }
+            Cmd::ListAll(root) => {
+                let all = Arc::new(list_all(&root, ALL_FILES_CAP));
+                self.send(Event::AllFiles { root, all });
             }
             Cmd::Watch(roots) => {
                 self.watched.retain(|root, _| roots.contains(root));
@@ -359,6 +374,21 @@ mod tests {
         });
         assert_eq!(dir, t.path());
         assert_eq!(result.unwrap()[0].name, "a.rs");
+    }
+
+    #[test]
+    fn lists_every_file_for_quick_open() {
+        let t = TempDir::new("fw-all");
+        fs::create_dir_all(t.path().join("src")).unwrap();
+        fs::write(t.path().join("src").join("main.rs"), "").unwrap();
+        let w = spawn(egui::Context::default());
+        w.tx.send(Cmd::ListAll(t.path().to_path_buf())).unwrap();
+        let (root, all) = next(&w, |e| match e {
+            Event::AllFiles { root, all } => Some((root, all)),
+            _ => None,
+        });
+        assert_eq!(root, t.path());
+        assert_eq!(all.files, ["src/main.rs"]);
     }
 
     #[test]

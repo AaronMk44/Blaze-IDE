@@ -44,6 +44,47 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Every file under a project, for quick-open.
+#[derive(Debug, Default, PartialEq)]
+pub struct AllFiles {
+    /// Relative paths with `/` separators, sorted.
+    pub files: Vec<String>,
+    /// Stopped at the cap; there are more.
+    pub truncated: bool,
+}
+
+/// Every file under `root` (same hiding rules as [`list_dir`]), up to `cap` files.
+pub fn list_all(root: &Path, cap: usize) -> AllFiles {
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build();
+    let mut all = AllFiles::default();
+    for entry in walker.filter_map(Result::ok) {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        if all.files.len() == cap {
+            all.truncated = true;
+            break;
+        }
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let parts: Vec<_> = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect();
+        all.files.push(parts.join("/"));
+    }
+    all.files.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +140,38 @@ mod tests {
         );
         // Rules from the parent folder's .gitignore apply when listing a subfolder too.
         assert_eq!(names(&list_dir(&root.join("src")).unwrap()), ["lib.rs"]);
+    }
+
+    #[test]
+    fn all_files_are_listed_relative_with_forward_slashes() {
+        let t = TempDir::new("list-all");
+        let root = t.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("src").join("ui")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        fs::write(root.join(".git").join("HEAD"), "").unwrap();
+        fs::write(root.join("target").join("out.bin"), "").unwrap();
+        fs::write(root.join("README.md"), "").unwrap();
+        fs::write(root.join("src").join("main.rs"), "").unwrap();
+        fs::write(root.join("src").join("ui").join("view.rs"), "").unwrap();
+        let all = list_all(root, 100);
+        assert_eq!(
+            all.files,
+            [".gitignore", "README.md", "src/main.rs", "src/ui/view.rs"]
+        );
+        assert!(!all.truncated);
+    }
+
+    #[test]
+    fn listing_all_files_stops_at_the_cap() {
+        let t = TempDir::new("list-all-cap");
+        for i in 0..5 {
+            fs::write(t.path().join(format!("f{i}.txt")), "").unwrap();
+        }
+        let all = list_all(t.path(), 3);
+        assert_eq!(all.files.len(), 3);
+        assert!(all.truncated);
     }
 
     #[test]

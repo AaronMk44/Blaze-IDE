@@ -1,0 +1,191 @@
+//! App keyboard shortcuts (BLAZE_SPEC.md §7.7).
+//!
+//! Ctrl means Cmd on macOS. Claude Code and shells use Ctrl+N/P/B/W, so while a terminal
+//! has the keyboard those go to it and Ctrl+Shift+N/P/B/W do the app's job instead.
+
+use egui::{Context, Key, KeyboardShortcut, Modifiers};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    NewSession,
+    QuickOpen,
+    ToggleFiles,
+    CloseTab,
+    /// Ctrl+1..9, counted from 0.
+    Project(usize),
+    PrevRunning,
+    NextRunning,
+}
+
+/// Take this frame's shortcuts out of the input, so the terminal doesn't also get them.
+pub fn take(ctx: &Context, terminal_has_keys: bool) -> Vec<Shortcut> {
+    // Cmd on macOS never reaches the terminal, so there the plain shortcuts always work.
+    let terminal_keeps_ctrl = terminal_has_keys && !cfg!(target_os = "macos");
+    let ctrl = Modifiers::COMMAND;
+    let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+    ctx.input_mut(|input| {
+        // Shift variants first: a Ctrl pattern also matches Ctrl+Shift.
+        let mut take = |mods, key| input.consume_shortcut(&KeyboardShortcut::new(mods, key));
+        let mut found = Vec::new();
+        for (key, shortcut) in [
+            (Key::N, Shortcut::NewSession),
+            (Key::P, Shortcut::QuickOpen),
+            (Key::B, Shortcut::ToggleFiles),
+            (Key::W, Shortcut::CloseTab),
+        ] {
+            if take(ctrl_shift, key) || (!terminal_keeps_ctrl && take(ctrl, key)) {
+                found.push(shortcut);
+            }
+        }
+        // With Shift held, most layouts report `{` and `}` rather than `[` and `]`.
+        if take(ctrl_shift, Key::OpenBracket) | take(ctrl_shift, Key::OpenCurlyBracket) {
+            found.push(Shortcut::PrevRunning);
+        }
+        if take(ctrl_shift, Key::CloseBracket) | take(ctrl_shift, Key::CloseCurlyBracket) {
+            found.push(Shortcut::NextRunning);
+        }
+        let digits = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ];
+        for (i, key) in digits.into_iter().enumerate() {
+            if take(ctrl, key) {
+                found.push(Shortcut::Project(i));
+            }
+        }
+        found
+    })
+}
+
+/// The next (or previous) index in a list of `len`, wrapping around. With no current
+/// item, forward starts at the first and backward at the last.
+pub fn cycle(len: usize, current: Option<usize>, forward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (current, forward) {
+        (Some(i), true) => (i + 1) % len,
+        (Some(i), false) => (i + len - 1) % len,
+        (None, true) => 0,
+        (None, false) => len - 1,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, RawInput};
+
+    /// Run one frame with these key presses; return the shortcuts and the keys left over.
+    fn press(keys: &[(Modifiers, Key)], terminal_has_keys: bool) -> (Vec<Shortcut>, usize) {
+        let ctx = Context::default();
+        let input = RawInput {
+            events: keys
+                .iter()
+                .map(|&(modifiers, key)| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut taken = Vec::new();
+        let mut left = 0;
+        let mut output = ctx.run_pass(input, |ctx| {
+            taken = take(ctx, terminal_has_keys);
+            left = ctx.input(|i| i.events.len());
+        });
+        output.textures_delta.clear(); // no painter here
+        (taken, left)
+    }
+
+    const CTRL: Modifiers = Modifiers::COMMAND;
+    const CTRL_SHIFT: Modifiers = Modifiers {
+        shift: true,
+        ..Modifiers::COMMAND
+    };
+
+    #[test]
+    fn ctrl_letters_work_when_the_terminal_is_not_focused() {
+        let keys = [
+            (CTRL, Key::N),
+            (CTRL, Key::P),
+            (CTRL, Key::B),
+            (CTRL, Key::W),
+        ];
+        let (taken, left) = press(&keys, false);
+        use Shortcut::*;
+        assert_eq!(taken, [NewSession, QuickOpen, ToggleFiles, CloseTab]);
+        assert_eq!(left, 0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ctrl_letters_stay_with_a_focused_terminal() {
+        let (taken, left) = press(&[(CTRL, Key::N), (CTRL, Key::W)], true);
+        assert!(taken.is_empty());
+        assert_eq!(left, 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cmd_letters_work_even_in_the_terminal() {
+        let (taken, _) = press(&[(CTRL, Key::N)], true);
+        assert_eq!(taken, [Shortcut::NewSession]);
+    }
+
+    #[test]
+    fn ctrl_shift_letters_always_work() {
+        let (taken, left) = press(&[(CTRL_SHIFT, Key::N), (CTRL_SHIFT, Key::B)], true);
+        assert_eq!(taken, [Shortcut::NewSession, Shortcut::ToggleFiles]);
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn ctrl_digits_pick_a_project() {
+        let (taken, left) = press(&[(CTRL, Key::Num3), (CTRL, Key::Num1)], true);
+        assert_eq!(taken, [Shortcut::Project(0), Shortcut::Project(2)]);
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn ctrl_shift_brackets_step_through_running_sessions() {
+        // With Shift held, most layouts report `{` and `}` rather than `[` and `]`.
+        for (prev, next) in [
+            (Key::OpenBracket, Key::CloseBracket),
+            (Key::OpenCurlyBracket, Key::CloseCurlyBracket),
+        ] {
+            let (taken, left) = press(&[(CTRL_SHIFT, prev), (CTRL_SHIFT, next)], true);
+            assert_eq!(taken, [Shortcut::PrevRunning, Shortcut::NextRunning]);
+            assert_eq!(left, 0);
+        }
+    }
+
+    #[test]
+    fn plain_keys_are_left_alone() {
+        let keys = [(Modifiers::NONE, Key::N), (Modifiers::SHIFT, Key::Num1)];
+        let (taken, left) = press(&keys, false);
+        assert!(taken.is_empty());
+        assert_eq!(left, 2);
+    }
+
+    #[test]
+    fn cycling_wraps_around() {
+        assert_eq!(cycle(3, Some(0), true), Some(1));
+        assert_eq!(cycle(3, Some(2), true), Some(0));
+        assert_eq!(cycle(3, Some(0), false), Some(2));
+        assert_eq!(cycle(3, None, true), Some(0));
+        assert_eq!(cycle(3, None, false), Some(2));
+        assert_eq!(cycle(0, None, true), None);
+    }
+}

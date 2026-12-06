@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use blaze_sessions::{HistoryFolder, SessionMeta};
-use blaze_term::{TermFont, Terminal, TerminalOptions};
+use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
 use crate::config::{self, Config, Project};
 use crate::files::project::ProjectFiles;
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::project_info;
+use crate::shortcuts::{self, Shortcut};
 use crate::status;
 use crate::stopper::{StopAction, Stopper};
+use crate::ui::quick_open::QuickOpen;
 use crate::workers::config_writer::ConfigWriter;
 use crate::workers::files::{
     self as files_worker, Cmd as FilesCmd, Event as FilesEvent, FilesWorker,
@@ -153,6 +155,7 @@ pub enum Action {
     /// Files panel: show a file in a tab.
     OpenFile(PathBuf),
     CopyText(String),
+    CloseQuickOpen,
 }
 
 pub struct App {
@@ -175,6 +178,8 @@ pub struct App {
     pub focus_terminal: bool,
     /// Files panel state, per project id (created when a project is shown or watched).
     pub files: HashMap<String, ProjectFiles>,
+    /// The Ctrl+P file finder, when open.
+    pub quick_open: Option<QuickOpen>,
     /// Project folders the files worker watches now.
     watching: Vec<PathBuf>,
     /// The "needs you" count in the window title.
@@ -224,6 +229,7 @@ impl App {
             notice: loaded.warning,
             focus_terminal: false,
             files: HashMap::new(),
+            quick_open: None,
             watching: Vec::new(),
             titled_waiting: 0,
             writer: ConfigWriter::spawn(cfg_path),
@@ -373,6 +379,11 @@ impl App {
                 } => {
                     for pf in self.files.values_mut() {
                         pf.highlighted(&path, version, spans.clone());
+                    }
+                }
+                FilesEvent::AllFiles { root, all } => {
+                    if let Some(pf) = self.files.values_mut().find(|pf| pf.tree.root == root) {
+                        pf.indexed(all);
                     }
                 }
                 FilesEvent::Changed { root, changes } => {
@@ -630,6 +641,10 @@ impl App {
                 }
             }
             Action::OpenFile(path) => {
+                if !self.cfg.ui.right_open {
+                    self.cfg.ui.right_open = true;
+                    self.cfg_dirty = true;
+                }
                 if let Some(pf) = self.active_files()
                     && let Some(version) = pf.open_file(path.clone())
                 {
@@ -637,7 +652,97 @@ impl App {
                 }
             }
             Action::CopyText(text) => ctx.copy_text(text),
+            Action::CloseQuickOpen => {
+                self.quick_open = None;
+                self.focus_terminal = true;
+            }
         }
+    }
+
+    // ----- Keyboard shortcuts -----
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.add.is_some() || self.renaming.is_some() {
+            return;
+        }
+        for shortcut in shortcuts::take(ctx, self.terminal_has_keys(ctx)) {
+            if shortcut != Shortcut::QuickOpen {
+                self.quick_open = None;
+            }
+            match shortcut {
+                Shortcut::NewSession => self.apply(ctx, Action::NewSession),
+                Shortcut::QuickOpen => self.toggle_quick_open(),
+                Shortcut::ToggleFiles => {
+                    self.cfg.ui.right_open = !self.cfg.ui.right_open;
+                    self.cfg_dirty = true;
+                }
+                Shortcut::CloseTab => {
+                    if let Some(pf) = self.active_files() {
+                        pf.close_active_tab();
+                    }
+                }
+                Shortcut::Project(i) => {
+                    if let Some(id) = self.cfg.projects.get(i).map(|p| p.id.clone()) {
+                        self.apply(ctx, Action::SelectProject(id));
+                    }
+                }
+                Shortcut::PrevRunning => self.step_running(false),
+                Shortcut::NextRunning => self.step_running(true),
+            }
+        }
+    }
+
+    /// The terminal on screen has the keyboard.
+    fn terminal_has_keys(&self, ctx: &egui::Context) -> bool {
+        let Some(i) = self.shown_session().and_then(|id| self.live_index(id)) else {
+            return false;
+        };
+        ctx.memory(|m| m.has_focus(TerminalView::id(&self.live[i].term)))
+    }
+
+    fn toggle_quick_open(&mut self) {
+        if self.quick_open.take().is_some() {
+            self.focus_terminal = true;
+            return;
+        }
+        let Some(project) = self.active_project() else {
+            return;
+        };
+        let (id, root) = (project.id.clone(), project.path.clone());
+        let pf = self
+            .files
+            .entry(id.clone())
+            .or_insert_with(|| ProjectFiles::new(root.clone()));
+        if pf.wants_index() {
+            let _ = self.files_worker.tx.send(FilesCmd::ListAll(root));
+        }
+        self.quick_open = Some(QuickOpen::new(id));
+    }
+
+    /// Show the next (or previous) running session, across all projects in sidebar order.
+    fn step_running(&mut self, forward: bool) {
+        let mut order: Vec<(String, String)> = Vec::new();
+        for project in &self.cfg.projects {
+            let mut here: Vec<&Live> = self
+                .live
+                .iter()
+                .filter(|l| l.project == project.id && l.running())
+                .collect();
+            here.sort_by_key(|l| std::cmp::Reverse(l.started));
+            order.extend(here.iter().map(|l| (project.id.clone(), l.id().to_owned())));
+        }
+        let shown = self.shown_session();
+        let current = order.iter().position(|(_, s)| Some(s.as_str()) == shown);
+        let Some(next) = shortcuts::cycle(order.len(), current, forward) else {
+            return;
+        };
+        let (project, session) = order.swap_remove(next);
+        if self.cfg.ui.active_project.as_deref() != Some(project.as_str()) {
+            self.search.clear();
+            self.cfg.ui.active_project = Some(project.clone());
+        }
+        self.select_session(&project, &session);
+        self.focus_terminal = true;
     }
 
     fn active_files(&mut self) -> Option<&mut ProjectFiles> {
@@ -768,6 +873,7 @@ impl eframe::App for App {
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);
         self.tick_needs_you(&ctx);
+        self.handle_shortcuts(&ctx);
 
         let mut actions = Vec::new();
         ui::sidebar::show(self, ui, &mut actions);
@@ -775,6 +881,9 @@ impl eframe::App for App {
         ui::session_view::show(self, ui, &mut actions);
         if self.add.is_some() {
             ui::add_project::show(self, &ctx, &mut actions);
+        }
+        if self.quick_open.is_some() {
+            ui::quick_open::show(self, &ctx, &mut actions);
         }
         for action in actions {
             self.apply(&ctx, action);
