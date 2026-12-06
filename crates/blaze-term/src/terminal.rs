@@ -350,6 +350,10 @@ impl Terminal {
         if let Some(sender) = self.shared.sender.get() {
             let _ = sender.send(Msg::Shutdown);
         }
+        // The reader thread stops without reporting an exit, so mark it here.
+        if !self.shared.exited.swap(true, Ordering::SeqCst) {
+            self.shared.ctx.request_repaint();
+        }
         // Don't join here: closing a ConPTY can block briefly, and this may run on the UI
         // thread. The thread exits on its own once it sees `Shutdown`.
         self.io_thread.take();

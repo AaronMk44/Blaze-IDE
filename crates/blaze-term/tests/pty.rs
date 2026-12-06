@@ -77,3 +77,19 @@ fn resize_changes_the_grid() {
     // `lines()` would drop a trailing empty row, so split on '\n' instead.
     assert_eq!(t.screen_text().split('\n').count(), 30);
 }
+
+#[test]
+fn shutdown_marks_the_terminal_as_ended() {
+    // Blaze's Stop button falls back to this when Ctrl+C doesn't end the program.
+    let mut t = if cfg!(windows) {
+        spawn("cmd.exe", &[])
+    } else {
+        spawn("sh", &[])
+    };
+    assert!(t.is_running());
+    t.shutdown();
+    assert!(
+        wait_for(Duration::from_secs(5), || !t.is_running()),
+        "terminal still says it is running after shutdown"
+    );
+}
