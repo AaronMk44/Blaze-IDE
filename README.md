@@ -30,6 +30,36 @@ cargo test -p blaze            # config, launch args, session rows, workers
   the header counts files changed since the selected session started.
 - Add a project with the `+` next to PROJECTS. It finds the Claude sessions you already ran there,
   and lists other folders that have Claude history so you can add them in one click.
+- An orange dot and **needs you** mean a session is waiting on a choice from you (a permission
+  prompt or a question). The window title counts them, and the taskbar flashes when a session
+  you aren't looking at starts waiting.
+- The footer shows how many sessions run, how many need you, and Blaze's own memory use.
+
+### Keyboard shortcuts
+
+Ctrl is Cmd on macOS.
+
+| Keys | Does |
+| --- | --- |
+| Ctrl+N | New session in the current project |
+| Ctrl+P | Find a file by typing part of its name (↑↓, Enter, Esc) |
+| Ctrl+1 … Ctrl+9 | Switch to project 1 … 9 |
+| Ctrl+B | Show or hide the files panel |
+| Ctrl+W | Close the code tab in front |
+| Ctrl+Shift+[ / ] | Previous / next running session, across projects |
+
+Claude Code itself uses Ctrl+N, P, B and W, so while a session's terminal has the keyboard
+those keys go to Claude Code. Add Shift (Ctrl+Shift+N, P, B, W) to reach Blaze instead.
+(On macOS, Cmd never goes to the terminal.)
+
+## Download
+
+[Releases](https://github.com/AaronMk44/Blaze-IDE/releases) have builds for Windows (x64),
+macOS (Apple silicon and Intel) and Linux (x64). You still need Claude Code installed.
+The builds are not signed: Windows SmartScreen may warn the first time, and on macOS run
+`xattr -d com.apple.quarantine blaze` once (or right-click → Open).
+
+To publish one, push a tag like `v0.1.0`; the Release workflow builds all four and attaches them.
 
 Settings live in `config.toml` in your config folder (`%APPDATA%\blaze\` on Windows,
 `~/.config/blaze/` on Linux, `~/Library/Application Support/blaze/` on macOS). Set `BLAZE_CONFIG`
@@ -63,7 +93,7 @@ It only reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). It never 
 - [x] 2. Sessions library (`blaze-sessions` + `list` example)
 - [x] 3. App shell
 - [x] 4. Files
-- [ ] 5. Polish
+- [x] 5. Polish
 
 ## Notes
 
@@ -98,6 +128,23 @@ It only reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). It never 
     - Colors come from syntect with the `two-face` grammars (TypeScript, TOML and more),
       on their own thread. Files over 2 MB are shown without colors; over 20 MB they aren't
       read. Coloring stops at a line over 5,000 bytes (minified files).
+  - Code tabs left open are saved per project (paths relative to the project) and come back
+    next time. Quick-open (Ctrl+P) searches up to 20,000 files, listed on the files thread;
+    the list is fetched again only after files are added or removed.
+  - "Needs you": once a running session has printed nothing for 1.5 s, Blaze reads its screen
+    once. It counts as waiting when there is a numbered choice list with one option selected
+    (`❯ 1. Yes`) and no input box below it. The rules and the screens they were tuned on are in
+    `crates/blaze/src/status.rs` and `crates/blaze/tests/fixtures/screens/`. To capture a
+    screen: `cargo run -p blaze-term --example screen -- <seconds> <program> [args...]`.
+  - Memory in the footer is what Blaze alone uses: private bytes on Windows (what Task
+    Manager shows), anonymous resident memory on Linux, the physical footprint on macOS.
+    Measured in a debug build with one project and three code tabs open: about 44 MB.
+  - Killing Blaze ends the `claude` processes it started. On Windows Blaze puts itself in a
+    job object that ends everything it started if Blaze crashes or is killed. A normal exit
+    closes the terminals (which ends the sessions) and leaves anything else running, such as a
+    browser Claude opened. Elsewhere the closed terminal hangs the sessions up.
+  - A project whose folder was deleted or moved shows "folder gone", with a button to remove
+    it from Blaze. The folder is checked again at least every 30 s.
   - If Blaze is started from inside Claude Code, it clears `CLAUDECODE`,
     `CLAUDE_CODE_ENTRYPOINT` and `CLAUDE_CODE_SSE_PORT` so the sessions it starts don't think
     they are nested.

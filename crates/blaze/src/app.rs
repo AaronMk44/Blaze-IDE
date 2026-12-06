@@ -946,6 +946,9 @@ impl eframe::App for App {
         for live in &mut self.live {
             live.term.shutdown();
         }
+        // The sessions end with their terminals. Anything else they started (a browser
+        // opened for a login) should stay open after a normal exit.
+        blaze_term::keep_other_programs_on_exit();
     }
 }
 

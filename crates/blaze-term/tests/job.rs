@@ -11,6 +11,25 @@ const STAND_IN: &str = "BLAZE_JOB_TEST_STAND_IN";
 
 #[test]
 fn killing_the_app_ends_the_programs_it_started() {
+    let child = run_stand_in("killing_the_app_ends_the_programs_it_started", false);
+    assert!(!outlives(child), "the child outlived the app");
+}
+
+#[test]
+fn after_a_normal_exit_other_programs_keep_running() {
+    // A browser Claude opened must not close with Blaze.
+    let child = run_stand_in("after_a_normal_exit_other_programs_keep_running", true);
+    let survived = outlives(child);
+    let _ = Command::new("taskkill")
+        .args(["/F", "/PID", &child.to_string()])
+        .output();
+    assert!(survived, "the child ended with the app");
+}
+
+/// Start this test again as a stand-in app that joins the job and starts `ping`, then kill
+/// it. With `normal_exit` it first does what Blaze does on a normal exit.
+/// Returns ping's process id.
+fn run_stand_in(test: &str, normal_exit: bool) -> u32 {
     if std::env::var_os(STAND_IN).is_some() {
         blaze_term::end_children_with_this_process().expect("set up the job");
         let mut child = Command::new("ping")
@@ -18,17 +37,16 @@ fn killing_the_app_ends_the_programs_it_started() {
             .stdout(Stdio::null())
             .spawn()
             .expect("start ping");
+        if normal_exit {
+            blaze_term::keep_other_programs_on_exit();
+        }
         println!("child {}", child.id());
         let _ = child.wait(); // the test kills this process long before ping ends
-        return;
+        std::process::exit(0);
     }
 
     let mut app = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "killing_the_app_ends_the_programs_it_started",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env(STAND_IN, "1")
         .stdout(Stdio::piped())
         .spawn()
@@ -40,14 +58,18 @@ fn killing_the_app_ends_the_programs_it_started() {
         .find_map(|l| l.strip_prefix("child ")?.trim().parse().ok())
         .expect("the stand-in app reports its child");
     assert!(alive(child));
-
     app.kill().unwrap(); // like "End task" in Task Manager: no clean-up code runs
     app.wait().unwrap();
+    child
+}
+
+/// Still running 3 s after the app ended?
+fn outlives(pid: u32) -> bool {
     let start = Instant::now();
-    while alive(child) && start.elapsed() < Duration::from_secs(10) {
+    while alive(pid) && start.elapsed() < Duration::from_secs(3) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(!alive(child), "the child outlived the app");
+    alive(pid)
 }
 
 fn alive(pid: u32) -> bool {

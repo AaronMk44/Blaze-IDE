@@ -19,7 +19,7 @@ mod view;
 
 pub use colors::Palette;
 pub use fonts::{FontBytes, TermFont};
-pub use job::end_children_with_this_process;
+pub use job::{end_children_with_this_process, keep_other_programs_on_exit};
 pub use terminal::{GridSize, Terminal, TerminalOptions};
 pub use view::TerminalView;
 
