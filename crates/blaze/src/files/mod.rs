@@ -1,0 +1,9 @@
+//! The files panel's logic: listing folders, reading and coloring files, and tracking what
+//! changed on disk. No drawing here.
+
+pub mod changes;
+pub mod highlight;
+pub mod ignore_rules;
+pub mod listing;
+pub mod load;
+pub mod tree;

@@ -5,6 +5,7 @@
 
 mod app;
 mod config;
+mod files;
 mod launch;
 mod logo;
 mod model;
