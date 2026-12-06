@@ -1,16 +1,54 @@
 //! Blaze: a lightweight native workspace for Claude Code.
 
+// No console window behind the app in release builds on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
 mod config;
 mod launch;
+mod logo;
 mod model;
 mod project_info;
 mod stopper;
+mod theme;
 mod timefmt;
+mod ui;
 mod workers;
 
 #[cfg(test)]
 mod testutil;
 
-fn main() {
-    println!("Blaze app shell: work in progress.");
+use std::sync::Arc;
+
+fn main() -> eframe::Result {
+    forget_parent_claude();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Blaze")
+            .with_app_id("blaze")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1000.0, 640.0])
+            .with_icon(Arc::new(logo::icon(256))),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Blaze",
+        options,
+        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+    )
+}
+
+/// If Blaze was started from a terminal inside Claude Code, these say "you are running
+/// inside Claude Code". The sessions Blaze starts are not nested, so don't pass them on.
+/// Settings the user set on purpose (other `CLAUDE_CODE_*` variables) are kept.
+fn forget_parent_claude() {
+    for name in [
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SSE_PORT",
+    ] {
+        // SAFETY: called first thing in main, before any other thread exists.
+        unsafe { std::env::remove_var(name) };
+    }
 }

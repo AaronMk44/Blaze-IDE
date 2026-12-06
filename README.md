@@ -10,10 +10,29 @@ Cargo.toml              workspace
 crates/
   blaze-term/           egui terminal widget on alacritty_terminal + its PTY   (Milestone 1)
   blaze-sessions/       discover + parse Claude Code sessions (read-only)      (Milestone 2)
-  blaze/                the app                                                (Milestone 3, stub)
+  blaze/                the app                                                (Milestone 3)
 assets/fonts/           bundled fonts (OFL), see assets/fonts/README.md
 docs/                   spec
 ```
+
+## Run the app
+
+```sh
+cargo run -p blaze             # or: cargo run -p blaze --release
+cargo test -p blaze            # config, launch args, session rows, workers
+```
+
+- Left: your projects, then the sessions of the selected project (running ones first).
+- Center: the selected session's terminal. `+ New` starts `claude`; click an old session to resume it.
+  Right-click a session to fork it, copy its ID or stop it.
+- Right: the files panel (Milestone 4).
+- Add a project with the `+` next to PROJECTS. It finds the Claude sessions you already ran there,
+  and lists other folders that have Claude history so you can add them in one click.
+
+Settings live in `config.toml` in your config folder (`%APPDATA%\blaze\` on Windows,
+`~/.config/blaze/` on Linux, `~/Library/Application Support/blaze/` on macOS). Set `BLAZE_CONFIG`
+to use another file. If `claude` isn't on your PATH, set `claude_path = "..."` in that file.
+Blaze writes only this file. It reads `~/.claude/projects` but never writes there.
 
 ## Try the terminal widget
 
@@ -40,7 +59,7 @@ It only reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). It never 
 
 - [x] 1. Terminal spike (`blaze-term` demo)
 - [x] 2. Sessions library (`blaze-sessions` + `list` example)
-- [ ] 3. App shell
+- [x] 3. App shell
 - [ ] 4. Files
 - [ ] 5. Polish
 
@@ -59,3 +78,15 @@ It only reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). It never 
   - Reads the start of the file until the first typed prompt, plus the last 64 KB. Real files
     re-write their title up to ~32 KB from the end, so 16 KB was not enough.
   - Results are cached by file size and modification time.
+- App:
+  - No file reading, process starting or config writing happens in the UI loop. Background
+    threads do it and wake the UI when something changes.
+  - `~/.claude/projects` is watched. Lists refresh 300 ms after the last change, plus a safety
+    refresh every 30 s.
+  - New: `claude --session-id <new>`. Resume: `claude --resume <id>`.
+    Fork: `claude --resume <id> --fork-session --session-id <new>`.
+  - Stop sends Ctrl+C, then Ctrl+C again after 250 ms, and kills the process if it is still
+    running after 3 s.
+  - If Blaze is started from inside Claude Code, it clears `CLAUDECODE`,
+    `CLAUDE_CODE_ENTRYPOINT` and `CLAUDE_CODE_SSE_PORT` so the sessions it starts don't think
+    they are nested.

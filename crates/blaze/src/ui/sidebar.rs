@@ -1,0 +1,387 @@
+//! Left column: brand header, PROJECTS, SESSIONS for the active project, totals footer
+//! (BLAZE_SPEC.md §4.1).
+
+use std::time::SystemTime;
+
+use egui::{
+    Align, Button, CentralPanel, Frame, Key, Layout, Margin, Panel, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+};
+
+use crate::app::{Action, App};
+use crate::config::Project;
+use crate::model::{LiveRef, Row, When, session_rows};
+use crate::project_info::display_path;
+use crate::theme::*;
+use crate::timefmt::{ago_short, local, secs_since, session_when, started};
+use crate::ui::widgets::*;
+
+pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let panel = Panel::left("sidebar")
+        .resizable(true)
+        .default_size(app.cfg.ui.left_width)
+        .size_range(240.0..=420.0)
+        .frame(Frame::new().fill(BG_PANEL))
+        .show(ui, |ui| {
+            brand(ui);
+            totals(app, ui);
+            CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+                projects(app, ui, actions);
+                ui.add_space(10.0);
+                divider(ui);
+                ui.add_space(12.0);
+                sessions(app, ui, actions);
+            });
+        });
+    let width = panel.response.rect.width();
+    if (width - app.cfg.ui.left_width).abs() > 0.5 {
+        app.cfg.ui.left_width = width;
+        app.cfg_dirty = true;
+    }
+}
+
+fn brand(ui: &mut Ui) {
+    Panel::top("brand")
+        .exact_size(44.0)
+        .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                crate::logo::paint_bolt(ui.painter(), rect);
+                ui.add_space(2.0);
+                ui.label(RichText::new("Blaze").font(strong_font(14.0)).color(TEXT));
+            });
+        });
+}
+
+fn totals(app: &App, ui: &mut Ui) {
+    Panel::bottom("totals")
+        .exact_size(36.0)
+        .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let n = app.total_running();
+                let (text, color) = if n > 0 {
+                    (format!("{n} running"), RUNNING)
+                } else {
+                    ("Nothing running".to_owned(), TEXT_FAINT)
+                };
+                ui.label(RichText::new(text).size(SMALL_SIZE).color(color));
+            });
+        });
+}
+
+fn projects(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.label(section_label("Projects"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(12.0);
+            if plus_button(ui).clicked() {
+                actions.push(Action::OpenAddProject);
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    if app.cfg.projects.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(16.0);
+            ui.label(RichText::new("No projects yet. Click + to add a folder.").color(TEXT_FAINT));
+        });
+        return;
+    }
+    let active = app.cfg.ui.active_project.clone();
+    for project in app.cfg.projects.clone() {
+        let is_active = active.as_deref() == Some(project.id.as_str());
+        project_row(app, ui, &project, is_active, actions);
+    }
+}
+
+fn project_row(
+    app: &mut App,
+    ui: &mut Ui,
+    project: &Project,
+    active: bool,
+    actions: &mut Vec<Action>,
+) {
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    let rect = outer.shrink2(vec2(8.0, 1.0));
+
+    if let Some((id, text)) = &mut app.renaming
+        && id == &project.id
+    {
+        let edit = ui.put(
+            rect,
+            TextEdit::singleline(text)
+                .font(ui_font(UI_SIZE))
+                .text_color(TEXT)
+                .background_color(BG_INPUT)
+                .margin(Margin::symmetric(10, 6)),
+        );
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            actions.push(Action::CancelRename);
+        } else if edit.lost_focus() {
+            actions.push(Action::FinishRename {
+                id: id.clone(),
+                name: text.clone(),
+            });
+        } else if !edit.has_focus() {
+            edit.request_focus();
+        }
+        return;
+    }
+
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(("project", &project.id)),
+        Sense::click(),
+    );
+    let painter = ui.painter();
+    row_background(painter, rect, active, response.hovered());
+
+    // Badge on the right: "N running", else how long ago the last session was active.
+    let running = app.running_in(&project.id);
+    let (badge, color) = if running > 0 {
+        (format!("{running} running"), RUNNING)
+    } else if let Some(t) = app.last_activity(&project.id) {
+        (ago_short(secs_since(t)), TEXT_FAINT)
+    } else {
+        (String::new(), TEXT_FAINT)
+    };
+    let badge = painter.layout_no_wrap(badge, ui_font(SMALL_SIZE), color);
+    let badge_pos = pos2(
+        rect.right() - 10.0 - badge.size().x,
+        rect.center().y - badge.size().y / 2.0,
+    );
+    let mut used = badge.size().x + 10.0;
+    if running > 0 {
+        dot(painter, pos2(badge_pos.x - 8.0, rect.center().y), RUNNING);
+        used += 12.0;
+    }
+    painter.galley(badge_pos, badge, color);
+
+    let (font, color) = if active {
+        (strong_font(UI_SIZE), TEXT)
+    } else {
+        (ui_font(UI_SIZE), TEXT_SECONDARY)
+    };
+    let name = one_line(
+        ui,
+        &project.name,
+        font,
+        color,
+        rect.width() - 12.0 - used - 12.0,
+    );
+    painter.galley(
+        pos2(rect.left() + 12.0, rect.center().y - name.size().y / 2.0),
+        name,
+        color,
+    );
+
+    if response.clicked() {
+        actions.push(Action::SelectProject(project.id.clone()));
+    }
+    response.context_menu(|ui| {
+        if ui.button("Rename").clicked() {
+            actions.push(Action::StartRename(project.id.clone()));
+            ui.close();
+        }
+        if ui.button("Reveal in file manager").clicked() {
+            actions.push(Action::RevealProject(project.id.clone()));
+            ui.close();
+        }
+        let remove = ui
+            .add_enabled(running == 0, Button::new("Remove from Blaze"))
+            .on_disabled_hover_text("Stop its running sessions first")
+            .on_hover_text("Blaze forgets the project. No files are deleted.");
+        if remove.clicked() {
+            actions.push(Action::RemoveProject(project.id.clone()));
+            ui.close();
+        }
+    });
+    response.on_hover_text(display_path(&project.path, app.home.as_deref()));
+}
+
+fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let Some(project) = app.active_project().cloned() else {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(16.0);
+            ui.label(RichText::new("Add a project to see its sessions.").color(TEXT_FAINT));
+        });
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        let mut label = section_label(&format!("Sessions · {}", project.name));
+        label.wrap.max_width = ui.available_width() - 16.0;
+        label.wrap.max_rows = 1;
+        label.wrap.overflow_character = Some('…');
+        ui.label(label);
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        let new_width = 70.0;
+        let search_width = ui.available_width() - new_width - 12.0 - ui.spacing().item_spacing.x;
+        search_field(ui, &mut app.search, search_width);
+        let new =
+            accent_button(ui, "+ New").on_hover_text("Start a new Claude session in this project");
+        if new.clicked() {
+            actions.push(Action::NewSession);
+        }
+    });
+    ui.add_space(10.0);
+
+    let data = app.sessions.get(&project.id);
+    let live: Vec<LiveRef> = app
+        .live
+        .iter()
+        .filter(|l| l.project == project.id)
+        .map(|l| LiveRef {
+            id: l.id(),
+            running: l.running(),
+            started: l.started,
+            title: &l.title,
+        })
+        .collect();
+    let rows = session_rows(
+        data.map(|d| d.list.as_slice()).unwrap_or(&[]),
+        &live,
+        &app.search,
+        data.and_then(|d| d.branch.as_deref()),
+    );
+    let loaded = data.is_some_and(|d| d.loaded);
+    let selected = app.selected_session(&project.id).map(str::to_owned);
+
+    ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            for (label, group) in [("Running", &rows.running), ("Earlier", &rows.earlier)] {
+                if group.is_empty() {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(section_label(label));
+                });
+                ui.add_space(2.0);
+                for row in group {
+                    session_row(
+                        ui,
+                        row,
+                        selected.as_deref() == Some(row.id.as_str()),
+                        actions,
+                    );
+                }
+                ui.add_space(10.0);
+            }
+            if rows.running.is_empty() && rows.earlier.is_empty() {
+                let text = if !loaded {
+                    "Loading sessions…".to_owned()
+                } else if !app.search.trim().is_empty() {
+                    format!("No sessions match “{}”.", app.search.trim())
+                } else {
+                    "No sessions here yet. Start one with + New.".to_owned()
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new(text).color(TEXT_FAINT));
+                });
+            }
+        });
+}
+
+fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>) {
+    let preview = row
+        .preview
+        .as_deref()
+        .filter(|p| row.running && !p.is_empty());
+    let height = if preview.is_some() { 70.0 } else { 52.0 };
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let rect = outer.shrink2(vec2(8.0, 2.0));
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(("session", &row.id)),
+        Sense::click(),
+    );
+
+    let painter = ui.painter();
+    row_background(painter, rect, selected, response.hovered());
+    if selected {
+        painter.rect_stroke(
+            rect,
+            RADIUS,
+            Stroke::new(1.0, BORDER_INPUT),
+            StrokeKind::Inside,
+        );
+    }
+
+    let x = rect.left() + 24.0;
+    let width = rect.right() - 10.0 - x;
+    let mut y = rect.top() + 8.0;
+    if row.running {
+        dot(painter, pos2(rect.left() + 13.0, y + 8.0), RUNNING);
+    }
+    let (font, color) = if row.running {
+        (strong_font(UI_SIZE), TEXT)
+    } else {
+        (ui_font(UI_SIZE), TEXT_SECONDARY)
+    };
+    painter.galley(
+        pos2(x, y),
+        one_line(ui, &row.title, font, color, width),
+        color,
+    );
+    y += 19.0;
+    if let Some(p) = preview {
+        painter.galley(
+            pos2(x, y),
+            one_line(ui, p, ui_font(12.0), TEXT_MUTED, width),
+            TEXT_MUTED,
+        );
+        y += 18.0;
+    }
+    let when = match row.when {
+        When::Started(t) => started(local(t)),
+        When::LastActive(t) => session_when(local(t), local(SystemTime::now())),
+    };
+    let meta = match &row.branch {
+        Some(branch) => format!("{branch} · {when}"),
+        None => when,
+    };
+    painter.galley(
+        pos2(x, y + 1.0),
+        one_line(ui, &meta, ui_font(SMALL_SIZE), TEXT_FAINT, width),
+        TEXT_FAINT,
+    );
+
+    if response.clicked() {
+        actions.push(Action::SelectSession(row.id.clone()));
+    }
+    response.context_menu(|ui| {
+        let open = if row.running { "Show" } else { "Resume" };
+        if ui.button(open).clicked() {
+            actions.push(Action::Resume(row.id.clone()));
+            ui.close();
+        }
+        if ui
+            .button("Fork")
+            .on_hover_text("Resume a copy under a new session ID")
+            .clicked()
+        {
+            actions.push(Action::Fork(row.id.clone()));
+            ui.close();
+        }
+        if ui.button("Copy session ID").clicked() {
+            actions.push(Action::CopyId(row.id.clone()));
+            ui.close();
+        }
+        if row.running && ui.button("Stop").clicked() {
+            actions.push(Action::Stop(row.id.clone()));
+            ui.close();
+        }
+    });
+}

@@ -1,0 +1,271 @@
+//! Center: the selected session's header and terminal, or an empty state
+//! (BLAZE_SPEC.md §4.2).
+
+use blaze_term::TerminalView;
+use egui::{
+    Align, CentralPanel, Color32, Frame, Layout, Margin, Panel, RichText, Sense, Ui, pos2, vec2,
+};
+
+use crate::app::{Action, App};
+use crate::config::Project;
+use crate::theme::*;
+use crate::ui::widgets::*;
+
+pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    if let Some(notice) = app.notice.clone() {
+        notice_bar(ui, &notice, actions);
+    }
+    let Some(project) = app.active_project().cloned() else {
+        welcome(ui, actions);
+        return;
+    };
+    // The remembered session may be gone (deleted file, removed project).
+    let selected = app
+        .selected_session(&project.id)
+        .filter(|id| app.live_index(id).is_some() || app.meta(&project.id, id).is_some())
+        .map(str::to_owned);
+    match selected {
+        None => no_session(app, ui, &project, actions),
+        Some(id) => {
+            header(app, ui, &project, &id, actions);
+            body(app, ui, &project, &id, actions);
+        }
+    }
+}
+
+fn notice_bar(ui: &mut Ui, text: &str, actions: &mut Vec<Action>) {
+    Panel::top("notice")
+        .frame(
+            Frame::new()
+                .fill(BAD_FILL)
+                .inner_margin(Margin::symmetric(16, 8)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if close_button(ui).clicked() {
+                        actions.push(Action::DismissNotice);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(text).color(ERROR)).wrap());
+                    });
+                });
+            });
+        });
+}
+
+fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec<Action>) {
+    let live = app.live_index(id).map(|i| &app.live[i]);
+    let meta = app.meta(&project.id, id);
+    let running = live.is_some_and(|l| l.running());
+    let stopping = live.is_some_and(|l| l.stopping());
+    let title = meta
+        .map(|m| m.title.clone())
+        .or_else(|| live.map(|l| l.title.clone()))
+        .unwrap_or_default();
+    let branch = meta
+        .and_then(|m| m.git_branch.clone())
+        .or_else(|| app.sessions.get(&project.id).and_then(|s| s.branch.clone()));
+    let mode = match live {
+        Some(l) if l.running() => l.launch.mode.label(),
+        _ => "not running",
+    };
+    let short_id: String = id.chars().take(8).collect();
+    let sub = match branch {
+        Some(b) => format!("⎇ {b} · {short_id} · {mode}"),
+        None => format!("{short_id} · {mode}"),
+    };
+
+    Panel::top("session_header")
+        .exact_size(52.0)
+        .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin {
+            left: 18,
+            right: 14,
+            top: 0,
+            bottom: 0,
+        }))
+        .show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if stopping {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new("Stopping…").min_size(vec2(0.0, 30.0)),
+                    );
+                } else if running {
+                    if outlined_button(ui, "Stop").clicked() {
+                        actions.push(Action::Stop(id.to_owned()));
+                    }
+                } else if meta.is_some() && outlined_button(ui, "Resume").clicked() {
+                    actions.push(Action::Resume(id.to_owned()));
+                }
+                if meta.is_some()
+                    && outlined_button(ui, "Fork")
+                        .on_hover_text("Resume a copy under a new session ID")
+                        .clicked()
+                {
+                    actions.push(Action::Fork(id.to_owned()));
+                }
+
+                let rest = ui.available_rect_before_wrap();
+                let painter = ui.painter();
+                let mut x = rest.left();
+                if running {
+                    dot(painter, pos2(x + 3.0, rest.center().y - 8.0), RUNNING);
+                    x += 14.0;
+                }
+                let width = rest.right() - 12.0 - x;
+                let title = one_line(ui, &title, strong_font(14.0), TEXT, width);
+                painter.galley(pos2(x, rest.center().y - 17.0), title, TEXT);
+                let sub = one_line(ui, &sub, mono_font(11.5), TEXT_FAINT, width);
+                painter.galley(pos2(x, rest.center().y + 3.0), sub, TEXT_FAINT);
+            });
+        });
+}
+
+fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec<Action>) {
+    let has_meta = app.meta(&project.id, id).is_some();
+    let terminal_frame = Frame::new().fill(BG_TERMINAL).inner_margin(Margin {
+        left: 14,
+        right: 6,
+        top: 8,
+        bottom: 6,
+    });
+    CentralPanel::default()
+        .frame(terminal_frame)
+        .show(ui, |ui| {
+            let Some(i) = app.live_index(id) else {
+                not_running(ui, id, has_meta, actions);
+                return;
+            };
+            if !app.live[i].running() {
+                ended_banner(ui, id, has_meta, app.live[i].term.exit_code(), actions);
+            }
+            let term = &mut app.live[i].term;
+            let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
+            if wants_focus && app.add.is_none() && app.renaming.is_none() {
+                ui.ctx()
+                    .memory_mut(|m| m.request_focus(TerminalView::id(term)));
+                app.focus_terminal = false;
+            }
+            TerminalView::new(term, &app.font).show(ui);
+        });
+}
+
+/// "Session ended — Resume", above the kept terminal contents.
+fn ended_banner(
+    ui: &mut Ui,
+    id: &str,
+    has_meta: bool,
+    exit_code: Option<i32>,
+    actions: &mut Vec<Action>,
+) {
+    Frame::new()
+        .fill(Color32::from_rgb(0x1C, 0x1D, 0x21))
+        .corner_radius(RADIUS)
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let code = exit_code
+                    .filter(|c| *c != 0)
+                    .map(|c| format!(" (exit code {c})"))
+                    .unwrap_or_default();
+                ui.label(RichText::new(format!("Session ended{code} —")).color(TEXT_MUTED));
+                if has_meta {
+                    if ui.link(RichText::new("Resume").color(ACCENT)).clicked() {
+                        actions.push(Action::Resume(id.to_owned()));
+                    }
+                } else if ui
+                    .link(RichText::new("Start a new session").color(ACCENT))
+                    .clicked()
+                {
+                    actions.push(Action::NewSession);
+                }
+            });
+        });
+    ui.add_space(6.0);
+}
+
+fn not_running(ui: &mut Ui, id: &str, has_meta: bool, actions: &mut Vec<Action>) {
+    centered(ui, |ui| {
+        ui.label(
+            RichText::new("This session isn't running.")
+                .font(strong_font(15.0))
+                .color(TEXT),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Resume it to pick up where you left off, or fork a copy.")
+                .color(TEXT_FAINT),
+        );
+        ui.add_space(14.0);
+        if has_meta {
+            if accent_button(ui, "Resume session").clicked() {
+                actions.push(Action::Resume(id.to_owned()));
+            }
+            ui.add_space(4.0);
+            if text_button(ui, "Fork a copy", TEXT_SECONDARY).clicked() {
+                actions.push(Action::Fork(id.to_owned()));
+            }
+        }
+    });
+}
+
+fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Action>) {
+    CentralPanel::default().frame(Frame::new().fill(BG_WINDOW)).show(ui, |ui| {
+        centered(ui, |ui| {
+            ui.label(RichText::new(&project.name).font(strong_font(18.0)).color(TEXT));
+            ui.add_space(4.0);
+            let count = app.sessions.get(&project.id).map(|s| s.list.len()).unwrap_or(0);
+            let hint = match count {
+                0 => "No Claude sessions here yet.".to_owned(),
+                1 => "Pick the session on the left to resume it, or start a new one.".to_owned(),
+                n => format!("Pick one of the {n} sessions on the left to resume it, or start a new one."),
+            };
+            ui.label(RichText::new(hint).color(TEXT_FAINT));
+            ui.add_space(14.0);
+            if accent_button(ui, "+ New session").clicked() {
+                actions.push(Action::NewSession);
+            }
+            if let Err(e) = &app.claude {
+                ui.add_space(10.0);
+                ui.label(RichText::new(e).color(ERROR));
+            }
+            ui.add_space(18.0);
+            ui.label(
+                RichText::new("Right-click a session to fork it or copy its ID. Running sessions keep running when you switch.")
+                    .size(SMALL_SIZE)
+                    .color(TEXT_FAINT),
+            );
+        });
+    });
+}
+
+fn welcome(ui: &mut Ui, actions: &mut Vec<Action>) {
+    CentralPanel::default().frame(Frame::new().fill(BG_WINDOW)).show(ui, |ui| {
+        centered(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+            crate::logo::paint_bolt(ui.painter(), rect);
+            ui.add_space(10.0);
+            ui.label(RichText::new("Welcome to Blaze").font(strong_font(20.0)).color(TEXT));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Add a project folder. Any Claude sessions you've already run there show up straight away.")
+                    .color(TEXT_FAINT),
+            );
+            ui.add_space(16.0);
+            if accent_button(ui, "+ Add project").clicked() {
+                actions.push(Action::OpenAddProject);
+            }
+        });
+    });
+}
+
+/// Content centered in the available space, about a third of the way down.
+fn centered(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.33 - 60.0).max(24.0));
+        ui.set_max_width(460.0);
+        add(ui);
+    });
+}

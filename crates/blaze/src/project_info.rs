@@ -19,7 +19,13 @@ pub fn expand_input(input: &str, home: Option<&Path>, cwd: &Path) -> Option<Path
     let home_rest = if s == "~" {
         Some("")
     } else {
-        s.strip_prefix("~/").or_else(|| if cfg!(windows) { s.strip_prefix("~\\") } else { None })
+        s.strip_prefix("~/").or_else(|| {
+            if cfg!(windows) {
+                s.strip_prefix("~\\")
+            } else {
+                None
+            }
+        })
     };
     let path = match home_rest {
         Some("") => home?.to_path_buf(),
@@ -70,7 +76,12 @@ fn head_branch(git_dir: &Path) -> Option<String> {
     let head = head.trim();
     if let Some(reference) = head.strip_prefix("ref:") {
         let reference = reference.trim();
-        return Some(reference.strip_prefix("refs/heads/").unwrap_or(reference).to_owned());
+        return Some(
+            reference
+                .strip_prefix("refs/heads/")
+                .unwrap_or(reference)
+                .to_owned(),
+        );
     }
     let is_hash = head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit());
     is_hash.then(|| head[..7].to_owned())
@@ -99,7 +110,8 @@ pub fn display_path(path: &Path, home: Option<&Path>) -> String {
 fn strip_prefix_loose<'a>(path: &'a Path, base: &Path) -> Option<&'a Path> {
     let same = |a: Component, b: Component| {
         if cfg!(windows) {
-            a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+            a.as_os_str().to_string_lossy().to_lowercase()
+                == b.as_os_str().to_string_lossy().to_lowercase()
         } else {
             a == b
         }
@@ -111,6 +123,16 @@ fn strip_prefix_loose<'a>(path: &'a Path, base: &Path) -> Option<&'a Path> {
         }
     }
     Some(rest.as_path())
+}
+
+/// Display name guessed from what was typed in the Folder field (no disk access).
+pub fn name_from_input(input: &str) -> String {
+    let s = input.trim().trim_matches(['"', '\'']);
+    // Split on both separators so a Windows path pasted on another OS still works.
+    s.split(['/', '\\'])
+        .rfind(|part| !part.is_empty())
+        .unwrap_or("")
+        .to_owned()
 }
 
 /// Last part of the path ("my-app"), or the whole path for a drive root.
@@ -157,7 +179,12 @@ mod tests {
     #[test]
     fn worktree_git_file_points_to_head() {
         let t = TempDir::new("git-worktree");
-        let real = t.path().join("main-repo").join(".git").join("worktrees").join("wt");
+        let real = t
+            .path()
+            .join("main-repo")
+            .join(".git")
+            .join("worktrees")
+            .join("wt");
         fs::create_dir_all(&real).unwrap();
         fs::write(real.join("HEAD"), "ref: refs/heads/wt-branch\n").unwrap();
         let wt = t.path().join("wt");
@@ -204,8 +231,14 @@ mod tests {
         let home = Path::new("/home/me");
         let cwd = Path::new("/work");
         assert_eq!(expand_input("~", Some(home), cwd), Some(home.to_path_buf()));
-        assert_eq!(expand_input("~/code/x", Some(home), cwd), Some(home.join("code/x")));
-        assert_eq!(expand_input("  \"/srv/app\"  ", Some(home), cwd), Some(PathBuf::from("/srv/app")));
+        assert_eq!(
+            expand_input("~/code/x", Some(home), cwd),
+            Some(home.join("code/x"))
+        );
+        assert_eq!(
+            expand_input("  \"/srv/app\"  ", Some(home), cwd),
+            Some(PathBuf::from("/srv/app"))
+        );
         assert_eq!(expand_input("rel", Some(home), cwd), Some(cwd.join("rel")));
         assert_eq!(expand_input("   ", Some(home), cwd), None);
         assert_eq!(expand_input("~", None, cwd), None);
@@ -227,7 +260,7 @@ mod tests {
         let c = canonical(t.path()).unwrap();
         assert!(!c.to_string_lossy().starts_with(r"\\?\"), "{}", c.display());
         // Compare with std's result, not t.path(): canonicalizing also expands short
-        // 8.3 names like "AARONM~1" in the temp path.
+        // 8.3 names like "LONGNA~1" in the temp path.
         let std_canon = fs::canonicalize(t.path()).unwrap();
         assert!(blaze_sessions::paths::same_path(&c, &std_canon));
     }
@@ -235,17 +268,37 @@ mod tests {
     #[test]
     fn display_path_uses_tilde_for_home() {
         let home = Path::new("/home/me");
-        assert_eq!(display_path(&home.join("code").join("x"), Some(home)), format!("~{0}code{0}x", std::path::MAIN_SEPARATOR));
+        assert_eq!(
+            display_path(&home.join("code").join("x"), Some(home)),
+            format!("~{0}code{0}x", std::path::MAIN_SEPARATOR)
+        );
         assert_eq!(display_path(home, Some(home)), "~");
-        assert_eq!(display_path(Path::new("/srv/app"), Some(home)), Path::new("/srv/app").display().to_string());
-        assert_eq!(display_path(Path::new("/home/meow"), Some(home)), Path::new("/home/meow").display().to_string());
+        assert_eq!(
+            display_path(Path::new("/srv/app"), Some(home)),
+            Path::new("/srv/app").display().to_string()
+        );
+        assert_eq!(
+            display_path(Path::new("/home/meow"), Some(home)),
+            Path::new("/home/meow").display().to_string()
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn display_path_ignores_case_on_windows() {
         let home = Path::new(r"C:\Users\Me");
-        assert_eq!(display_path(Path::new(r"c:\users\me\code"), Some(home)), r"~\code");
+        assert_eq!(
+            display_path(Path::new(r"c:\users\me\code"), Some(home)),
+            r"~\code"
+        );
+    }
+
+    #[test]
+    fn name_from_typed_folder() {
+        assert_eq!(name_from_input(r"C:\code\my-app\"), "my-app");
+        assert_eq!(name_from_input("~/code/x"), "x");
+        assert_eq!(name_from_input(r#"  "C:\a b\checkout""#), "checkout");
+        assert_eq!(name_from_input("   "), "");
     }
 
     #[test]

@@ -53,9 +53,13 @@ impl Default for UiState {
     }
 }
 
-/// `<config dir>/blaze/config.toml` (e.g. `%APPDATA%\blaze\config.toml` on Windows).
+/// `$BLAZE_CONFIG` if set, else `<config dir>/blaze/config.toml`
+/// (e.g. `%APPDATA%\blaze\config.toml` on Windows).
 pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("blaze").join("config.toml"))
+    match std::env::var_os("BLAZE_CONFIG").filter(|v| !v.is_empty()) {
+        Some(path) => Some(PathBuf::from(path)),
+        None => dirs::config_dir().map(|d| d.join("blaze").join("config.toml")),
+    }
 }
 
 pub struct Loaded {
@@ -67,7 +71,10 @@ pub struct Loaded {
 /// Read the config. A missing file gives the defaults. A file that can't be parsed is
 /// renamed to `config.toml.broken` (so it isn't overwritten) and the defaults are used.
 pub fn load(path: &Path) -> Loaded {
-    let defaults = |warning| Loaded { config: Config::default(), warning };
+    let defaults = |warning| Loaded {
+        config: Config::default(),
+        warning,
+    };
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return defaults(None),
@@ -76,7 +83,10 @@ pub fn load(path: &Path) -> Loaded {
         }
     };
     match toml::from_str::<Config>(&text) {
-        Ok(config) => Loaded { config, warning: None },
+        Ok(config) => Loaded {
+            config,
+            warning: None,
+        },
         Err(e) => {
             let reason = e.to_string().lines().next().unwrap_or_default().to_owned();
             let aside = path.with_extension("toml.broken");
@@ -85,7 +95,10 @@ pub fn load(path: &Path) -> Loaded {
                     "Blaze's settings couldn't be read ({reason}). The file was renamed to {} and Blaze started fresh.",
                     aside.display()
                 ),
-                Err(_) => format!("Blaze's settings couldn't be read ({reason}): {}", path.display()),
+                Err(_) => format!(
+                    "Blaze's settings couldn't be read ({reason}): {}",
+                    path.display()
+                ),
             };
             defaults(Some(warning))
         }
@@ -115,7 +128,11 @@ impl Config {
     /// Add a project and return its new id.
     pub fn add_project(&mut self, name: String, path: PathBuf) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        self.projects.push(Project { id: id.clone(), name, path });
+        self.projects.push(Project {
+            id: id.clone(),
+            name,
+            path,
+        });
         id
     }
 
@@ -143,7 +160,8 @@ mod tests {
         c.add_project("blog".into(), PathBuf::from("/code/blog"));
         c.ui.left_width = 280.0;
         c.ui.active_project = Some(a.clone());
-        c.ui.active_session.insert(a, "7f3a91c2-0000-4000-8000-000000000000".into());
+        c.ui.active_session
+            .insert(a, "7f3a91c2-0000-4000-8000-000000000000".into());
         c
     }
 
