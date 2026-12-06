@@ -54,12 +54,12 @@ mod tests {
     fn encodes_windows_paths() {
         assert_eq!(encode_project_path(Path::new(r"C:\code\x")), "C--code-x");
         assert_eq!(
-            encode_project_path(Path::new(r"D:\DEV SANDBOX\New folder (2)")),
-            "D--DEV-SANDBOX-New-folder--2-"
+            encode_project_path(Path::new(r"D:\My Work\New folder (2)")),
+            "D--My-Work-New-folder--2-"
         );
         assert_eq!(
-            encode_project_path(Path::new(r"D:\DEV SANDBOX\Network Maangement - RouterOS")),
-            "D--DEV-SANDBOX-Network-Maangement---RouterOS"
+            encode_project_path(Path::new(r"D:\My Work\Shop App - Backend")),
+            "D--My-Work-Shop-App---Backend"
         );
     }
 
