@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+pub mod helper;
 pub mod outline;
 pub mod protocol;
 

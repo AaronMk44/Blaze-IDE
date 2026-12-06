@@ -17,6 +17,7 @@ eframe.workspace = true
 egui.workspace = true
 egui_dock.workspace = true
 ignore.workspace = true
+image.workspace = true
 log.workspace = true
 notify.workspace = true
 pollster.workspace = true
