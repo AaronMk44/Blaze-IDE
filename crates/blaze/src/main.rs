@@ -6,6 +6,7 @@ mod model;
 mod project_info;
 mod stopper;
 mod timefmt;
+mod workers;
 
 #[cfg(test)]
 mod testutil;
