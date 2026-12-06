@@ -248,3 +248,30 @@ change it.
 - How requests are queued and skipped, as long as the UI never waits and stale work is
   dropped.
 - Exact colors, spacing and toolbar layout, using the existing theme constants.
+
+## Addendum: Word and PowerPoint (added 2026-12-06)
+
+The owner asked for Word and PowerPoint previews, and picked a **readable outline (owner)**
+over the real layout. No pure-Rust library draws these files like Office does. The real
+look would need Office or LibreOffice installed.
+
+- **(mine)** Files: `.docx` and `.pptx`. Old `.doc` / `.ppt`, password-protected files,
+  `.xlsx` and OpenDocument files are left out. They show "Couldn't read this file: it may
+  be password-protected, or an old .doc/.ppt file."
+- **(mine)** Reading happens in the helper, like PDFs: these are zip files of XML from
+  outside Blaze. It uses `zip` (MIT) plus `roxmltree`, which resvg already uses, so no
+  new XML crate. Each XML part is read only up to 50 MB, so a "zip bomb" can't blow up.
+- **(mine)** Word shows, in order: headings (from the paragraph style: Title, Heading 1–6),
+  paragraphs with bold and italic, list items (indented by level, all shown as "•"),
+  tables (plain text cells) and pictures. Charts and diagrams show as "[chart]" /
+  "[diagram]". Text boxes, headers, footers, footnotes and comments are left out.
+  Deleted tracked changes are hidden; inserted ones are shown.
+- **(mine)** PowerPoint shows one card per slide, in slide order: "Slide 3", the title,
+  the text (bulleted in content placeholders), tables, pictures, and the speaker notes under
+  a "Notes" line.
+- **(mine)** The text sits in a column at most 720 px wide. Pictures are scaled to the
+  column width. They use the same size steps and 4096-pixel cap as images, and the helper
+  draws them.
+- **(mine)** Bar: `Word · 2,340 words · outline view` or
+  `PowerPoint · 14 slides · outline view`.
+- Size limit, refresh on change and hidden-tab rules are the same as for PDFs.
