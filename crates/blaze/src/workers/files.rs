@@ -1,0 +1,475 @@
+//! Lists folders, reads files and watches project folders for the files panel.
+//! Coloring runs on a second thread, so a big file doesn't hold up the tree.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use notify::event::{EventKind, ModifyKind, RenameMode};
+use notify::{RecursiveMode, Watcher};
+
+use crate::files::changes::ChangeKind;
+use crate::files::highlight::{Highlighter, Span};
+use crate::files::ignore_rules::IgnoreRules;
+use crate::files::listing::{Entry, list_dir};
+use crate::files::load::{Content, load};
+
+pub enum Cmd {
+    /// List one folder.
+    List(PathBuf),
+    /// Read a file (again). `version` grows each time the same file is asked for.
+    Load { path: PathBuf, version: u64 },
+    /// Watch these project folders (replaces the previous set).
+    Watch(Vec<PathBuf>),
+}
+
+#[derive(Debug)]
+pub struct Change {
+    pub path: PathBuf,
+    pub kind: ChangeKind,
+    /// Known to be a folder (removed paths never are, they can't be checked).
+    pub is_dir: bool,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Listed {
+        dir: PathBuf,
+        result: Result<Vec<Entry>, String>,
+    },
+    Loaded {
+        path: PathBuf,
+        version: u64,
+        content: Arc<Content>,
+    },
+    Highlighted {
+        path: PathBuf,
+        version: u64,
+        spans: Arc<Vec<Vec<Span>>>,
+    },
+    /// Things changed under a watched project folder (ignored paths left out).
+    Changed { root: PathBuf, changes: Vec<Change> },
+}
+
+pub struct FilesWorker {
+    pub tx: Sender<Cmd>,
+    pub rx: Receiver<Event>,
+}
+
+/// Report changes once the folder has been quiet this long...
+const DEBOUNCE: Duration = Duration::from_millis(200);
+/// ...or at least this often while it keeps changing.
+const MAX_DELAY: Duration = Duration::from_secs(1);
+
+pub fn spawn(ctx: egui::Context) -> FilesWorker {
+    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    let (fs_tx, fs_rx) = crossbeam_channel::unbounded();
+    let (job_tx, job_rx) = crossbeam_channel::unbounded();
+    let latest = Arc::new(Mutex::new(HashMap::new()));
+
+    let colors = Colorer {
+        ctx: ctx.clone(),
+        tx: event_tx.clone(),
+        latest: latest.clone(),
+    };
+    std::thread::Builder::new()
+        .name("blaze-highlight".into())
+        .spawn(move || colors.run(job_rx))
+        .expect("start the highlight thread");
+
+    let worker = Worker {
+        ctx,
+        tx: event_tx,
+        jobs: job_tx,
+        latest,
+        fs_tx,
+        watched: HashMap::new(),
+        pending: Vec::new(),
+        first_change: None,
+        last_change: None,
+    };
+    std::thread::Builder::new()
+        .name("blaze-files".into())
+        .spawn(move || worker.run(cmd_rx, fs_rx))
+        .expect("start the files thread");
+    FilesWorker {
+        tx: cmd_tx,
+        rx: event_rx,
+    }
+}
+
+struct Job {
+    path: PathBuf,
+    version: u64,
+    content: Arc<Content>,
+}
+
+/// The newest version asked for, per file. A coloring job for an older one stops early.
+type Latest = Arc<Mutex<HashMap<PathBuf, u64>>>;
+
+struct Watched {
+    _watcher: notify::RecommendedWatcher,
+    rules: IgnoreRules,
+}
+
+struct Worker {
+    ctx: egui::Context,
+    tx: Sender<Event>,
+    jobs: Sender<Job>,
+    latest: Latest,
+    fs_tx: Sender<(PathBuf, notify::Event)>,
+    watched: HashMap<PathBuf, Watched>,
+    pending: Vec<(PathBuf, Change)>,
+    first_change: Option<Instant>,
+    last_change: Option<Instant>,
+}
+
+impl Worker {
+    fn run(mut self, cmds: Receiver<Cmd>, fs: Receiver<(PathBuf, notify::Event)>) {
+        loop {
+            let timeout = match (self.first_change, self.last_change) {
+                (Some(first), Some(last)) => {
+                    let due = (last + DEBOUNCE).min(first + MAX_DELAY);
+                    due.saturating_duration_since(Instant::now())
+                }
+                _ => Duration::from_secs(3600),
+            };
+            crossbeam_channel::select! {
+                recv(cmds) -> cmd => match cmd {
+                    Ok(cmd) => self.handle(cmd),
+                    Err(_) => return,
+                },
+                recv(fs) -> msg => if let Ok((root, event)) = msg {
+                    self.on_fs(root, event);
+                },
+                default(timeout) => self.flush(),
+            }
+        }
+    }
+
+    fn send(&self, event: Event) {
+        if self.tx.send(event).is_ok() {
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::List(dir) => {
+                let result = list_dir(&dir).map_err(|e| e.to_string());
+                self.send(Event::Listed { dir, result });
+            }
+            Cmd::Load { path, version } => {
+                let content = Arc::new(load(&path));
+                if matches!(&*content, Content::Text(f) if f.highlight) {
+                    self.latest.lock().unwrap().insert(path.clone(), version);
+                    let _ = self.jobs.send(Job {
+                        path: path.clone(),
+                        version,
+                        content: content.clone(),
+                    });
+                }
+                self.send(Event::Loaded {
+                    path,
+                    version,
+                    content,
+                });
+            }
+            Cmd::Watch(roots) => {
+                self.watched.retain(|root, _| roots.contains(root));
+                for root in roots {
+                    if !self.watched.contains_key(&root)
+                        && let Some(watcher) = watch(&root, self.fs_tx.clone())
+                    {
+                        let rules = IgnoreRules::new(&root);
+                        self.watched.insert(
+                            root,
+                            Watched {
+                                _watcher: watcher,
+                                rules,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_fs(&mut self, root: PathBuf, event: notify::Event) {
+        let Some(watched) = self.watched.get_mut(&root) else {
+            return; // no longer watched
+        };
+        let mut kept = false;
+        for (path, kind) in classify(&event) {
+            if path.file_name().is_some_and(|n| n == ".gitignore")
+                && let Some(dir) = path.parent()
+            {
+                watched.rules.forget(dir);
+            }
+            let is_dir = kind != ChangeKind::Removed && path.is_dir();
+            if watched.rules.is_ignored(&path, is_dir) {
+                continue;
+            }
+            let change = Change { path, kind, is_dir };
+            let same_as_last = self
+                .pending
+                .last()
+                .is_some_and(|(r, c)| *r == root && c.path == change.path && c.kind == change.kind);
+            if !same_as_last {
+                self.pending.push((root.clone(), change));
+            }
+            kept = true;
+        }
+        if kept {
+            let now = Instant::now();
+            self.first_change.get_or_insert(now);
+            self.last_change = Some(now);
+        }
+    }
+
+    /// Send what piled up, one event per project folder.
+    fn flush(&mut self) {
+        self.first_change = None;
+        self.last_change = None;
+        let mut by_root: Vec<(PathBuf, Vec<Change>)> = Vec::new();
+        for (root, change) in self.pending.drain(..) {
+            match by_root.iter_mut().find(|(r, _)| *r == root) {
+                Some((_, changes)) => changes.push(change),
+                None => by_root.push((root, vec![change])),
+            }
+        }
+        for (root, changes) in by_root {
+            self.send(Event::Changed { root, changes });
+        }
+    }
+}
+
+/// What an OS event means for files: created, changed or removed paths.
+fn classify(event: &notify::Event) -> Vec<(PathBuf, ChangeKind)> {
+    let all = |kind| event.paths.iter().map(|p| (p.clone(), kind)).collect();
+    match event.kind {
+        EventKind::Create(_) => all(ChangeKind::Created),
+        EventKind::Remove(_) => all(ChangeKind::Removed),
+        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => all(ChangeKind::Removed),
+        EventKind::Modify(ModifyKind::Name(RenameMode::To)) => all(ChangeKind::Created),
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() == 2 => vec![
+            (event.paths[0].clone(), ChangeKind::Removed),
+            (event.paths[1].clone(), ChangeKind::Created),
+        ],
+        EventKind::Modify(ModifyKind::Name(_)) => event
+            .paths
+            .iter()
+            .map(|p| {
+                let kind = if p.exists() {
+                    ChangeKind::Created
+                } else {
+                    ChangeKind::Removed
+                };
+                (p.clone(), kind)
+            })
+            .collect(),
+        EventKind::Modify(ModifyKind::Metadata(_)) | EventKind::Access(_) => Vec::new(),
+        EventKind::Modify(_) | EventKind::Any | EventKind::Other => all(ChangeKind::Modified),
+    }
+}
+
+fn watch(root: &Path, tx: Sender<(PathBuf, notify::Event)>) -> Option<notify::RecommendedWatcher> {
+    let root_owned = root.to_path_buf();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(event) = res {
+            let _ = tx.send((root_owned.clone(), event));
+        }
+    })
+    .map_err(|e| log::warn!("can't watch {}: {e}", root.display()))
+    .ok()?;
+    watcher
+        .watch(root, RecursiveMode::Recursive)
+        .map_err(|e| log::warn!("can't watch {}: {e}", root.display()))
+        .ok()?;
+    Some(watcher)
+}
+
+/// The highlight thread.
+struct Colorer {
+    ctx: egui::Context,
+    tx: Sender<Event>,
+    latest: Latest,
+}
+
+impl Colorer {
+    fn run(self, jobs: Receiver<Job>) {
+        // Loaded on the first job, so starting Blaze doesn't pay for it.
+        let mut highlighter: Option<Highlighter> = None;
+        while let Ok(job) = jobs.recv() {
+            let current = || self.latest.lock().unwrap().get(&job.path) == Some(&job.version);
+            if !current() {
+                continue;
+            }
+            let Content::Text(file) = &*job.content else {
+                continue;
+            };
+            let h = highlighter.get_or_insert_with(Highlighter::new);
+            let Some(spans) = h.highlight(&job.path, file, &|| !current()) else {
+                continue;
+            };
+            let event = Event::Highlighted {
+                path: job.path,
+                version: job.version,
+                spans: Arc::new(spans),
+            };
+            if self.tx.send(event).is_ok() {
+                self.ctx.request_repaint();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::highlight::Token;
+    use crate::testutil::TempDir;
+    use std::fs;
+    use std::path::Path;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn next<T>(w: &FilesWorker, mut pick: impl FnMut(Event) -> Option<T>) -> T {
+        loop {
+            let event = w.rx.recv_timeout(WAIT).expect("an event in time");
+            if let Some(t) = pick(event) {
+                return t;
+            }
+        }
+    }
+
+    #[test]
+    fn lists_a_folder() {
+        let t = TempDir::new("fw-list");
+        fs::write(t.path().join("a.rs"), "").unwrap();
+        let w = spawn(egui::Context::default());
+        w.tx.send(Cmd::List(t.path().to_path_buf())).unwrap();
+        let (dir, result) = next(&w, |e| match e {
+            Event::Listed { dir, result } => Some((dir, result)),
+            _ => None,
+        });
+        assert_eq!(dir, t.path());
+        assert_eq!(result.unwrap()[0].name, "a.rs");
+    }
+
+    #[test]
+    fn loads_then_colors_a_file() {
+        let t = TempDir::new("fw-load");
+        let path = t.path().join("main.rs");
+        fs::write(&path, "fn main() {}\n").unwrap();
+        let w = spawn(egui::Context::default());
+        w.tx.send(Cmd::Load {
+            path: path.clone(),
+            version: 3,
+        })
+        .unwrap();
+        let (version, content) = next(&w, |e| match e {
+            Event::Loaded {
+                version, content, ..
+            } => Some((version, content)),
+            _ => None,
+        });
+        assert_eq!(version, 3);
+        assert!(matches!(*content, Content::Text(_)));
+        let (p, version, spans) = next(&w, |e| match e {
+            Event::Highlighted {
+                path,
+                version,
+                spans,
+            } => Some((path, version, spans)),
+            _ => None,
+        });
+        assert_eq!((p, version), (path, 3));
+        assert_eq!(spans[0][0].token, Token::Keyword);
+    }
+
+    fn has(changes: &[Change], path: &Path) -> bool {
+        changes.iter().any(|c| c.path == path)
+    }
+
+    /// Start watching `root` and wait until the OS watcher is really live: keep touching a
+    /// probe file until its change comes back. (Writes right after `watch()` can be missed.)
+    fn watching(w: &FilesWorker, root: &Path) {
+        w.tx.send(Cmd::Watch(vec![root.to_path_buf()])).unwrap();
+        let probe = root.join("probe.txt");
+        for i in 0..50 {
+            fs::write(&probe, i.to_string()).unwrap();
+            if let Ok(Event::Changed { changes, .. }) =
+                w.rx.recv_timeout(Duration::from_millis(300))
+                && has(&changes, &probe)
+            {
+                return;
+            }
+        }
+        panic!("the watcher never started");
+    }
+
+    /// Collect changes until one for `path` shows up.
+    fn changes_until(w: &FilesWorker, path: &Path) -> Vec<Change> {
+        let mut all = Vec::new();
+        while !has(&all, path) {
+            match w.rx.recv_timeout(WAIT).expect("a change in time") {
+                Event::Changed { changes, .. } => all.extend(changes),
+                _ => {}
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn reports_changed_files_but_not_ignored_ones() {
+        let t = TempDir::new("fw-watch");
+        let root = crate::project_info::canonical(t.path()).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(
+            root.join(".gitignore"),
+            "target/
+",
+        )
+        .unwrap();
+        let w = spawn(egui::Context::default());
+        watching(&w, &root);
+
+        fs::write(root.join("target").join("build.log"), "noise").unwrap();
+        fs::write(root.join(".git").join("index"), "noise").unwrap();
+        let file = root.join("lib.rs");
+        fs::write(
+            &file,
+            "pub fn x() {}
+",
+        )
+        .unwrap();
+
+        let got = changes_until(&w, &file);
+        assert!(
+            !has(&got, &root.join("target").join("build.log")),
+            "{got:?}"
+        );
+        assert!(!has(&got, &root.join(".git").join("index")), "{got:?}");
+        assert!(got.iter().all(|c| !c.is_dir), "{got:?}");
+    }
+
+    #[test]
+    fn new_folders_are_reported_as_folders() {
+        let t = TempDir::new("fw-watch-dir");
+        let root = crate::project_info::canonical(t.path()).unwrap();
+        let w = spawn(egui::Context::default());
+        watching(&w, &root);
+        let docs = root.join("docs");
+        fs::create_dir(&docs).unwrap();
+        let got = changes_until(&w, &docs);
+        let c = got.iter().find(|c| c.path == docs).unwrap();
+        assert!(c.is_dir);
+        assert_eq!(c.kind, ChangeKind::Created);
+    }
+}

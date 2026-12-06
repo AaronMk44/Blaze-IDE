@@ -6,4 +6,5 @@ pub mod highlight;
 pub mod ignore_rules;
 pub mod listing;
 pub mod load;
+pub mod project;
 pub mod tree;

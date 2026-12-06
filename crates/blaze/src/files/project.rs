@@ -1,0 +1,262 @@
+//! One project's files panel: its tree, open tabs, file contents and what changed on disk.
+//! The app feeds it worker events and sends the commands it asks for.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use egui_dock::DockState;
+
+use super::changes::{ChangeKind, ChangeLog};
+use super::highlight::Span;
+use super::load::Content;
+use super::tree::FileTree;
+use crate::workers::files::Change;
+
+/// A file shown in a tab.
+pub struct OpenFile {
+    /// Grows each time the file is read again; older results are dropped.
+    pub version: u64,
+    /// None until the first read finishes.
+    pub content: Option<Arc<Content>>,
+    /// Colors. After a reload the old ones stay until the new ones arrive (no flicker).
+    pub spans: Option<Arc<Vec<Vec<Span>>>>,
+}
+
+/// What the app should ask the files worker to do after a change on disk.
+#[derive(Debug, Default, PartialEq)]
+pub struct Refresh {
+    pub list: Vec<PathBuf>,
+    /// (file, version) to read again.
+    pub load: Vec<(PathBuf, u64)>,
+}
+
+pub struct ProjectFiles {
+    pub tree: FileTree,
+    pub dock: DockState<PathBuf>,
+    pub open: HashMap<PathBuf, OpenFile>,
+    pub changes: ChangeLog,
+}
+
+impl ProjectFiles {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            tree: FileTree::new(root),
+            dock: DockState::new(Vec::new()),
+            open: HashMap::new(),
+            changes: ChangeLog::default(),
+        }
+    }
+
+    /// Show `path` in a tab, opening one if needed. Returns the version to load, if any.
+    pub fn open_file(&mut self, path: PathBuf) -> Option<u64> {
+        let is_new = self.dock.find_tab(&path).is_none();
+        if is_new {
+            self.dock.push_to_focused_leaf(path.clone());
+            self.open.insert(
+                path.clone(),
+                OpenFile {
+                    version: 1,
+                    content: None,
+                    spans: None,
+                },
+            );
+        }
+        if let Some(at) = self.dock.find_tab(&path) {
+            let _ = self.dock.set_active_tab(at);
+            self.dock.set_focused_node_and_surface(at.node_path());
+        }
+        is_new.then_some(1)
+    }
+
+    /// The file in the focused tab.
+    pub fn active_file(&mut self) -> Option<PathBuf> {
+        self.dock.find_active_focused().map(|(_, tab)| tab.clone())
+    }
+
+    /// Drop the contents of tabs that were closed.
+    pub fn forget_closed(&mut self) {
+        let dock = &self.dock;
+        self.open
+            .retain(|path, _| dock.iter_all_tabs().any(|(_, tab)| tab == path));
+    }
+
+    fn current(&mut self, path: &Path, version: u64) -> Option<&mut OpenFile> {
+        self.open.get_mut(path).filter(|f| f.version == version)
+    }
+
+    pub fn loaded(&mut self, path: &Path, version: u64, content: Arc<Content>) {
+        if let Some(file) = self.current(path, version) {
+            file.content = Some(content);
+        }
+    }
+
+    pub fn highlighted(&mut self, path: &Path, version: u64, spans: Arc<Vec<Vec<Span>>>) {
+        if let Some(file) = self.current(path, version) {
+            file.spans = Some(spans);
+        }
+    }
+
+    /// Things changed on disk: note them, and say what to list or read again.
+    pub fn changed(&mut self, changes: Vec<Change>, now: SystemTime) -> Refresh {
+        let mut refresh = Refresh::default();
+        for change in changes {
+            let known_dir = change.is_dir || self.tree.knows_dir(&change.path);
+            if change.kind != ChangeKind::Modified {
+                for dir in self.tree.dirs_to_refresh([change.path.as_path()]) {
+                    if !refresh.list.contains(&dir) {
+                        refresh.list.push(dir);
+                    }
+                }
+            }
+            if known_dir {
+                if change.kind == ChangeKind::Removed {
+                    self.tree.forget(&change.path);
+                }
+                continue;
+            }
+            if let Some(file) = self.open.get_mut(&change.path) {
+                file.version += 1;
+                let entry = (change.path.clone(), file.version);
+                refresh.load.retain(|(p, _)| *p != entry.0);
+                refresh.load.push(entry);
+            }
+            self.changes.record(change.path, change.kind, now);
+        }
+        refresh
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::listing::Entry;
+    use crate::files::load::TextFile;
+
+    fn text(s: &str) -> Arc<Content> {
+        Arc::new(Content::Text(TextFile {
+            text: s.into(),
+            lines: vec![0..s.len()],
+            longest: s.len(),
+            highlight: true,
+        }))
+    }
+
+    fn change(path: &str, kind: ChangeKind, is_dir: bool) -> Change {
+        Change {
+            path: path.into(),
+            kind,
+            is_dir,
+        }
+    }
+
+    fn tabs(p: &ProjectFiles) -> Vec<PathBuf> {
+        p.dock.iter_all_tabs().map(|(_, t)| t.clone()).collect()
+    }
+
+    fn entry(path: &str, is_dir: bool) -> Entry {
+        Entry {
+            name: Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into(),
+            path: path.into(),
+            is_dir,
+        }
+    }
+
+    /// Project /p: root listed with src/ (open, listed) and a.rs open in a tab.
+    fn sample() -> ProjectFiles {
+        let mut p = ProjectFiles::new("/p".into());
+        p.tree.start_root();
+        p.tree.listed(
+            "/p".into(),
+            Ok(vec![entry("/p/src", true), entry("/p/a.rs", false)]),
+        );
+        p.tree.toggle(Path::new("/p/src"));
+        p.tree.listed("/p/src".into(), Ok(vec![]));
+        assert_eq!(p.open_file("/p/a.rs".into()), Some(1));
+        p
+    }
+
+    #[test]
+    fn opening_a_file_adds_a_tab_once_and_focuses_it() {
+        let mut p = sample();
+        assert_eq!(p.open_file("/p/b.rs".into()), Some(1));
+        assert_eq!(p.active_file(), Some(PathBuf::from("/p/b.rs")));
+        // Already open: just focus it, nothing to load.
+        assert_eq!(p.open_file("/p/a.rs".into()), None);
+        assert_eq!(p.active_file(), Some(PathBuf::from("/p/a.rs")));
+        assert_eq!(tabs(&p).len(), 2);
+    }
+
+    #[test]
+    fn only_the_current_version_is_kept() {
+        let mut p = sample();
+        let a = Path::new("/p/a.rs");
+        p.loaded(a, 1, text("one"));
+        assert!(p.open[a].content.is_some());
+        p.highlighted(a, 0, Arc::new(vec![]));
+        assert!(p.open[a].spans.is_none(), "stale colors are dropped");
+        p.highlighted(a, 1, Arc::new(vec![vec![]]));
+        assert!(p.open[a].spans.is_some());
+        // Results for files with no tab are ignored.
+        p.loaded(Path::new("/p/closed.rs"), 1, text("x"));
+        assert!(!p.open.contains_key(Path::new("/p/closed.rs")));
+    }
+
+    #[test]
+    fn closed_tabs_lose_their_contents() {
+        let mut p = sample();
+        let path = tabs(&p).remove(0);
+        let at = p.dock.find_tab(&path).unwrap();
+        p.dock.remove_tab(at);
+        p.forget_closed();
+        assert!(p.open.is_empty());
+    }
+
+    #[test]
+    fn changes_mark_files_relist_folders_and_reload_open_files() {
+        let mut p = sample();
+        let now = SystemTime::now();
+        let refresh = p.changed(
+            vec![
+                change("/p/a.rs", ChangeKind::Modified, false),
+                change("/p/src/new.rs", ChangeKind::Created, false),
+                change("/p/docs", ChangeKind::Created, true),
+            ],
+            now,
+        );
+        assert_eq!(
+            refresh,
+            Refresh {
+                list: vec![PathBuf::from("/p/src"), PathBuf::from("/p")],
+                load: vec![(PathBuf::from("/p/a.rs"), 2)],
+            }
+        );
+        assert!(p.changes.is_changed(Path::new("/p/a.rs")));
+        assert!(p.changes.is_changed(Path::new("/p/src/new.rs")));
+        assert!(
+            !p.changes.is_changed(Path::new("/p/docs")),
+            "folders aren't files"
+        );
+        assert_eq!(p.changes.count_since(now), 2);
+        // The reload's result is the one kept now.
+        p.loaded(Path::new("/p/a.rs"), 1, text("old"));
+        assert!(p.open[Path::new("/p/a.rs")].content.is_none());
+    }
+
+    #[test]
+    fn a_removed_folder_is_forgotten_not_counted() {
+        let mut p = sample();
+        let refresh = p.changed(
+            vec![change("/p/src", ChangeKind::Removed, false)],
+            SystemTime::now(),
+        );
+        assert_eq!(refresh.list, [PathBuf::from("/p")]);
+        assert!(!p.tree.is_expanded(Path::new("/p/src")));
+        assert_eq!(p.changes.count_since(SystemTime::UNIX_EPOCH), 0);
+    }
+}

@@ -2,5 +2,6 @@
 //! it sends commands here and gets events back.
 
 pub mod config_writer;
+pub mod files;
 pub mod folder_picker;
 pub mod sessions;

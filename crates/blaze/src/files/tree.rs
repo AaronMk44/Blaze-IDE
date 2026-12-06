@@ -124,6 +124,17 @@ impl FileTree {
         dirs
     }
 
+    /// True if `path` is a folder the tree has seen (listed, or shown as a folder).
+    pub fn knows_dir(&self, path: &Path) -> bool {
+        if self.dirs.contains_key(path) {
+            return true;
+        }
+        let Some(DirListing::Ready(entries)) = path.parent().and_then(|p| self.dirs.get(p)) else {
+            return false;
+        };
+        entries.iter().any(|e| e.is_dir && e.path == path)
+    }
+
     /// A folder was removed: forget it and everything under it.
     pub fn forget(&mut self, dir: &Path) {
         if dir == self.root {
@@ -224,6 +235,15 @@ mod tests {
         let mut dirs = t.dirs_to_refresh(paths);
         dirs.sort();
         assert_eq!(dirs, [PathBuf::from("/p"), PathBuf::from("/p/src")]);
+    }
+
+    #[test]
+    fn knows_folders_it_has_seen() {
+        let t = sample();
+        assert!(t.knows_dir(Path::new("/p/src")));
+        assert!(!t.knows_dir(Path::new("/p/Cargo.toml")));
+        assert!(!t.knows_dir(Path::new("/p/src/main.rs")));
+        assert!(!t.knows_dir(Path::new("/p/other")));
     }
 
     #[test]
