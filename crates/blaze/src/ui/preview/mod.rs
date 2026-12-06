@@ -2,20 +2,18 @@
 
 pub mod bar;
 pub mod image;
+pub mod outline;
 pub mod pdf;
 pub mod table;
 pub mod zoom;
 
 use std::path::Path;
-use std::time::Instant;
 
 use blaze_term::TermFont;
 use egui::Ui;
 
 use crate::files::project::OpenFile;
 use crate::preview::PreviewKind;
-use crate::preview::protocol::Job;
-use crate::ui::widgets::note;
 use crate::workers::preview::Want;
 
 /// The tab body for `Content::Preview`. Pushes what it still needs onto `wants`.
@@ -33,31 +31,6 @@ pub fn show(
             image::show(ui, path, file, kind, size, wants, font)
         }
         PreviewKind::Pdf => pdf::show(ui, path, file, wants, font),
-        PreviewKind::Word | PreviewKind::Slides => waiting(ui, path, file, kind, wants),
-    }
-}
-
-/// Asks for the file's info and says "Loading preview…" (or why it failed).
-fn waiting(
-    ui: &mut Ui,
-    path: &Path,
-    file: &mut OpenFile,
-    kind: PreviewKind,
-    wants: &mut Vec<Want>,
-) {
-    let version = file.version;
-    let state = &mut file.preview;
-    state.seen(Instant::now());
-    if state.wants_info(version) {
-        wants.push(Want {
-            path: path.to_path_buf(),
-            version,
-            kind,
-            job: Job::Inspect,
-        });
-    }
-    match state.failed(version) {
-        Some(message) => note(ui, message),
-        None => note(ui, "Loading preview…"),
+        PreviewKind::Word | PreviewKind::Slides => outline::show(ui, path, file, wants, font),
     }
 }
