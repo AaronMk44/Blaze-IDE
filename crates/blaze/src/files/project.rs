@@ -10,9 +10,10 @@ use egui_dock::DockState;
 
 use super::changes::{ChangeKind, ChangeLog};
 use super::highlight::Span;
-use super::listing::AllFiles;
+use super::listing::{AllFiles, from_relative, to_relative};
 use super::load::Content;
 use super::tree::FileTree;
+use crate::config::OpenTabs;
 use crate::workers::files::Change;
 
 /// A file shown in a tab.
@@ -99,6 +100,36 @@ impl ProjectFiles {
     pub fn indexed(&mut self, all: Arc<AllFiles>) {
         self.index = Some(all);
         self.index_loading = false;
+    }
+
+    /// The open tabs, to save in the config.
+    pub fn saved_tabs(&mut self) -> OpenTabs {
+        let root = &self.tree.root;
+        let files = self
+            .dock
+            .iter_all_tabs()
+            .filter_map(|(_, path)| to_relative(root, path))
+            .collect();
+        let active = self
+            .active_file()
+            .and_then(|path| to_relative(&self.tree.root, &path));
+        OpenTabs { files, active }
+    }
+
+    /// Open the saved tabs again. Returns the files to read.
+    pub fn restore_tabs(&mut self, saved: &OpenTabs) -> Vec<(PathBuf, u64)> {
+        let root = self.tree.root.clone();
+        let mut loads = Vec::new();
+        for relative in &saved.files {
+            let path = from_relative(&root, relative);
+            if let Some(version) = self.open_file(path.clone()) {
+                loads.push((path, version));
+            }
+        }
+        if let Some(active) = &saved.active {
+            self.open_file(from_relative(&root, active));
+        }
+        loads
     }
 
     /// Close the tab in front. False if there are no tabs.
@@ -250,6 +281,39 @@ mod tests {
         );
         p.indexed(Arc::new(AllFiles::default()));
         assert!(p.wants_index());
+    }
+
+    #[test]
+    fn open_tabs_are_saved_relative_to_the_project() {
+        let mut p = sample();
+        p.open_file(Path::new("/p").join("src").join("lib.rs"));
+        p.open_file("/p/a.rs".into());
+        assert_eq!(
+            p.saved_tabs(),
+            OpenTabs {
+                files: vec!["a.rs".into(), "src/lib.rs".into()],
+                active: Some("a.rs".into()),
+            }
+        );
+        assert_eq!(
+            ProjectFiles::new("/q".into()).saved_tabs(),
+            OpenTabs::default()
+        );
+    }
+
+    #[test]
+    fn saved_tabs_come_back_with_the_same_one_in_front() {
+        let saved = OpenTabs {
+            files: vec!["a.rs".into(), "src/lib.rs".into()],
+            active: Some("a.rs".into()),
+        };
+        let mut p = ProjectFiles::new("/p".into());
+        let lib = Path::new("/p").join("src").join("lib.rs");
+        let loads = p.restore_tabs(&saved);
+        assert_eq!(loads, [(PathBuf::from("/p/a.rs"), 1), (lib.clone(), 1)]);
+        assert_eq!(tabs(&p), [PathBuf::from("/p/a.rs"), lib]);
+        assert_eq!(p.active_file(), Some(PathBuf::from("/p/a.rs")));
+        assert_eq!(p.saved_tabs(), saved);
     }
 
     #[test]

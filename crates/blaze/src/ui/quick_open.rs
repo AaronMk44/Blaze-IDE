@@ -1,6 +1,5 @@
 //! Ctrl+P: find a file in the active project by typing part of its name.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat};
@@ -11,7 +10,7 @@ use egui::{
 
 use crate::app::{Action, App};
 use crate::files::fuzzy::{Hit, rank};
-use crate::files::listing::AllFiles;
+use crate::files::listing::{AllFiles, from_relative};
 use crate::theme::*;
 use crate::ui::widgets::*;
 
@@ -73,14 +72,6 @@ impl QuickOpen {
     }
 }
 
-/// `src/main.rs` under `root`, with the platform's separators (so it matches tree paths).
-pub fn path_in(root: &Path, relative: &str) -> PathBuf {
-    relative
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .fold(root.to_path_buf(), |path, part| path.join(part))
-}
-
 pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let App {
         quick_open, files, ..
@@ -114,7 +105,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     }
     let chosen = |hit: &Hit| {
         let list = index.as_ref().expect("hits come from the list");
-        path_in(&root, &list.files[hit.index])
+        from_relative(&root, &list.files[hit.index])
     };
     if enter && let Some(hit) = open.hits.get(open.selected) {
         actions.push(Action::OpenFile(chosen(hit)));
@@ -253,6 +244,7 @@ fn footer(ui: &mut Ui, list: &AllFiles) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn list(files: &[&str]) -> Arc<AllFiles> {
         Arc::new(AllFiles {
@@ -265,7 +257,7 @@ mod tests {
     fn relative_paths_use_the_platform_separator() {
         let root = Path::new("project");
         assert_eq!(
-            path_in(root, "src/ui/view.rs"),
+            from_relative(root, "src/ui/view.rs"),
             root.join("src").join("ui").join("view.rs")
         );
     }

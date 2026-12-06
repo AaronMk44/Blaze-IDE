@@ -44,6 +44,25 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// `root/src/main.rs` → `src/main.rs` (always `/`, as saved in the config).
+pub fn to_relative(root: &Path, path: &Path) -> Option<String> {
+    let parts: Vec<_> = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    Some(parts.join("/"))
+}
+
+/// `src/main.rs` under `root`, with the platform's separators (so it matches tree paths).
+pub fn from_relative(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
 /// Every file under a project, for quick-open.
 #[derive(Debug, Default, PartialEq)]
 pub struct AllFiles {
@@ -68,14 +87,9 @@ pub fn list_all(root: &Path, cap: usize) -> AllFiles {
             all.truncated = true;
             break;
         }
-        let Ok(relative) = entry.path().strip_prefix(root) else {
-            continue;
-        };
-        let parts: Vec<_> = relative
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect();
-        all.files.push(parts.join("/"));
+        if let Some(relative) = to_relative(root, entry.path()) {
+            all.files.push(relative);
+        }
     }
     all.files.sort_by(|a, b| {
         a.to_lowercase()

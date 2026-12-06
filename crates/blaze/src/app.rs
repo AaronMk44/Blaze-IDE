@@ -426,9 +426,16 @@ impl App {
             }
         }
         for (id, path) in &roots {
-            self.files
-                .entry(id.clone())
-                .or_insert_with(|| ProjectFiles::new(path.clone()));
+            if self.files.contains_key(id) {
+                continue;
+            }
+            let mut pf = ProjectFiles::new(path.clone());
+            if let Some(saved) = self.cfg.ui.open_tabs.get(id) {
+                for (path, version) in pf.restore_tabs(saved) {
+                    let _ = self.files_worker.tx.send(FilesCmd::Load { path, version });
+                }
+            }
+            self.files.insert(id.clone(), pf);
         }
         let mut paths: Vec<PathBuf> = roots.into_iter().map(|(_, p)| p).collect();
         paths.sort();
@@ -659,6 +666,27 @@ impl App {
         }
     }
 
+    /// Keep the active project's open tabs in the config.
+    fn remember_tabs(&mut self) {
+        let Some(id) = self.cfg.ui.active_project.clone() else {
+            return;
+        };
+        let Some(pf) = self.files.get_mut(&id) else {
+            return;
+        };
+        let tabs = pf.saved_tabs();
+        let saved = self.cfg.ui.open_tabs.get(&id);
+        if saved == Some(&tabs) || (saved.is_none() && tabs.files.is_empty()) {
+            return;
+        }
+        if tabs.files.is_empty() {
+            self.cfg.ui.open_tabs.remove(&id);
+        } else {
+            self.cfg.ui.open_tabs.insert(id, tabs);
+        }
+        self.cfg_dirty = true;
+    }
+
     // ----- Keyboard shortcuts -----
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -708,13 +736,15 @@ impl App {
         let Some(project) = self.active_project() else {
             return;
         };
-        let (id, root) = (project.id.clone(), project.path.clone());
-        let pf = self
-            .files
-            .entry(id.clone())
-            .or_insert_with(|| ProjectFiles::new(root.clone()));
+        let id = project.id.clone();
+        let Some(pf) = self.files.get_mut(&id) else {
+            return;
+        };
         if pf.wants_index() {
-            let _ = self.files_worker.tx.send(FilesCmd::ListAll(root));
+            let _ = self
+                .files_worker
+                .tx
+                .send(FilesCmd::ListAll(pf.tree.root.clone()));
         }
         self.quick_open = Some(QuickOpen::new(id));
     }
@@ -888,6 +918,7 @@ impl eframe::App for App {
         for action in actions {
             self.apply(&ctx, action);
         }
+        self.remember_tabs();
 
         if self.cfg_dirty {
             self.writer.save(&self.cfg);

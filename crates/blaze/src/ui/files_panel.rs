@@ -456,14 +456,23 @@ fn text_view(
                 let line_spans = spans.and_then(|s| s.get(i)).map(Vec::as_slice);
                 let job = line_job(file.line(i), line_spans, &fonts);
                 let code = Rect::from_min_max(pos2(rect.left() + gutter, rect.top()), rect.max);
-                ui.put(
-                    code,
-                    Label::new(job)
-                        .wrap_mode(TextWrapMode::Extend)
-                        .selectable(true),
-                );
+                code_line(ui, code, job);
             }
         });
+}
+
+/// One line of code, selectable, at the left of `rect`.
+fn code_line(ui: &mut Ui, rect: Rect, job: LayoutJob) -> egui::Response {
+    // Not `ui.put`: that centers the text in the rect.
+    let layout = Layout::left_to_right(Align::Center);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(layout), |ui| {
+        ui.add(
+            Label::new(job)
+                .wrap_mode(TextWrapMode::Extend)
+                .selectable(true),
+        )
+    })
+    .inner
 }
 
 struct CodeFonts {
@@ -520,5 +529,34 @@ fn format(token: Token, fonts: &CodeFonts) -> TextFormat {
         font_id: font.clone(),
         color,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_lines_start_at_the_left_edge() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(100.0, 50.0), vec2(800.0, 20.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let job = LayoutJob::simple_singleline(
+                "fn main() {}".into(),
+                FontId::monospace(12.0),
+                Color32::WHITE,
+            );
+            code_line(ui, rect, job);
+        });
+        output.textures_delta.clear(); // no painter here
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("the line was painted");
+        assert!((text.left() - rect.left()).abs() < 1.0, "text at {text:?}");
     }
 }

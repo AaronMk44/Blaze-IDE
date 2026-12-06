@@ -41,6 +41,17 @@ pub struct UiState {
     pub active_project: Option<String>,
     /// Last selected session, per project id.
     pub active_session: HashMap<String, String>,
+    /// Code tabs left open, per project id.
+    pub open_tabs: HashMap<String, OpenTabs>,
+}
+
+/// A project's open code tabs: paths relative to the project, with `/` separators.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct OpenTabs {
+    pub files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
 }
 
 impl Default for UiState {
@@ -52,6 +63,7 @@ impl Default for UiState {
             files_tree_height: 250.0,
             active_project: None,
             active_session: HashMap::new(),
+            open_tabs: HashMap::new(),
         }
     }
 }
@@ -143,6 +155,7 @@ impl Config {
     pub fn remove_project(&mut self, id: &str) {
         self.projects.retain(|p| p.id != id);
         self.ui.active_session.remove(id);
+        self.ui.open_tabs.remove(id);
         if self.ui.active_project.as_deref() == Some(id) {
             self.ui.active_project = None;
         }
@@ -164,7 +177,14 @@ mod tests {
         c.ui.left_width = 280.0;
         c.ui.active_project = Some(a.clone());
         c.ui.active_session
-            .insert(a, "7f3a91c2-0000-4000-8000-000000000000".into());
+            .insert(a.clone(), "7f3a91c2-0000-4000-8000-000000000000".into());
+        c.ui.open_tabs.insert(
+            a,
+            OpenTabs {
+                files: vec!["src/main.rs".into(), "README.md".into()],
+                active: Some("README.md".into()),
+            },
+        );
         c
     }
 
@@ -223,6 +243,7 @@ mod tests {
         assert_eq!(c.projects.len(), 1);
         assert!(c.ui.active_project.is_none());
         assert!(c.ui.active_session.is_empty());
+        assert!(c.ui.open_tabs.is_empty());
     }
 
     #[test]
