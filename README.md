@@ -54,7 +54,7 @@ those keys go to Claude Code. Add Shift (Ctrl+Shift+N, P, B, W) to reach Blaze i
 
 ## Download
 
-[Releases](https://github.com/AaronMk44/Blaze-IDE/releases) have builds for Windows (x64),
+[Releases](../../releases) have builds for Windows (x64),
 macOS (Apple silicon and Intel) and Linux (x64). You still need Claude Code installed.
 The builds are not signed: Windows SmartScreen may warn the first time, and on macOS run
 `xattr -d com.apple.quarantine blaze` once (or right-click → Open).
