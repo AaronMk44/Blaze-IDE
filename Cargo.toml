@@ -46,6 +46,7 @@ libc = "0.2"
 # File previews
 csv = "1.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 
 [profile.dev.package."*"]
 # Dependencies (egui, the VT parser) are slow unoptimized; keep our own code fast to rebuild.
