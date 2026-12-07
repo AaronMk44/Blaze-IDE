@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "blaze"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blaze-sessions",
  "blaze-term",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "blaze-sessions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "serde",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "blaze-term"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "eframe",
