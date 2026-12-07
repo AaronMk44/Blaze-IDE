@@ -13,6 +13,7 @@ use egui::{
 use egui_dock::{DockArea, TabViewer};
 
 use crate::app::{Action, App};
+use crate::config::{Mode, Snippet};
 use crate::files::changes::ChangeLog;
 use crate::files::highlight::{Span, Token};
 use crate::files::load::{Content, TextFile, format_size};
@@ -35,6 +36,19 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
     let was_open = app.cfg.ui.right_open;
     let project = app.active_project().map(|p| p.id.clone());
     let changed = project.as_deref().map_or(0, |id| app.changed_count(id));
+    // SSH mode shows snippets here instead of files (copied: the panel holds `cfg` mutably).
+    let ssh = app.cfg.ui.mode == Mode::Ssh;
+    let server = app.active_server().cloned();
+    let connected = server.as_ref().is_some_and(|s| app.ssh_running(&s.id));
+    let (shared, this): (Vec<Snippet>, Vec<Snippet>) = if ssh {
+        let (shared, this) = app.cfg.snippets_for(server.as_ref().map(|s| s.id.as_str()));
+        (
+            shared.into_iter().cloned().collect(),
+            this.into_iter().cloned().collect(),
+        )
+    } else {
+        Default::default()
+    };
     let App {
         cfg, files, font, ..
     } = app;
@@ -49,6 +63,12 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
         .size_range(320.0..=900.0)
         .frame(Frame::new().fill(t.bg_panel_alt))
         .show_collapsible(ui, &mut cfg.ui.right_open, |ui| {
+            if ssh {
+                let shared: Vec<&Snippet> = shared.iter().collect();
+                let this: Vec<&Snippet> = this.iter().collect();
+                crate::ui::snippets::panel(ui, &shared, &this, server.as_ref(), connected, actions);
+                return;
+            }
             header(ui, changed);
             match files {
                 Some(pf) => tree_resized = body(ui, pf, font, tree_height, actions, &mut wants),

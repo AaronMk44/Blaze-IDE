@@ -1289,6 +1289,7 @@ impl eframe::App for App {
             ui::session_view::show(self, ui, &mut actions);
         }
         ui::server_form::show(self, &ctx, &mut actions);
+        ui::snippet_form::show(self, &ctx, &mut actions);
         if self.add.is_some() {
             ui::add_project::show(self, &ctx, &mut actions);
         }

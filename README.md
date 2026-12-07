@@ -55,6 +55,32 @@ prints a made-up conversation, not Claude Code itself.
   System follows your Windows setting. The choice is saved as `theme` under `[ui]` in
   `config.toml`. The terminal stays dark in both.
 
+### SSH mode
+
+The `Code | SSH` switch under the Blaze name swaps the window to your servers. Code is
+everything above; SSH shows servers on the left, a server's terminal in the center and
+snippets on the right. Switching never stops anything: Claude sessions and SSH sessions keep
+running on the other side. Blaze remembers which side was open.
+
+- **Servers.** Add one with the `+` next to SERVERS: name, host, port, user and an optional
+  password. Click a server to connect; click it again later to see its session. One session
+  per server, and several servers can be connected at once (green dot). Right-click a server to
+  connect, disconnect, edit or remove it. When a connection ends, a "Disconnected — Reconnect"
+  banner sits above the kept text.
+- **Passwords** are kept in Windows Credential Manager (as `Blaze SSH/<id>`), never in
+  `config.toml`. Blaze gives ssh the saved password once per connection; if the server
+  refuses it, ssh asks in the terminal and Edit fixes the saved one. Leave the password blank
+  to use your SSH keys. Saved passwords are Windows-only; on macOS and Linux ssh asks in the
+  terminal.
+- **New servers.** The first time, ssh asks in the terminal whether to trust the server's key:
+  type `yes`. Blaze never answers that question for you. Any other question (a key's
+  passphrase, a one-time code) is also answered in the terminal.
+- **Snippets.** Saved commands, for all servers or for one. Run types the command into the
+  shown server's session and presses Enter (several lines go one by one). Run is greyed out
+  until that server is connected. Right-click a snippet to edit or remove it.
+- Blaze runs Windows' own `ssh.exe` (the OpenSSH Client feature), so your keys, agent and
+  `~/.ssh/config` work as usual. Blaze never writes to `~/.ssh`.
+
 ### Keyboard shortcuts
 
 Ctrl is Cmd on macOS.
@@ -64,14 +90,15 @@ Ctrl is Cmd on macOS.
 | Ctrl+N | New session in the current project |
 | Ctrl+P | Find a file by typing part of its name (↑↓, Enter, Esc) |
 | Ctrl+1 … Ctrl+9 | Switch to project 1 … 9 |
-| Ctrl+B | Show or hide the files panel |
+| Ctrl+B | Show or hide the files panel (the snippets panel in SSH mode) |
 | Ctrl+W | Close the code tab in front |
 | Ctrl+Shift+[ / ] | Previous / next running session, across projects |
 | Ctrl+click | Open the web link or project file under the mouse in a session (Cmd+click on macOS) |
 
 Claude Code itself uses Ctrl+N, P, B and W, so while a session's terminal has the keyboard
 those keys go to Claude Code. Add Shift (Ctrl+Shift+N, P, B, W) to reach Blaze instead.
-(On macOS, Cmd never goes to the terminal.)
+(On macOS, Cmd never goes to the terminal.) In SSH mode only Ctrl+B works; the others are for
+the Code side.
 
 ## Download
 

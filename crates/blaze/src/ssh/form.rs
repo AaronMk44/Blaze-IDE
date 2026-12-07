@@ -115,6 +115,8 @@ pub struct SnippetForm {
     /// The server it's for; none means every server.
     pub server: Option<String>,
     pub error: Option<String>,
+    /// Put the keyboard in the Name field on the next frame.
+    pub focus_name: bool,
 }
 
 impl SnippetForm {
@@ -125,6 +127,7 @@ impl SnippetForm {
             command: String::new(),
             server,
             error: None,
+            focus_name: true,
         }
     }
 
@@ -135,6 +138,7 @@ impl SnippetForm {
             command: s.command.clone(),
             server: s.server.clone(),
             error: None,
+            focus_name: true,
         }
     }
 

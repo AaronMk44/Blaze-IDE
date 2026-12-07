@@ -8,5 +8,7 @@ pub mod server_form;
 pub mod servers;
 pub mod session_view;
 pub mod sidebar;
+pub mod snippet_form;
+pub mod snippets;
 pub mod ssh_view;
 pub mod widgets;
