@@ -36,6 +36,8 @@ prints a made-up conversation, not Claude Code itself.
 - Left: your projects, then the sessions of the selected project (running ones first).
 - Center: the selected session's terminal. `+ New` starts `claude`; click an old session to resume it.
   Right-click a session to fork it, copy its ID or stop it.
+- Ctrl+click a link in a session to open it: web links in your browser, project files (with
+  `:line`) in a code tab. Hold Ctrl to see what is a link.
 - Right: the project's files. Click a folder to open it, click a file to show it in a tab.
   Middle-click or × closes a tab. Files changed on disk since Blaze started get a green **M**;
   the header counts files changed since the selected session started.
@@ -65,6 +67,7 @@ Ctrl is Cmd on macOS.
 | Ctrl+B | Show or hide the files panel |
 | Ctrl+W | Close the code tab in front |
 | Ctrl+Shift+[ / ] | Previous / next running session, across projects |
+| Ctrl+click | Open the web link or project file under the mouse in a session (Cmd+click on macOS) |
 
 Claude Code itself uses Ctrl+N, P, B and W, so while a session's terminal has the keyboard
 those keys go to Claude Code. Add Shift (Ctrl+Shift+N, P, B, W) to reach Blaze instead.

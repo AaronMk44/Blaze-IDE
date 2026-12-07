@@ -160,6 +160,8 @@ pub enum Action {
     OpenFile(PathBuf),
     /// Terminal link: show a file in a tab and scroll to the line.
     OpenFileAt(PathBuf, Option<u32>),
+    /// Terminal link: open a web address in the default browser.
+    OpenWeb(String),
     /// Ctrl is held over a terminal: get the project's file list if it is missing or old,
     /// so paths to files can be links.
     WantFileIndex(String),
@@ -698,6 +700,13 @@ impl App {
             }
             Action::OpenFile(path) => self.open_file_at(path, None),
             Action::OpenFileAt(path, line) => self.open_file_at(path, line),
+            Action::OpenWeb(url) => {
+                if let Some(mut command) = browser_command(&url)
+                    && let Err(e) = command.spawn()
+                {
+                    log::warn!("couldn't open a web link: {e}");
+                }
+            }
             Action::WantFileIndex(id) => self.request_file_index(&id),
             Action::CopyText(text) => ctx.copy_text(text),
             Action::CloseQuickOpen => {
@@ -1021,14 +1030,73 @@ fn reveal(path: &Path) {
     let program = "xdg-open";
     let mut command = std::process::Command::new(program);
     command.arg(path);
+    detach(&mut command);
+    if let Err(e) = command.spawn() {
+        log::warn!("couldn't open {}: {e}", path.display());
+    }
+}
+
+/// The command that opens `url` in the default browser. Only `http://` and `https://`
+/// addresses: terminal text must never start anything else.
+fn browser_command(url: &str) -> Option<std::process::Command> {
+    let web = ["http://", "https://"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+            && url.len() > scheme.len()
+    });
+    if !web {
+        return None;
+    }
+    // Windows: hand the address to the shell's handler directly; no command line parsing,
+    // so `&` and the like stay part of the address.
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = std::process::Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(url);
+    detach(&mut command);
+    Some(command)
+}
+
+/// Let a program Blaze starts outlive Blaze (see `blaze_term::end_children_with_this_process`).
+fn detach(command: &mut std::process::Command) {
     #[cfg(windows)]
     {
-        // Let the window outlive Blaze (see `blaze_term::end_children_with_this_process`).
         use std::os::windows::process::CommandExt;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
     }
-    if let Err(e) = command.spawn() {
-        log::warn!("couldn't open {}: {e}", path.display());
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn only_web_addresses_get_a_browser_command() {
+        let url = "https://x.org/a?b=1&c=2";
+        let command = browser_command(url).expect("a web address opens");
+        assert_eq!(command.get_args().last(), Some(OsStr::new(url)));
+        #[cfg(windows)]
+        assert_eq!(command.get_program(), "rundll32.exe");
+        assert!(browser_command("HTTP://X.ORG").is_some());
+        for refused in [
+            "file:///C:/x",
+            "ms-settings:",
+            "javascript:x",
+            "httpx://a",
+            "",
+        ] {
+            assert!(browser_command(refused).is_none(), "{refused}");
+        }
     }
 }
