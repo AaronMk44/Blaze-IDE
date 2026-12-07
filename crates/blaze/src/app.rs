@@ -201,7 +201,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
         let font = theme::install_fonts(ctx);
-        theme::apply_style(ctx);
+        theme::apply_style(ctx, egui::ThemePreference::Dark);
 
         let cfg_path = config::default_path();
         let loaded = match cfg_path.as_deref() {
