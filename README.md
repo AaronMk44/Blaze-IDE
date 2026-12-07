@@ -54,6 +54,9 @@ prints a made-up conversation, not Claude Code itself.
 - Light and dark: the button at the right of the footer switches System → Light → Dark.
   System follows your Windows setting. The choice is saved as `theme` under `[ui]` in
   `config.toml`. The terminal stays dark in both.
+- Closing the window while sessions run or SSH servers are connected asks first. It says what
+  would end. **Keep working** is the default (Enter and Esc keep Blaze open); only a click on
+  the red **Exit** closes it. With nothing running, Blaze closes at once.
 
 ### SSH mode
 

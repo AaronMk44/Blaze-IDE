@@ -205,6 +205,10 @@ pub enum Action {
     CloseSnippetForm,
     RemoveSnippet(String),
     RunSnippet(String),
+    /// "Close Blaze?": stay open.
+    KeepWorking,
+    /// "Close Blaze?": close anyway, ending what runs.
+    ConfirmExit,
 }
 
 pub struct App {
@@ -233,6 +237,12 @@ pub struct App {
     pub ssh: Vec<SshLive>,
     pub server_form: Option<ServerForm>,
     pub snippet_form: Option<SnippetForm>,
+    /// "Close Blaze?" is showing.
+    pub close_prompt: bool,
+    /// Give "Keep working" the keyboard on the next frame.
+    pub focus_keep_working: bool,
+    /// Exit was clicked: let the next close through.
+    allow_close: bool,
     /// Project folders the files worker watches now.
     watching: Vec<PathBuf>,
     /// The "needs you" count in the window title.
@@ -293,6 +303,9 @@ impl App {
             ssh: Vec::new(),
             server_form: None,
             snippet_form: None,
+            close_prompt: false,
+            focus_keep_working: false,
+            allow_close: false,
             watching: Vec::new(),
             titled_waiting: 0,
             memory: MemoryMeter::spawn(ctx.clone(), preview.helper_pid()),
@@ -833,6 +846,15 @@ impl App {
                 self.cfg_dirty = true;
             }
             Action::RunSnippet(id) => self.run_snippet(&id),
+            Action::KeepWorking => {
+                self.close_prompt = false;
+                self.focus_terminal = true;
+            }
+            Action::ConfirmExit => {
+                self.close_prompt = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
     }
 
@@ -1018,8 +1040,23 @@ impl App {
 
     // ----- Keyboard shortcuts -----
 
+    /// Closing the window with sessions running asks first ("Close Blaze?").
+    fn hold_close(&mut self, ctx: &egui::Context) {
+        let requested = ctx.input(|i| i.viewport().close_requested());
+        let running = self.total_running() + self.ssh_connected_count();
+        if ui::close_prompt::hold_close(requested, self.allow_close, running) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.close_prompt {
+                self.close_prompt = true;
+                self.focus_keep_working = true;
+                self.quick_open = None;
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.add.is_some()
+            || self.close_prompt
             || self.renaming.is_some()
             || self.server_form.is_some()
             || self.snippet_form.is_some()
@@ -1277,6 +1314,7 @@ impl eframe::App for App {
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);
         self.tick_needs_you(&ctx);
+        self.hold_close(&ctx);
         self.handle_shortcuts(&ctx);
         let (system, focused) = (ctx.system_theme(), ctx.input(|i| i.focused));
         if let Some(theme) = self.title_bar.update(self.cfg.ui.theme, system, focused) {
@@ -1294,6 +1332,7 @@ impl eframe::App for App {
         }
         ui::server_form::show(self, &ctx, &mut actions);
         ui::snippet_form::show(self, &ctx, &mut actions);
+        ui::close_prompt::show(self, &ctx, &mut actions);
         if self.add.is_some() {
             ui::add_project::show(self, &ctx, &mut actions);
         }

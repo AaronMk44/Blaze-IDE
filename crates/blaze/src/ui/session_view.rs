@@ -147,6 +147,7 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
             let term = &mut app.live[i].term;
             let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
             if wants_focus
+                && !app.close_prompt
                 && app.add.is_none()
                 && app.renaming.is_none()
                 && app.quick_open.is_none()
