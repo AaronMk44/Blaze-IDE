@@ -28,6 +28,11 @@ mod testutil;
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
+    // ssh started blaze.exe to answer a question (SSH mode); it never opens a window.
+    // ssh passes only the question, so the mode comes from the environment Blaze gave ssh.
+    if std::env::var_os(ssh::askpass::MODE_VAR).is_some_and(|v| v == "1") {
+        std::process::exit(ssh::askpass::run());
+    }
     // `blaze --preview-helper` decodes files for the previews; it never opens a window.
     if std::env::args_os()
         .nth(1)
