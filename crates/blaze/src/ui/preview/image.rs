@@ -62,7 +62,7 @@ pub fn show(
         {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             bar(ui, message, |_| {});
-            return text_view(ui, path, text, spans.as_deref(), font);
+            return text_view(ui, path, text, spans.as_deref(), font, None, None);
         }
         return note(ui, message);
     }
@@ -143,7 +143,7 @@ pub fn show(
     if state.view.show_source
         && let Some(text) = source
     {
-        return text_view(ui, path, text, spans.as_deref(), font);
+        return text_view(ui, path, text, spans.as_deref(), font, None, None);
     }
 
     let Some(shown) = state.pictures.get(&Shot::Whole) else {
@@ -243,6 +243,8 @@ mod tests {
             })),
             spans: None,
             preview: PreviewState::default(),
+            goto_line: None,
+            mark: None,
         };
         file.preview.info = Some((
             1,
@@ -299,6 +301,8 @@ mod tests {
             content: Some(Arc::new(crate::files::load::load(&path))),
             spans: None,
             preview: PreviewState::default(),
+            goto_line: None,
+            mark: None,
         };
         let inspect = Want {
             path: path.clone(),

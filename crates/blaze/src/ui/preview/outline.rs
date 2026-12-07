@@ -543,6 +543,8 @@ mod tests {
             })),
             spans: None,
             preview: PreviewState::default(),
+            goto_line: None,
+            mark: None,
         };
         file.preview.info = Some((1, Info::Outline(outline)));
         file

@@ -72,6 +72,26 @@ pub struct AllFiles {
     pub truncated: bool,
 }
 
+impl AllFiles {
+    /// The list's own spelling of `relative` (`/` separators), if it is one of the files.
+    /// Windows paths ignore letter case, so there `SRC/Chart.rs` finds `src/chart.rs`.
+    pub fn find(&self, relative: &str) -> Option<String> {
+        // The list is sorted by lowercase first, so every spelling of a path sits together.
+        let key = relative.to_lowercase();
+        let from = self.files.partition_point(|f| f.to_lowercase() < key);
+        let mut same = self.files[from..]
+            .iter()
+            .take_while(|f| f.to_lowercase() == key);
+        let found = if cfg!(windows) {
+            let first = same.clone().next();
+            same.find(|f| *f == relative).or(first)
+        } else {
+            same.find(|f| *f == relative)
+        };
+        found.cloned()
+    }
+}
+
 /// Every file under `root` (same hiding rules as [`list_dir`]), up to `cap` files.
 pub fn list_all(root: &Path, cap: usize) -> AllFiles {
     let walker = ignore::WalkBuilder::new(root)
@@ -192,5 +212,30 @@ mod tests {
     fn a_missing_folder_is_an_error() {
         let t = TempDir::new("list-missing");
         assert!(list_dir(&t.path().join("nope")).is_err());
+    }
+
+    fn all(files: &[&str]) -> AllFiles {
+        AllFiles {
+            files: files.iter().map(|f| f.to_string()).collect(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn find_uses_the_list() {
+        let list = all(&["a.rs", "README.md", "src/chart.rs", "src/z.rs"]);
+        assert_eq!(list.find("src/chart.rs").as_deref(), Some("src/chart.rs"));
+        assert_eq!(list.find("README.md").as_deref(), Some("README.md"));
+        assert_eq!(list.find("src/x.rs"), None);
+        assert_eq!(list.find("src"), None);
+        assert_eq!(all(&[]).find("a.rs"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_ignores_case_on_windows() {
+        let list = all(&["README.md", "src/chart.rs"]);
+        assert_eq!(list.find("SRC/Chart.rs").as_deref(), Some("src/chart.rs"));
+        assert_eq!(list.find("readme.md").as_deref(), Some("README.md"));
     }
 }

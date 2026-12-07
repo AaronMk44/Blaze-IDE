@@ -141,7 +141,7 @@ pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
     });
     view.show_source = tab == 1;
     if view.show_source {
-        return text_view(ui, path, text, spans, font);
+        return text_view(ui, path, text, spans, font, None, None);
     }
     if table.rows() == 0 {
         return note(ui, "This file is empty.");
@@ -347,6 +347,8 @@ mod tests {
             content: Some(std::sync::Arc::new(content)),
             spans: None,
             preview: Default::default(),
+            goto_line: None,
+            mark: None,
         };
 
         let ctx = egui::Context::default();

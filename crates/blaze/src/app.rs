@@ -158,6 +158,11 @@ pub enum Action {
     ToggleDir(PathBuf),
     /// Files panel: show a file in a tab.
     OpenFile(PathBuf),
+    /// Terminal link: show a file in a tab and scroll to the line.
+    OpenFileAt(PathBuf, Option<u32>),
+    /// Ctrl is held over a terminal: get the project's file list if it is missing or old,
+    /// so paths to files can be links.
+    WantFileIndex(String),
     CopyText(String),
     CloseQuickOpen,
     /// Footer button: System → Light → Dark → System.
@@ -691,17 +696,9 @@ impl App {
                     let _ = self.files_worker.tx.send(FilesCmd::List(dir));
                 }
             }
-            Action::OpenFile(path) => {
-                if !self.cfg.ui.right_open {
-                    self.cfg.ui.right_open = true;
-                    self.cfg_dirty = true;
-                }
-                if let Some(pf) = self.active_files()
-                    && let Some(version) = pf.open_file(path.clone())
-                {
-                    let _ = self.files_worker.tx.send(FilesCmd::Load { path, version });
-                }
-            }
+            Action::OpenFile(path) => self.open_file_at(path, None),
+            Action::OpenFileAt(path, line) => self.open_file_at(path, line),
+            Action::WantFileIndex(id) => self.request_file_index(&id),
             Action::CopyText(text) => ctx.copy_text(text),
             Action::CloseQuickOpen => {
                 self.quick_open = None;
@@ -784,16 +781,37 @@ impl App {
             return;
         };
         let id = project.id.clone();
-        let Some(pf) = self.files.get_mut(&id) else {
+        if !self.files.contains_key(&id) {
             return;
-        };
-        if pf.wants_index() {
+        }
+        self.request_file_index(&id);
+        self.quick_open = Some(QuickOpen::new(id));
+    }
+
+    /// Ask the files worker for project `id`'s file list, if it is missing or out of date.
+    fn request_file_index(&mut self, id: &str) {
+        if let Some(pf) = self.files.get_mut(id)
+            && pf.wants_index()
+        {
             let _ = self
                 .files_worker
                 .tx
                 .send(FilesCmd::ListAll(pf.tree.root.clone()));
         }
-        self.quick_open = Some(QuickOpen::new(id));
+    }
+
+    /// Show `path` in a tab of the active project (opening the right panel), and scroll to
+    /// `line` once its text is shown.
+    fn open_file_at(&mut self, path: PathBuf, line: Option<u32>) {
+        if !self.cfg.ui.right_open {
+            self.cfg.ui.right_open = true;
+            self.cfg_dirty = true;
+        }
+        if let Some(pf) = self.active_files()
+            && let Some(version) = pf.open_file_at(path.clone(), line)
+        {
+            let _ = self.files_worker.tx.send(FilesCmd::Load { path, version });
+        }
     }
 
     /// Show the next (or previous) running session, across all projects in sidebar order.

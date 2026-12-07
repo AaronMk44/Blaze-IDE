@@ -27,6 +27,16 @@ pub struct OpenFile {
     pub spans: Option<Arc<Vec<Vec<Span>>>>,
     /// Pictures and info for a file shown as a preview.
     pub preview: PreviewState,
+    /// Line to scroll to once the text is shown (a terminal link with `:line`).
+    pub goto_line: Option<u32>,
+    /// Line marked for a moment after a jump, and since when.
+    pub mark: Option<(u32, Instant)>,
+}
+
+/// The project folder as text for spotting full paths in a terminal: no `\\?\` prefix,
+/// which Blaze's stored folders have on Windows but programs don't print.
+pub fn root_text(root: &Path) -> String {
+    blaze_sessions::paths::normalize(root)
 }
 
 /// What the app should ask the files worker to do after a change on disk.
@@ -74,6 +84,8 @@ impl ProjectFiles {
                     content: None,
                     spans: None,
                     preview: PreviewState::default(),
+                    goto_line: None,
+                    mark: None,
                 },
             );
         }
@@ -82,6 +94,15 @@ impl ProjectFiles {
             self.dock.set_focused_node_and_surface(at.node_path());
         }
         is_new.then_some(1)
+    }
+
+    /// Like [`Self::open_file`], then scroll to `line` once the text is shown.
+    pub fn open_file_at(&mut self, path: PathBuf, line: Option<u32>) -> Option<u64> {
+        let load = self.open_file(path.clone());
+        if let Some(file) = self.open.get_mut(&path) {
+            file.goto_line = line;
+        }
+        load
     }
 
     /// The file in the focused tab.
@@ -430,5 +451,36 @@ mod tests {
         assert_eq!(refresh.list, [PathBuf::from("/p")]);
         assert!(!p.tree.is_expanded(Path::new("/p/src")));
         assert_eq!(p.changes.count_since(SystemTime::UNIX_EPOCH), 0);
+    }
+
+    #[test]
+    fn opening_at_a_line_asks_the_view_to_jump() {
+        let mut p = ProjectFiles::new("/p".into());
+        let path = PathBuf::from("/p/src/chart.rs");
+        assert_eq!(p.open_file_at(path.clone(), Some(42)), Some(1));
+        assert_eq!(p.open[&path].goto_line, Some(42));
+        // Already open: nothing to load, but jump again.
+        assert_eq!(p.open_file_at(path.clone(), Some(7)), None);
+        assert_eq!(p.open[&path].goto_line, Some(7));
+        assert_eq!(tabs(&p), [path]);
+    }
+
+    #[test]
+    fn terminal_paths_open_the_same_tab_as_the_tree() {
+        let root = PathBuf::from("/p");
+        let mut p = ProjectFiles::new(root.clone());
+        let from_tree = root.join("src").join("chart.rs");
+        let from_terminal = from_relative(&root, "src/chart.rs");
+        assert_eq!(from_terminal, from_tree);
+        p.open_file(from_tree);
+        p.open_file_at(from_terminal, Some(3));
+        assert_eq!(tabs(&p).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_text_drops_the_windows_prefix() {
+        let text = root_text(Path::new(r"\\?\D:\My Code\app"));
+        assert!(text.eq_ignore_ascii_case(r"D:\My Code\app"), "{text}");
     }
 }

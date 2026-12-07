@@ -26,6 +26,8 @@ const ROW_HEIGHT: f32 = 24.0;
 const INDENT: f32 = 16.0;
 /// Characters drawn per code line (the rest of a minified line isn't useful to draw).
 const MAX_DRAW_CHARS: usize = 2000;
+/// Seconds a line stays marked after jumping to it.
+const MARK_FADE: f32 = 1.5;
 
 /// Draws the panel. Returns what the visible previews want from the preview helper.
 pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> {
@@ -428,6 +430,10 @@ fn code_view(
     let Some(file) = file else {
         return note(ui, "Loading…");
     };
+    // Only text has lines to go to; previews ignore the line.
+    if !matches!(file.content.as_deref(), None | Some(Content::Text(_))) {
+        file.goto_line = None;
+    }
     if let Some(Content::Preview { kind, size, .. }) = file.content.as_deref() {
         let (kind, size) = (*kind, *size);
         return crate::ui::preview::show(ui, path, file, kind, size, wants, font);
@@ -446,16 +452,42 @@ fn code_view(
         }
         Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
         Some(Content::Preview { .. } | Content::Table { .. }) => {} // drawn above
-        Some(Content::Text(text)) => text_view(ui, path, text, file.spans.as_deref(), font),
+        Some(Content::Text(text)) => {
+            let jump = file.goto_line.take();
+            if let Some(line) = jump {
+                file.mark = Some((line, std::time::Instant::now()));
+            }
+            let mark = file.mark.and_then(|(line, since)| {
+                let left = 1.0 - since.elapsed().as_secs_f32() / MARK_FADE;
+                (left > 0.0).then_some((line, left))
+            });
+            if mark.is_some() {
+                ui.ctx().request_repaint();
+            } else {
+                file.mark = None;
+            }
+            text_view(ui, path, text, file.spans.as_deref(), font, jump, mark);
+        }
     }
 }
 
+/// Scroll offset that shows `line` (1-based) a third of the way down a view `view_h` tall.
+/// A line past the end shows the end; an empty file counts as one line.
+fn jump_offset(line: u32, lines: usize, row_h: f32, view_h: f32) -> f32 {
+    let line = (line as usize).clamp(1, lines.max(1));
+    ((line - 1) as f32 * row_h - view_h / 3.0).max(0.0)
+}
+
+/// A file's text with line numbers. `jump`: scroll to this line now. `mark`: (line, strength
+/// from 1 to 0) to highlight a line that was just jumped to.
 pub(crate) fn text_view(
     ui: &mut Ui,
     path: &Path,
     file: &TextFile,
     spans: Option<&Vec<Vec<Span>>>,
     font: &TermFont,
+    jump: Option<u32>,
+    mark: Option<(u32, f32)>,
 ) {
     let t = colors(ui);
     let mono = mono_font(MONO_SIZE);
@@ -473,27 +505,37 @@ pub(crate) fn text_view(
     };
 
     ui.spacing_mut().item_spacing.y = 0.0;
-    ScrollArea::both()
+    let mut area = ScrollArea::both()
         .id_salt(("code", path))
-        .auto_shrink(false)
-        .show_rows(ui, row_h, file.lines.len(), |ui, range| {
-            let width = (gutter + code_w).max(ui.available_width());
-            ui.set_min_width(width);
-            for i in range {
-                let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-                ui.painter().text(
-                    pos2(rect.left() + gutter - 16.0, rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    (i + 1).to_string(),
-                    mono.clone(),
-                    t.code_gutter,
-                );
-                let line_spans = spans.and_then(|s| s.get(i)).map(Vec::as_slice);
-                let job = line_job(file.line(i), line_spans, &fonts, t);
-                let code = Rect::from_min_max(pos2(rect.left() + gutter, rect.top()), rect.max);
-                code_line(ui, code, job);
+        .auto_shrink(false);
+    if let Some(line) = jump {
+        let y = jump_offset(line, file.lines.len(), row_h, ui.available_height());
+        area = area.scroll_offset(vec2(0.0, y));
+    }
+    area.show_rows(ui, row_h, file.lines.len(), |ui, range| {
+        let width = (gutter + code_w).max(ui.available_width());
+        ui.set_min_width(width);
+        for i in range {
+            let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+            if let Some((line, strength)) = mark
+                && i + 1 == line as usize
+            {
+                let fill = t.accent.gamma_multiply(0.3 * strength);
+                ui.painter().rect_filled(rect, 0.0, fill);
             }
-        });
+            ui.painter().text(
+                pos2(rect.left() + gutter - 16.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                (i + 1).to_string(),
+                mono.clone(),
+                t.code_gutter,
+            );
+            let line_spans = spans.and_then(|s| s.get(i)).map(Vec::as_slice);
+            let job = line_job(file.line(i), line_spans, &fonts, t);
+            let code = Rect::from_min_max(pos2(rect.left() + gutter, rect.top()), rect.max);
+            code_line(ui, code, job);
+        }
+    });
 }
 
 /// One line of code, selectable, at the left of `rect`.
@@ -616,9 +658,58 @@ mod tests {
             (ThemePreference::Light, &LIGHT),
             (ThemePreference::Dark, &DARK),
         ] {
-            let s = shapes(pref, |ui| text_view(ui, &path, &file, Some(&spans), &font));
+            let s = shapes(pref, |ui| {
+                text_view(ui, &path, &file, Some(&spans), &font, None, None)
+            });
             assert!(has_text_color(&s, set.code_gutter), "{pref:?} gutter");
             assert!(has_text_color(&s, set.code_string), "{pref:?} string");
         }
+    }
+
+    #[test]
+    fn jumping_scrolls_to_the_line_and_marks_it() {
+        use crate::testutil::{TempDir, has_fill, shapes};
+        use egui::{Shape, ThemePreference};
+
+        fn has_line(shapes: &[Shape], line: &str) -> bool {
+            shapes.iter().any(|s| match s {
+                Shape::Vec(inner) => has_line(inner, line),
+                Shape::Text(t) => t.galley.text() == line,
+                _ => false,
+            })
+        }
+
+        let dir = TempDir::new("code-jump");
+        let path = dir.path().join("long.txt");
+        let text: String = (1..=300).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        let Content::Text(file) = crate::files::load::load(&path) else {
+            panic!("not text");
+        };
+        let font = install_fonts(&egui::Context::default());
+        let drawn = |jump, mark| {
+            shapes(ThemePreference::Dark, |ui| {
+                text_view(ui, &path, &file, None, &font, jump, mark)
+            })
+        };
+
+        let top = drawn(None, None);
+        assert!(has_line(&top, "line 1") && !has_line(&top, "line 200"));
+        let jumped = drawn(Some(200), Some((200, 1.0)));
+        assert!(has_line(&jumped, "line 200"), "line 200 not in view");
+        assert!(
+            has_fill(&jumped, DARK.accent.gamma_multiply(0.3)),
+            "no mark"
+        );
+    }
+
+    #[test]
+    fn jump_offset_puts_the_line_a_third_down() {
+        assert_eq!(jump_offset(1, 100, 20.0, 300.0), 0.0);
+        assert_eq!(jump_offset(100, 200, 20.0, 300.0), 1880.0);
+        // Past the end: the last line.
+        assert_eq!(jump_offset(500, 200, 20.0, 300.0), 3880.0);
+        assert_eq!(jump_offset(5, 0, 20.0, 300.0), 0.0);
+        assert_eq!(jump_offset(0, 10, 20.0, 300.0), 0.0);
     }
 }
