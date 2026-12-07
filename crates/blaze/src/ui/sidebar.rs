@@ -58,41 +58,80 @@ fn brand(ui: &mut Ui) {
 }
 
 fn totals(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
-    let t = colors(ui);
     Panel::bottom("totals")
         .exact_size(36.0)
         .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let small = |text: String, color| RichText::new(text).size(SMALL_SIZE).color(color);
-                let running = app.total_running();
-                let waiting = app.total_needs_you();
-                if running == 0 {
-                    ui.label(small("Nothing running".to_owned(), t.text_faint));
-                } else {
-                    ui.label(small(format!("{running} running"), t.running));
-                }
-                if waiting > 0 {
-                    ui.label(small(" · ".to_owned(), t.text_faint));
-                    ui.label(small(format!("{waiting} needs you"), t.needs_you));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let choice = app.cfg.ui.theme;
-                    if text_button(ui, theme_label(choice), t.text_faint)
-                        .on_hover_text(theme_tooltip(choice))
-                        .clicked()
-                    {
-                        actions.push(Action::CycleTheme);
-                    }
-                    if let Some(bytes) = app.memory.bytes() {
-                        ui.label(small(" · ".to_owned(), t.text_faint));
-                        ui.label(small(format_memory(bytes), t.text_faint))
-                            .on_hover_text("Memory Blaze itself uses (not counting claude)");
-                    }
-                });
+                let footer = Footer {
+                    running: app.total_running(),
+                    waiting: app.total_needs_you(),
+                    memory: app.memory.bytes(),
+                    theme: app.cfg.ui.theme,
+                };
+                footer_row(ui, &footer, actions);
             });
         });
+}
+
+/// What the footer shows.
+struct Footer {
+    running: usize,
+    waiting: usize,
+    memory: Option<u64>,
+    theme: ThemeChoice,
+}
+
+/// "2 running · 1 needs you" on the left; the memory readout and the theme button on the
+/// right.
+fn footer_row(ui: &mut Ui, footer: &Footer, actions: &mut Vec<Action>) {
+    let t = colors(ui);
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let small = |text: String, color| RichText::new(text).size(SMALL_SIZE).color(color);
+    let (running, waiting) = (footer.running, footer.waiting);
+    if running == 0 {
+        ui.label(small("Nothing running".to_owned(), t.text_faint));
+    } else {
+        ui.label(small(format!("{running} running"), t.running));
+    }
+    if waiting > 0 {
+        ui.label(small(" · ".to_owned(), t.text_faint));
+        ui.label(small(format!("{waiting} needs you"), t.needs_you));
+    }
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // Same size as the rest of the footer, no padding, so it fits a narrow sidebar.
+        let choice = footer.theme;
+        let button = egui::Label::new(small(theme_label(choice).to_owned(), t.text_faint))
+            .selectable(false)
+            .sense(Sense::click());
+        if ui
+            .add(button)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(theme_tooltip(choice))
+            .clicked()
+        {
+            actions.push(Action::CycleTheme);
+        }
+        // The memory readout only when it fits. Spaces at the ends of a label vanish in a
+        // right-to-left row, so the gaps around the dot are real space.
+        if let Some(bytes) = footer.memory {
+            let memory = format_memory(bytes);
+            let width = |text: &str| {
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap(text.to_owned(), ui_font(SMALL_SIZE), t.text_faint);
+                galley.size().x
+            };
+            const GAP: f32 = 6.0;
+            if ui.available_width() >= GAP + width("·") + GAP + width(&memory) + GAP {
+                ui.add_space(GAP);
+                ui.label(small("·".to_owned(), t.text_faint));
+                ui.add_space(GAP);
+                ui.label(small(memory, t.text_faint))
+                    .on_hover_text("Memory Blaze itself uses (not counting claude)");
+            }
+        }
+    });
 }
 
 fn projects(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -482,5 +521,62 @@ mod tests {
             let found = ctx.fonts_mut(|f| f.has_glyphs(&ui_font(SMALL_SIZE), symbol));
             assert!(found, "{symbol}");
         }
+    }
+
+    /// The footer's texts (ink bounds) drawn in a `width`-wide row, left to right.
+    fn footer_texts(footer: &Footer, width: f32) -> Vec<(String, egui::Rect)> {
+        let area = egui::Rect::from_min_size(egui::pos2(16.0, 0.0), vec2(width, 36.0));
+        let shapes = crate::testutil::shapes(egui::ThemePreference::Light, |ui| {
+            let layout = Layout::left_to_right(Align::Center);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(layout), |ui| {
+                footer_row(ui, footer, &mut Vec::new());
+            });
+        });
+        let mut texts: Vec<(String, egui::Rect)> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        texts.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        for (text, rect) in &texts {
+            assert!(
+                rect.left() >= area.left() - 0.5 && rect.right() <= area.right() + 0.5,
+                "{text:?} at {rect:?} is outside {area:?}"
+            );
+        }
+        for pair in texts.windows(2) {
+            let ((a, ra), (b, rb)) = (&pair[0], &pair[1]);
+            assert!(
+                rb.left() - ra.right() >= 2.0,
+                "{a:?} and {b:?} touch: {ra:?} {rb:?}"
+            );
+        }
+        texts
+    }
+
+    #[test]
+    fn the_footer_fits_a_narrow_sidebar() {
+        const MB: u64 = 1024 * 1024;
+        // The narrowest sidebar (240) less its margins, with everything busy.
+        let busy = Footer {
+            running: 12,
+            waiting: 3,
+            memory: Some(1023 * MB),
+            theme: ThemeChoice::System,
+        };
+        footer_texts(&busy, 208.0);
+        // The default width (300) has room for the memory readout.
+        let idle = Footer {
+            running: 0,
+            waiting: 0,
+            memory: Some(1023 * MB),
+            theme: ThemeChoice::System,
+        };
+        let texts = footer_texts(&idle, 268.0);
+        assert!(texts.iter().any(|(t, _)| t == "1023 MB"), "{texts:?}");
     }
 }

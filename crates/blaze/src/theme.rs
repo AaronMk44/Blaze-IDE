@@ -72,6 +72,33 @@ pub fn install_fonts(ctx: &egui::Context) -> TermFont {
     term
 }
 
+/// Keeps the Windows title bar on the chosen theme. winit only repaints the title bar when
+/// asked; it doesn't remember the choice. So whenever Windows broadcasts a settings change,
+/// winit puts Windows' own theme back. Send the choice again when Windows' theme changes or
+/// the window gets focus back.
+#[derive(Default)]
+pub struct TitleBar {
+    system: Option<Theme>,
+    focused: bool,
+}
+
+impl TitleBar {
+    /// The title-bar theme to send this frame, if any.
+    pub fn update(
+        &mut self,
+        choice: crate::config::ThemeChoice,
+        system: Option<Theme>,
+        focused: bool,
+    ) -> Option<egui::SystemTheme> {
+        let changed = system != self.system;
+        let refocused = focused && !self.focused;
+        self.system = system;
+        self.focused = focused;
+        let follows_windows = choice == crate::config::ThemeChoice::System;
+        (!follows_windows && (changed || refocused)).then(|| choice.title_bar())
+    }
+}
+
 /// Build egui's style for both themes from Blaze's two color sets, then pick the theme
 /// (System follows the OS).
 pub fn apply_style(ctx: &egui::Context, preference: egui::ThemePreference) {
@@ -434,5 +461,38 @@ mod tests {
             assert_eq!(v.widgets.noninteractive.fg_stroke.color, set.text_secondary);
             assert_eq!(v.widgets.inactive.fg_stroke.color, set.text);
         }
+    }
+
+    #[test]
+    fn the_title_bar_is_sent_again_when_windows_changes_or_focus_returns() {
+        use crate::config::ThemeChoice;
+        use egui::{SystemTheme, Theme as T};
+
+        let light = ThemeChoice::Light;
+        let mut bar = TitleBar::default();
+        bar.update(light, Some(T::Dark), true); // first frame
+        assert_eq!(
+            bar.update(light, Some(T::Dark), true),
+            None,
+            "nothing changed"
+        );
+        assert_eq!(
+            bar.update(light, Some(T::Light), true),
+            Some(SystemTheme::Light),
+            "Windows switched theme"
+        );
+        assert_eq!(bar.update(light, Some(T::Light), false), None, "lost focus");
+        assert_eq!(
+            bar.update(light, Some(T::Light), true),
+            Some(SystemTheme::Light),
+            "focus came back"
+        );
+
+        // On System the title bar already follows Windows.
+        let mut bar = TitleBar::default();
+        bar.update(ThemeChoice::System, Some(T::Dark), true);
+        assert_eq!(bar.update(ThemeChoice::System, Some(T::Light), true), None);
+        assert_eq!(bar.update(ThemeChoice::System, Some(T::Light), false), None);
+        assert_eq!(bar.update(ThemeChoice::System, Some(T::Light), true), None);
     }
 }

@@ -197,6 +197,8 @@ pub struct App {
     /// Runs the helper process that decodes previews.
     preview: PreviewWorker,
     picker: FolderPicker,
+    /// Sends the title-bar theme again when winit drops it.
+    title_bar: theme::TitleBar,
 }
 
 impl App {
@@ -249,6 +251,7 @@ impl App {
             files_worker: files_worker::spawn(ctx.clone()),
             preview,
             picker: FolderPicker::default(),
+            title_bar: theme::TitleBar::default(),
         };
         app.track();
         app
@@ -948,6 +951,10 @@ impl eframe::App for App {
         self.tick_stoppers(&ctx);
         self.tick_needs_you(&ctx);
         self.handle_shortcuts(&ctx);
+        let (system, focused) = (ctx.system_theme(), ctx.input(|i| i.focused));
+        if let Some(theme) = self.title_bar.update(self.cfg.ui.theme, system, focused) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
+        }
 
         let mut actions = Vec::new();
         ui::sidebar::show(self, ui, &mut actions);
