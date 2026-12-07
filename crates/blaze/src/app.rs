@@ -9,12 +9,16 @@ use std::time::{Duration, Instant, SystemTime};
 use blaze_sessions::{HistoryFolder, SessionMeta};
 use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
-use crate::config::{self, Config, Project};
+use crate::config::{self, Config, Mode, Project, Server};
 use crate::files::project::ProjectFiles;
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
 use crate::project_info;
 use crate::shortcuts::{self, Shortcut};
+use crate::ssh::command::{Helper, ssh_options, ssh_program};
+use crate::ssh::form::{ServerForm, SnippetForm};
+use crate::ssh::token::Token;
+use crate::ssh::{run_bytes, secret};
 use crate::status;
 use crate::stopper::{StopAction, Stopper};
 use crate::ui::quick_open::QuickOpen;
@@ -68,6 +72,20 @@ impl Live {
 
     pub fn needs_you(&self) -> bool {
         self.watch.waiting
+    }
+}
+
+/// An ssh session Blaze started for a server, running or ended.
+pub struct SshLive {
+    pub server: String,
+    pub term: Terminal,
+    /// Lets the askpass helper give the saved password once on this connection.
+    _token: Option<Token>,
+}
+
+impl SshLive {
+    pub fn running(&self) -> bool {
+        self.term.is_running()
     }
 }
 
@@ -169,6 +187,24 @@ pub enum Action {
     CloseQuickOpen,
     /// Footer button: System → Light → Dark → System.
     CycleTheme,
+    /// The Code | SSH switch.
+    SetMode(Mode),
+    /// Click on a server: show it, connecting if it has no session yet.
+    SelectServer(String),
+    /// Show a server and connect it unless it is connected.
+    ConnectServer(String),
+    DisconnectServer(String),
+    /// The server form: none to add, else the server to edit.
+    OpenServerForm(Option<String>),
+    SaveServer,
+    CloseServerForm,
+    RemoveServer(String),
+    /// The snippet form: none to add, else the snippet to edit.
+    OpenSnippetForm(Option<String>),
+    SaveSnippet,
+    CloseSnippetForm,
+    RemoveSnippet(String),
+    RunSnippet(String),
 }
 
 pub struct App {
@@ -193,6 +229,10 @@ pub struct App {
     pub files: HashMap<String, ProjectFiles>,
     /// The Ctrl+P file finder, when open.
     pub quick_open: Option<QuickOpen>,
+    /// SSH sessions, at most one per server.
+    pub ssh: Vec<SshLive>,
+    pub server_form: Option<ServerForm>,
+    pub snippet_form: Option<SnippetForm>,
     /// Project folders the files worker watches now.
     watching: Vec<PathBuf>,
     /// The "needs you" count in the window title.
@@ -250,6 +290,9 @@ impl App {
             focus_terminal: false,
             files: HashMap::new(),
             quick_open: None,
+            ssh: Vec::new(),
+            server_form: None,
+            snippet_form: None,
             watching: Vec::new(),
             titled_waiting: 0,
             memory: MemoryMeter::spawn(ctx.clone(), preview.helper_pid()),
@@ -299,6 +342,28 @@ impl App {
             .iter()
             .filter(|l| l.project == project_id && l.running())
             .count()
+    }
+
+    pub fn ssh_index(&self, server: &str) -> Option<usize> {
+        self.ssh.iter().position(|s| s.server == server)
+    }
+
+    pub fn ssh_running(&self, server: &str) -> bool {
+        self.ssh_index(server)
+            .is_some_and(|i| self.ssh[i].running())
+    }
+
+    pub fn ssh_connected_count(&self) -> usize {
+        self.ssh.iter().filter(|s| s.running()).count()
+    }
+
+    /// The server shown in SSH mode, if it still exists.
+    pub fn active_server(&self) -> Option<&Server> {
+        self.cfg
+            .ui
+            .active_server
+            .as_deref()
+            .and_then(|id| self.cfg.server(id))
     }
 
     pub fn total_running(&self) -> usize {
@@ -713,6 +778,216 @@ impl App {
                 self.quick_open = None;
                 self.focus_terminal = true;
             }
+            Action::SetMode(mode) => {
+                if self.cfg.set_mode(mode) {
+                    self.cfg_dirty = true;
+                }
+                self.quick_open = None;
+                self.focus_terminal = true;
+            }
+            Action::SelectServer(id) => {
+                self.select_server(&id);
+                if self.ssh_index(&id).is_none() {
+                    self.connect(ctx, &id);
+                }
+            }
+            Action::ConnectServer(id) => {
+                self.select_server(&id);
+                if !self.ssh_running(&id) {
+                    self.connect(ctx, &id);
+                }
+            }
+            Action::DisconnectServer(id) => {
+                if let Some(i) = self.ssh_index(&id) {
+                    self.ssh[i].term.shutdown();
+                }
+            }
+            Action::OpenServerForm(id) => {
+                self.server_form = match id {
+                    None => Some(ServerForm::new()),
+                    Some(id) => self
+                        .cfg
+                        .server(&id)
+                        .map(|s| ServerForm::edit(s, secret::exists(&secret::target(&s.id)))),
+                };
+            }
+            Action::SaveServer => self.save_server(),
+            Action::CloseServerForm => {
+                self.server_form = None;
+                self.focus_terminal = true;
+            }
+            Action::RemoveServer(id) => self.remove_server(&id),
+            Action::OpenSnippetForm(id) => {
+                self.snippet_form = match id {
+                    None => Some(SnippetForm::new(None)),
+                    Some(id) => self.cfg.snippet(&id).map(SnippetForm::edit),
+                };
+            }
+            Action::SaveSnippet => self.save_snippet(),
+            Action::CloseSnippetForm => {
+                self.snippet_form = None;
+                self.focus_terminal = true;
+            }
+            Action::RemoveSnippet(id) => {
+                self.cfg.remove_snippet(&id);
+                self.cfg_dirty = true;
+            }
+            Action::RunSnippet(id) => self.run_snippet(&id),
+        }
+    }
+
+    // ----- SSH mode -----
+
+    fn select_server(&mut self, id: &str) {
+        if self.cfg.server(id).is_some() && self.cfg.ui.active_server.as_deref() != Some(id) {
+            self.cfg.ui.active_server = Some(id.to_owned());
+            self.cfg_dirty = true;
+        }
+        self.focus_terminal = true;
+    }
+
+    /// Start ssh for a server, replacing its ended session if there is one.
+    fn connect(&mut self, ctx: &egui::Context, server_id: &str) {
+        let Some(server) = self.cfg.server(server_id).cloned() else {
+            return;
+        };
+        // With a saved password, ssh asks Blaze (once per connection) instead of the
+        // terminal. If that can't be set up, ssh simply asks in the terminal.
+        let mut token = None;
+        let mut helper = None;
+        if secret::exists(&secret::target(&server.id)) {
+            match (Token::create(), std::env::current_exe()) {
+                (Ok(t), Ok(exe)) => {
+                    helper = Some(Helper {
+                        exe,
+                        server_id: server.id.clone(),
+                        token: t.name().to_owned(),
+                    });
+                    token = Some(t);
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    log::warn!("ssh will ask for the password in the terminal: {e}");
+                }
+            }
+        }
+        let options = ssh_options(ssh_program(), &server, helper.as_ref());
+        match Terminal::spawn(ctx, options) {
+            Ok(term) => {
+                self.ssh.retain(|s| s.server != server.id);
+                self.ssh.push(SshLive {
+                    server: server.id.clone(),
+                    term,
+                    _token: token,
+                });
+                self.focus_terminal = true;
+            }
+            Err(e) => self.notice = Some(format!("Couldn't start ssh: {e}")),
+        }
+    }
+
+    fn save_server(&mut self) {
+        let Some(form) = self.server_form.as_mut() else {
+            return;
+        };
+        let fields = match form.check() {
+            Ok(fields) => fields,
+            Err(message) => {
+                form.error = Some(message);
+                return;
+            }
+        };
+        let Some(form) = self.server_form.take() else {
+            return;
+        };
+        let (name, user) = (fields.name.clone(), fields.user.clone());
+        let id = match form.editing {
+            Some(id) if self.cfg.server(&id).is_some() => {
+                self.cfg.update_server(&id, fields);
+                id
+            }
+            _ => {
+                let id = self.cfg.add_server(fields);
+                self.cfg.ui.active_server = Some(id.clone());
+                id
+            }
+        };
+        self.cfg_dirty = true;
+        let target = secret::target(&id);
+        if !form.password.is_empty() {
+            if let Err(e) = secret::save(&target, &user, &form.password) {
+                self.notice = Some(format!(
+                    "Saved {name}, but couldn't save its password in Windows Credential Manager: {e}"
+                ));
+            }
+        } else if form.clear_saved
+            && let Err(e) = secret::delete(&target)
+        {
+            self.notice = Some(format!("Couldn't remove the saved password: {e}"));
+        }
+        self.focus_terminal = true;
+    }
+
+    fn remove_server(&mut self, id: &str) {
+        if let Some(i) = self.ssh_index(id) {
+            let mut live = self.ssh.remove(i);
+            live.term.shutdown();
+        }
+        if let Err(e) = secret::delete(&secret::target(id)) {
+            self.notice = Some(format!("Couldn't remove the saved password: {e}"));
+        }
+        self.cfg.remove_server(id);
+        self.cfg_dirty = true;
+        if self.server_form.as_ref().and_then(|f| f.editing.as_deref()) == Some(id) {
+            self.server_form = None;
+        }
+        if self
+            .snippet_form
+            .as_ref()
+            .is_some_and(|f| f.server.as_deref() == Some(id))
+        {
+            self.snippet_form = None;
+        }
+    }
+
+    fn save_snippet(&mut self) {
+        let Some(form) = self.snippet_form.as_mut() else {
+            return;
+        };
+        let fields = match form.check() {
+            Ok(fields) => fields,
+            Err(message) => {
+                form.error = Some(message);
+                return;
+            }
+        };
+        match self.snippet_form.take().and_then(|f| f.editing) {
+            Some(id) if self.cfg.snippet(&id).is_some() => self.cfg.update_snippet(&id, fields),
+            _ => {
+                self.cfg.add_snippet(fields);
+            }
+        }
+        self.cfg_dirty = true;
+        self.focus_terminal = true;
+    }
+
+    /// Type a snippet into the shown server's session, if it is connected and the snippet
+    /// is for every server or for this one.
+    fn run_snippet(&mut self, id: &str) {
+        let Some(server) = self.cfg.ui.active_server.clone() else {
+            return;
+        };
+        let Some(snippet) = self.cfg.snippet(id) else {
+            return;
+        };
+        if snippet.server.as_deref().is_some_and(|s| s != server) {
+            return;
+        }
+        let bytes = run_bytes(&snippet.command);
+        if let Some(i) = self.ssh_index(&server)
+            && self.ssh[i].running()
+        {
+            self.ssh[i].term.write(bytes);
+            self.focus_terminal = true;
         }
     }
 
@@ -740,10 +1015,23 @@ impl App {
     // ----- Keyboard shortcuts -----
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.add.is_some() || self.renaming.is_some() {
+        if self.add.is_some()
+            || self.renaming.is_some()
+            || self.server_form.is_some()
+            || self.snippet_form.is_some()
+        {
             return;
         }
         for shortcut in shortcuts::take(ctx, self.terminal_has_keys(ctx)) {
+            // SSH mode shows no projects, Claude sessions or code tabs: only the right
+            // panel's toggle applies there.
+            if self.cfg.ui.mode == Mode::Ssh {
+                if shortcut == Shortcut::ToggleFiles {
+                    self.cfg.ui.right_open = !self.cfg.ui.right_open;
+                    self.cfg_dirty = true;
+                }
+                continue;
+            }
             if shortcut != Shortcut::QuickOpen {
                 self.quick_open = None;
             }
@@ -775,10 +1063,18 @@ impl App {
 
     /// The terminal on screen has the keyboard.
     fn terminal_has_keys(&self, ctx: &egui::Context) -> bool {
-        let Some(i) = self.shown_session().and_then(|id| self.live_index(id)) else {
-            return false;
+        let term = if self.cfg.ui.mode == Mode::Ssh {
+            let Some(i) = self.active_server().and_then(|s| self.ssh_index(&s.id)) else {
+                return false;
+            };
+            &self.ssh[i].term
+        } else {
+            let Some(i) = self.shown_session().and_then(|id| self.live_index(id)) else {
+                return false;
+            };
+            &self.live[i].term
         };
-        ctx.memory(|m| m.has_focus(TerminalView::id(&self.live[i].term)))
+        ctx.memory(|m| m.has_focus(TerminalView::id(term)))
     }
 
     fn toggle_quick_open(&mut self) {
@@ -1012,6 +1308,9 @@ impl eframe::App for App {
         self.writer.finish();
         self.preview.end_helper();
         for live in &mut self.live {
+            live.term.shutdown();
+        }
+        for live in &mut self.ssh {
             live.term.shutdown();
         }
         // The sessions end with their terminals. Anything else they started (a browser
