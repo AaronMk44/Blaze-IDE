@@ -49,8 +49,24 @@ try {
     }
     Write-Host "Building Blaze $version"
 
-    Invoke-Step 'cargo build' { cargo build --release -p blaze }
-    Invoke-Step 'Inno Setup' { & $iscc /Qp "/DAppVersion=$version" 'installer\blaze.iss' }
+    # Cargo reports where it wrote blaze.exe. CARGO_TARGET_DIR or a build target can put it
+    # outside target\release, and packaging an older exe left there must never happen.
+    $messages = Invoke-Step 'cargo build' {
+        cargo build --release -p blaze --message-format=json-render-diagnostics
+    }
+    $exe = $messages |
+        Where-Object { $_ -like '*"reason":"compiler-artifact"*' -and $_ -like '*"executable":"*' } |
+        ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object { $_.target.name -eq 'blaze' } |
+        Select-Object -Last 1 -ExpandProperty executable
+    if (-not $exe) {
+        throw 'cargo build did not say where it wrote blaze.exe'
+    }
+    Write-Host "Packaging $exe"
+
+    Invoke-Step 'Inno Setup' {
+        & $iscc /Qp "/DAppVersion=$version" "/DBlazeExe=$exe" 'installer\blaze.iss'
+    }
 
     $setup = Join-Path $PSScriptRoot "dist\blaze-setup-$version.exe"
     if (-not (Test-Path -LiteralPath $setup)) {

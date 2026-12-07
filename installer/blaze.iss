@@ -1,11 +1,15 @@
 ; Inno Setup 6 script for Blaze's Windows setup file. Build it with build.cmd in the repo
-; root, which passes the version from Cargo.toml as /DAppVersion=...
+; root, which passes the version from Cargo.toml as /DAppVersion=... and the blaze.exe
+; cargo just built as /DBlazeExe=...
 ;
 ; Per-user install: no admin prompt, files go to %LOCALAPPDATA%\Programs\Blaze, one Start
 ; menu entry. Uninstall leaves %APPDATA%\blaze\config.toml alone.
 
 #ifndef AppVersion
   #error Pass the version: ISCC /DAppVersion=x.y.z blaze.iss (build.cmd does this)
+#endif
+#ifndef BlazeExe
+  #error Pass the exe to package: ISCC /DBlazeExe=path\to\blaze.exe (build.cmd does this)
 #endif
 
 [Setup]
@@ -34,7 +38,7 @@ Compression=lzma2
 SolidCompression=yes
 
 [Files]
-Source: "..\target\release\blaze.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BlazeExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Blaze"; Filename: "{app}\blaze.exe"

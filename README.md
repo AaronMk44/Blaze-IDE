@@ -70,6 +70,11 @@ The CI and Release workflows only run when started by hand (Actions tab → Run 
 never on push. Run Release on a tag like `v0.1.0` to build all four and attach them to a
 GitHub release.
 
+Settings live in `config.toml` in your config folder (`%APPDATA%\blaze\` on Windows,
+`~/.config/blaze/` on Linux, `~/Library/Application Support/blaze/` on macOS). Set `BLAZE_CONFIG`
+to use another file. If `claude` isn't on your PATH, set `claude_path = "..."` in that file.
+Blaze writes only this file. It reads `~/.claude/projects` but never writes there.
+
 ## Install on Windows
 
 Needs Rust and [Inno Setup 6](https://jrsoftware.org/isinfo.php). In the repo folder run
@@ -86,12 +91,7 @@ It builds the release `blaze.exe` and then the setup file `dist\blaze-setup-<ver
   adds Blaze to the Start menu.
 - Close Blaze before you update or uninstall. If it is open, setup asks you to close it; it
   never closes Blaze itself, since that would end your running Claude sessions.
-- Uninstall from Windows' Installed apps. Your settings (`config.toml`, below) stay.
-
-Settings live in `config.toml` in your config folder (`%APPDATA%\blaze\` on Windows,
-`~/.config/blaze/` on Linux, `~/Library/Application Support/blaze/` on macOS). Set `BLAZE_CONFIG`
-to use another file. If `claude` isn't on your PATH, set `claude_path = "..."` in that file.
-Blaze writes only this file. It reads `~/.claude/projects` but never writes there.
+- Uninstall from Windows' Installed apps. Your settings (`config.toml`, above) stay.
 
 ## Try the terminal widget
 
