@@ -3,24 +3,35 @@
 A lightweight, native desktop workspace for developing with Claude Code (Rust + egui, no webview).
 Full spec: [`docs/BLAZE_SPEC.md`](docs/BLAZE_SPEC.md).
 
-## Layout
+![Blaze in dark mode. A session is waiting on a permission prompt, so it shows "needs you".](docs/screenshots/blaze-dark.png)
 
-```
-Cargo.toml              workspace
-crates/
-  blaze-term/           egui terminal widget on alacritty_terminal + its PTY   (Milestone 1)
-  blaze-sessions/       discover + parse Claude Code sessions (read-only)      (Milestone 2)
-  blaze/                the app                                                (Milestone 3)
-assets/fonts/           bundled fonts (OFL), see assets/fonts/README.md
-docs/                   spec
-```
+## Why Blaze
 
-## Run the app
+When Claude Code writes the code, you spend your day in a terminal: starting sessions,
+answering Claude's questions and checking what it changed. A full editor like VS Code is a lot
+of program for that. Blaze is built for just this way of working.
 
-```sh
-cargo run -p blaze             # or: cargo run -p blaze --release
-cargo test -p blaze            # config, launch args, session rows, workers
-```
+- **Lighter than VS Code.** Blaze is a native Rust app: no webview, no Electron. In the
+  screenshots it uses about 50 MB with nothing running and about 60 MB with a session open.
+  It only redraws when something changes, so it sits idle when you aren't using it.
+- **All your sessions in one place.** Every Claude session for every project is in one list,
+  with running ones first. Resume, fork or start a session in one click. No hunting for
+  session IDs.
+- **Know when Claude needs you.** When a session stops on a permission prompt or a question,
+  it gets a **needs you** badge. The window title counts them, and the taskbar flashes if you
+  are looking at something else.
+- **Review, don't edit.** Claude does the editing. Blaze shows the project's files, marks what
+  changed, and previews images, PDFs, CSV, Word and PowerPoint files. The viewer is
+  read-only on purpose.
+
+## What you get
+
+| Light theme, a session at work | Previews: a CSV file as a table |
+| --- | --- |
+| ![Blaze in light mode, with a session running and a code tab open](docs/screenshots/blaze-light.png) | ![Blaze showing a CSV file as a table](docs/screenshots/blaze-csv-preview.png) |
+
+The screenshots use made-up demo projects. The terminal in them runs a stand-in script that
+prints a made-up conversation, not Claude Code itself.
 
 - Left: your projects, then the sessions of the selected project (running ones first).
 - Center: the selected session's terminal. `+ New` starts `claude`; click an old session to resume it.
@@ -92,6 +103,24 @@ It builds the release `blaze.exe` and then the setup file `dist\blaze-setup-<ver
 - Close Blaze before you update or uninstall. If it is open, setup asks you to close it; it
   never closes Blaze itself, since that would end your running Claude sessions.
 - Uninstall from Windows' Installed apps. Your settings (`config.toml`, above) stay.
+
+## Build from source
+
+```sh
+cargo run -p blaze             # or: cargo run -p blaze --release
+cargo test -p blaze            # config, launch args, session rows, workers
+```
+
+```
+Cargo.toml              workspace
+crates/
+  blaze-term/           egui terminal widget on alacritty_terminal + its PTY   (Milestone 1)
+  blaze-sessions/       discover + parse Claude Code sessions (read-only)      (Milestone 2)
+  blaze/                the app                                                (Milestone 3)
+assets/                 bundled fonts (OFL, see assets/fonts/README.md) and the app icon
+docs/                   spec, screenshots
+installer/              Inno Setup script for the Windows setup file
+```
 
 ## Try the terminal widget
 
