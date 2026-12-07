@@ -4,12 +4,12 @@
 use std::time::SystemTime;
 
 use egui::{
-    Align, Button, CentralPanel, Frame, Key, Layout, Margin, Panel, RichText, ScrollArea, Sense,
-    Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+    Align, Align2, Button, CentralPanel, CursorIcon, Frame, Key, Layout, Margin, Panel, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
 
 use crate::app::{Action, App};
-use crate::config::{Project, ThemeChoice};
+use crate::config::{Mode, Project, ThemeChoice};
 use crate::memory::format_memory;
 use crate::model::{LiveRef, Row, When, session_rows};
 use crate::project_info::display_path;
@@ -26,8 +26,13 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .frame(Frame::new().fill(t.bg_panel))
         .show(ui, |ui| {
             brand(ui);
+            mode_switch(app, ui, actions);
             totals(app, ui, actions);
             CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+                if app.cfg.ui.mode == Mode::Ssh {
+                    crate::ui::servers::list(app, ui, actions);
+                    return;
+                }
                 projects(app, ui, actions);
                 ui.add_space(10.0);
                 divider(ui);
@@ -57,15 +62,86 @@ fn brand(ui: &mut Ui) {
         });
 }
 
+/// The Code | SSH switch under the brand.
+fn mode_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let t = colors(ui);
+    let shown = app.cfg.ui.mode;
+    Panel::top("mode")
+        .exact_size(40.0)
+        .frame(Frame::new().inner_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 0,
+            bottom: 8,
+        }))
+        .show(ui, |ui| {
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+            let painter = ui.painter().clone();
+            painter.rect(
+                rect,
+                RADIUS,
+                t.bg_input,
+                Stroke::new(1.0, t.border),
+                StrokeKind::Inside,
+            );
+            let half = rect.width() / 2.0;
+            for (i, (label, mode)) in [("Code", Mode::Code), ("SSH", Mode::Ssh)]
+                .into_iter()
+                .enumerate()
+            {
+                let part = Rect::from_min_size(
+                    pos2(rect.left() + half * i as f32, rect.top()),
+                    vec2(half, rect.height()),
+                )
+                .shrink(3.0);
+                let response =
+                    ui.interact(part, ui.scope_id().with(("mode", label)), Sense::click());
+                let selected = mode == shown;
+                if selected {
+                    painter.rect_filled(part, RADIUS - 2, t.bg_selected);
+                } else if response.hovered() {
+                    painter.rect_filled(part, RADIUS - 2, t.bg_hover);
+                }
+                let (font, color) = if selected {
+                    (strong_font(UI_SIZE), t.accent)
+                } else {
+                    (ui_font(UI_SIZE), t.text_muted)
+                };
+                painter.text(part.center(), Align2::CENTER_CENTER, label, font, color);
+                if response.clicked() && !selected {
+                    actions.push(Action::SetMode(mode));
+                }
+                response.on_hover_cursor(CursorIcon::PointingHand);
+            }
+        });
+}
+
+/// The footer's count: Claude sessions on the Code side, connected servers on the SSH side.
+fn running_text(mode: Mode, count: usize) -> String {
+    match (mode, count) {
+        (Mode::Code, 0) => "Nothing running".to_owned(),
+        (Mode::Code, n) => format!("{n} running"),
+        (Mode::Ssh, 0) => "Nothing connected".to_owned(),
+        (Mode::Ssh, n) => format!("{n} connected"),
+    }
+}
+
 fn totals(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     Panel::bottom("totals")
         .exact_size(36.0)
         .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
+                let ssh = app.cfg.ui.mode == Mode::Ssh;
                 let footer = Footer {
-                    running: app.total_running(),
-                    waiting: app.total_needs_you(),
+                    mode: app.cfg.ui.mode,
+                    running: if ssh {
+                        app.ssh_connected_count()
+                    } else {
+                        app.total_running()
+                    },
+                    waiting: if ssh { 0 } else { app.total_needs_you() },
                     memory: app.memory.bytes(),
                     theme: app.cfg.ui.theme,
                 };
@@ -76,6 +152,7 @@ fn totals(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
 
 /// What the footer shows.
 struct Footer {
+    mode: Mode,
     running: usize,
     waiting: usize,
     memory: Option<u64>,
@@ -89,11 +166,12 @@ fn footer_row(ui: &mut Ui, footer: &Footer, actions: &mut Vec<Action>) {
     ui.spacing_mut().item_spacing.x = 0.0;
     let small = |text: String, color| RichText::new(text).size(SMALL_SIZE).color(color);
     let (running, waiting) = (footer.running, footer.waiting);
-    if running == 0 {
-        ui.label(small("Nothing running".to_owned(), t.text_faint));
+    let color = if running == 0 {
+        t.text_faint
     } else {
-        ui.label(small(format!("{running} running"), t.running));
-    }
+        t.running
+    };
+    ui.label(small(running_text(footer.mode, running), color));
     if waiting > 0 {
         ui.label(small(" · ".to_owned(), t.text_faint));
         ui.label(small(format!("{waiting} needs you"), t.needs_you));
@@ -491,6 +569,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn footer_counts_what_is_shown() {
+        assert_eq!(running_text(Mode::Code, 0), "Nothing running");
+        assert_eq!(running_text(Mode::Code, 2), "2 running");
+        assert_eq!(running_text(Mode::Ssh, 0), "Nothing connected");
+        assert_eq!(running_text(Mode::Ssh, 1), "1 connected");
+    }
+
+    #[test]
     fn the_theme_button_cycles_system_light_dark() {
         let order: Vec<_> = std::iter::successors(Some(ThemeChoice::System), |t| Some(t.next()))
             .take(4)
@@ -563,6 +649,7 @@ mod tests {
         const MB: u64 = 1024 * 1024;
         // The narrowest sidebar (240) less its margins, with everything busy.
         let busy = Footer {
+            mode: Mode::Code,
             running: 12,
             waiting: 3,
             memory: Some(1023 * MB),
@@ -571,6 +658,7 @@ mod tests {
         footer_texts(&busy, 208.0);
         // The default width (300) has room for the memory readout.
         let idle = Footer {
+            mode: Mode::Code,
             running: 0,
             waiting: 0,
             memory: Some(1023 * MB),
@@ -578,5 +666,15 @@ mod tests {
         };
         let texts = footer_texts(&idle, 268.0);
         assert!(texts.iter().any(|(t, _)| t == "1023 MB"), "{texts:?}");
+        // The SSH side's count fits too.
+        let ssh = Footer {
+            mode: Mode::Ssh,
+            running: 12,
+            waiting: 0,
+            memory: Some(1023 * MB),
+            theme: ThemeChoice::System,
+        };
+        let texts = footer_texts(&ssh, 208.0);
+        assert!(texts.iter().any(|(t, _)| t == "12 connected"), "{texts:?}");
     }
 }

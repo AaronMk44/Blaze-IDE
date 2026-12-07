@@ -1283,7 +1283,12 @@ impl eframe::App for App {
         ui::sidebar::show(self, ui, &mut actions);
         let wants = ui::files_panel::show(self, ui, &mut actions);
         self.preview.want(wants);
-        ui::session_view::show(self, ui, &mut actions);
+        if self.cfg.ui.mode == Mode::Ssh {
+            ui::ssh_view::show(self, ui, &mut actions);
+        } else {
+            ui::session_view::show(self, ui, &mut actions);
+        }
+        ui::server_form::show(self, &ctx, &mut actions);
         if self.add.is_some() {
             ui::add_project::show(self, &ctx, &mut actions);
         }

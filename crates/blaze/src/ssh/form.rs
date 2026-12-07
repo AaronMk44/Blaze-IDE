@@ -20,6 +20,8 @@ pub struct ServerForm {
     /// Remove the saved password on save.
     pub clear_saved: bool,
     pub error: Option<String>,
+    /// Put the keyboard in the Name field on the next frame.
+    pub focus_name: bool,
 }
 
 impl ServerForm {
@@ -34,6 +36,7 @@ impl ServerForm {
             has_saved: false,
             clear_saved: false,
             error: None,
+            focus_name: true,
         }
     }
 

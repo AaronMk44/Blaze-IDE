@@ -40,7 +40,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
 }
 
-fn notice_bar(ui: &mut Ui, text: &str, actions: &mut Vec<Action>) {
+pub(crate) fn notice_bar(ui: &mut Ui, text: &str, actions: &mut Vec<Action>) {
     let t = colors(ui);
     Panel::top("notice")
         .frame(
@@ -369,7 +369,7 @@ fn welcome(ui: &mut Ui, actions: &mut Vec<Action>) {
 }
 
 /// Content centered in the available space, about a third of the way down.
-fn centered(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn centered(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.33 - 60.0).max(24.0));
         ui.set_max_width(460.0);
@@ -378,7 +378,7 @@ fn centered(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 /// The terminal's dark frame: always the dark style, whatever the window's theme.
-fn terminal_frame_ui(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn terminal_frame_ui(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
         use_dark(ui);
         let t = colors(ui);
