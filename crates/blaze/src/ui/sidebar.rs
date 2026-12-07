@@ -4,8 +4,8 @@
 use std::time::SystemTime;
 
 use egui::{
-    Align, Align2, Button, CentralPanel, CursorIcon, Frame, Key, Layout, Margin, Panel, Rect,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+    Align, Button, CentralPanel, Color32, CursorIcon, Frame, Key, Layout, Margin, Painter, Panel,
+    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
 
 use crate::app::{Action, App};
@@ -64,7 +64,6 @@ fn brand(ui: &mut Ui) {
 
 /// The Code | SSH switch under the brand.
 fn mode_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
-    let t = colors(ui);
     let shown = app.cfg.ui.mode;
     Panel::top("mode")
         .exact_size(40.0)
@@ -74,47 +73,87 @@ fn mode_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
             top: 0,
             bottom: 8,
         }))
-        .show(ui, |ui| {
-            let (rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-            let painter = ui.painter().clone();
-            painter.rect(
-                rect,
-                RADIUS,
-                t.bg_input,
-                Stroke::new(1.0, t.border),
-                StrokeKind::Inside,
-            );
-            let half = rect.width() / 2.0;
-            for (i, (label, mode)) in [("Code", Mode::Code), ("SSH", Mode::Ssh)]
-                .into_iter()
-                .enumerate()
-            {
-                let part = Rect::from_min_size(
-                    pos2(rect.left() + half * i as f32, rect.top()),
-                    vec2(half, rect.height()),
-                )
-                .shrink(3.0);
-                let response =
-                    ui.interact(part, ui.scope_id().with(("mode", label)), Sense::click());
-                let selected = mode == shown;
-                if selected {
-                    painter.rect_filled(part, RADIUS - 2, t.bg_selected);
-                } else if response.hovered() {
-                    painter.rect_filled(part, RADIUS - 2, t.bg_hover);
-                }
-                let (font, color) = if selected {
-                    (strong_font(UI_SIZE), t.accent)
-                } else {
-                    (ui_font(UI_SIZE), t.text_muted)
-                };
-                painter.text(part.center(), Align2::CENTER_CENTER, label, font, color);
-                if response.clicked() && !selected {
-                    actions.push(Action::SetMode(mode));
-                }
-                response.on_hover_cursor(CursorIcon::PointingHand);
-            }
-        });
+        .show(ui, |ui| switch(ui, shown, actions));
+}
+
+/// The two-part toggle; `shown` is the selected part.
+fn switch(ui: &mut Ui, shown: Mode, actions: &mut Vec<Action>) {
+    let t = colors(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect(
+        rect,
+        RADIUS,
+        t.bg_input,
+        Stroke::new(1.0, t.border),
+        StrokeKind::Inside,
+    );
+    let half = rect.width() / 2.0;
+    for (i, (label, mode)) in [("Code", Mode::Code), ("SSH", Mode::Ssh)]
+        .into_iter()
+        .enumerate()
+    {
+        let part = Rect::from_min_size(
+            pos2(rect.left() + half * i as f32, rect.top()),
+            vec2(half, rect.height()),
+        )
+        .shrink(3.0);
+        let response = ui.interact(part, ui.scope_id().with(("mode", label)), Sense::click());
+        let selected = mode == shown;
+        if selected {
+            painter.rect_filled(part, RADIUS - 2, t.bg_selected);
+        } else if response.hovered() {
+            painter.rect_filled(part, RADIUS - 2, t.bg_hover);
+        }
+        let (font, color) = if selected {
+            (strong_font(UI_SIZE), t.accent)
+        } else {
+            (ui_font(UI_SIZE), t.text_muted)
+        };
+        // Icon, then the label, centered together.
+        const ICON: f32 = 13.0;
+        const GAP: f32 = 7.0;
+        let galley = painter.layout_no_wrap(label.to_owned(), font, color);
+        let left = part.center().x - (ICON + GAP + galley.size().x) / 2.0;
+        let icon = Rect::from_min_size(pos2(left, part.center().y - ICON / 2.0), vec2(ICON, ICON));
+        mode_icon(&painter, mode, icon, color);
+        painter.galley(
+            pos2(left + ICON + GAP, part.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+        if response.clicked() && !selected {
+            actions.push(Action::SetMode(mode));
+        }
+        response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+}
+
+/// `</>` for Code and a `>_` prompt for SSH, drawn with lines inside `rect`.
+fn mode_icon(painter: &Painter, mode: Mode, rect: Rect, color: Color32) {
+    let at = |(x, y): (f32, f32)| {
+        pos2(
+            rect.left() + x * rect.width(),
+            rect.top() + y * rect.height(),
+        )
+    };
+    let lines: &[[(f32, f32); 2]] = match mode {
+        Mode::Code => &[
+            [(0.28, 0.2), (0.02, 0.5)],
+            [(0.02, 0.5), (0.28, 0.8)],
+            [(0.72, 0.2), (0.98, 0.5)],
+            [(0.98, 0.5), (0.72, 0.8)],
+            [(0.6, 0.1), (0.4, 0.9)],
+        ],
+        Mode::Ssh => &[
+            [(0.06, 0.2), (0.42, 0.5)],
+            [(0.42, 0.5), (0.06, 0.8)],
+            [(0.52, 0.86), (0.98, 0.86)],
+        ],
+    };
+    for [a, b] in lines {
+        painter.line_segment([at(*a), at(*b)], Stroke::new(1.5, color));
+    }
 }
 
 /// The footer's count: Claude sessions on the Code side, connected servers on the SSH side.
@@ -567,6 +606,34 @@ fn theme_tooltip(choice: ThemeChoice) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each half has a painted icon (`</>` and `>_`) in its label's color.
+    #[test]
+    fn the_switch_has_an_icon_on_each_side() {
+        for pref in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+            for shown in [Mode::Code, Mode::Ssh] {
+                let mut t = None;
+                let shapes = crate::testutil::shapes(pref, |ui| {
+                    t = Some(colors(ui));
+                    ui.set_width(276.0);
+                    switch(ui, shown, &mut Vec::new());
+                });
+                let t = t.unwrap();
+                let selected = crate::testutil::line_count(&shapes, t.accent);
+                let other = crate::testutil::line_count(&shapes, t.text_muted);
+                // </> is 5 strokes, >_ is 3.
+                let (want_selected, want_other) = match shown {
+                    Mode::Code => (5, 3),
+                    Mode::Ssh => (3, 5),
+                };
+                assert_eq!(
+                    (selected, other),
+                    (want_selected, want_other),
+                    "{pref:?} {shown:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn footer_counts_what_is_shown() {

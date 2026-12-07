@@ -96,6 +96,14 @@ pub fn has_fill(shapes: &[egui::Shape], color: egui::Color32) -> bool {
         .any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == color))
 }
 
+/// Some line is drawn in `color` (painted icons).
+pub fn line_count(shapes: &[egui::Shape], color: egui::Color32) -> usize {
+    flat(shapes)
+        .into_iter()
+        .filter(|s| matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == color))
+        .count()
+}
+
 /// Some text is drawn in `color` (a section's own color, or the fallback for sections
 /// without one, or an override).
 pub fn has_text_color(shapes: &[egui::Shape], color: egui::Color32) -> bool {
