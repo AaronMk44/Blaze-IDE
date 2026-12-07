@@ -1044,7 +1044,11 @@ fn browser_command(url: &str) -> Option<std::process::Command> {
             .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
             && url.len() > scheme.len()
     });
-    if !web {
+    // Links a program marks (OSC 8) can hold any text. Nothing that would need quoting on a
+    // command line goes to the shell's handler; addresses found in text never have these.
+    let needs_quoting =
+        |c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '`');
+    if !web || url.chars().any(needs_quoting) {
         return None;
     }
     // Windows: hand the address to the shell's handler directly; no command line parsing,
@@ -1098,5 +1102,22 @@ mod tests {
         ] {
             assert!(browser_command(refused).is_none(), "{refused}");
         }
+    }
+
+    /// A program can mark any text as a link (OSC 8). Addresses that would need quoting on
+    /// a command line are refused rather than handed to the shell's handler.
+    #[test]
+    fn web_addresses_with_spaces_or_quotes_get_no_command() {
+        for refused in [
+            "https://x.org/a b",
+            "https://x.org/\"a",
+            "https://x.org/<a>",
+            "https://x.org/`a`",
+            "https://x.org/a\tb",
+            "https://x.org/a\u{7}",
+        ] {
+            assert!(browser_command(refused).is_none(), "{refused:?}");
+        }
+        assert!(browser_command("https://x.org/it's").is_some());
     }
 }

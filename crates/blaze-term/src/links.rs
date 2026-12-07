@@ -504,30 +504,53 @@ mod tests {
         );
     }
 
+    /// `osc8_target` with the file list `["src/chart.rs"]` under `root`.
+    fn osc8(uri: &str, root: &str) -> Option<LinkTarget> {
+        let find = files(&["src/chart.rs"]);
+        let links = FileLinks { root, find: &find };
+        osc8_target(uri, Some(&links))
+    }
+
+    fn chart() -> Option<LinkTarget> {
+        Some(LinkTarget::File(FileLink {
+            path: "src/chart.rs".into(),
+            line: None,
+        }))
+    }
+
+    /// Runs on every OS: a project folder written with `/` reads the same everywhere.
     #[test]
     fn osc8_targets() {
-        let find = files(&["src/chart.rs"]);
-        let links = FileLinks {
-            root: ROOT,
-            find: &find,
-        };
-        let links = Some(&links);
+        const ROOT: &str = "/srv/My Code/app";
         assert_eq!(
-            osc8_target("https://x.org", links),
+            osc8("https://x.org", ROOT),
             Some(LinkTarget::Web("https://x.org".into()))
         );
         assert_eq!(
-            osc8_target("file:///D:/My%20Code/app/src/chart.rs", links),
-            Some(LinkTarget::File(FileLink {
-                path: "src/chart.rs".into(),
-                line: None
-            }))
+            osc8("file:///srv/My%20Code/app/src/chart.rs", ROOT),
+            chart()
         );
-        assert_eq!(osc8_target("ms-settings:display", links), None);
-        assert_eq!(osc8_target("file:///D:/Other/x.rs", links), None);
         assert_eq!(
-            osc8_target("file:///D:/My%20Code/app/src/chart.rs", None),
+            osc8("file://localhost/srv/My%20Code/app/src/chart.rs", ROOT),
+            chart()
+        );
+        assert_eq!(
+            osc8("file://other-pc/srv/My%20Code/app/src/chart.rs", ROOT),
             None
         );
+        assert_eq!(osc8("ms-settings:display", ROOT), None);
+        assert_eq!(osc8("file:///srv/Other/x.rs", ROOT), None);
+        assert_eq!(
+            osc8_target("file:///srv/My%20Code/app/src/chart.rs", None),
+            None
+        );
+    }
+
+    /// `file:///D:/...` is the Windows path `D:\...`.
+    #[cfg(windows)]
+    #[test]
+    fn osc8_file_addresses_with_a_drive_letter() {
+        assert_eq!(osc8("file:///D:/My%20Code/app/src/chart.rs", ROOT), chart());
+        assert_eq!(osc8("file:///D:/Other/x.rs", ROOT), None);
     }
 }

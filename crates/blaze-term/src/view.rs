@@ -50,10 +50,12 @@ pub(crate) struct ViewState {
     hover_link: Option<HoverLink>,
     /// The link Ctrl+clicked, waiting for the app (`Terminal::take_link_click`).
     pub(crate) link_click: Option<LinkTarget>,
-    /// The press of a link click was taken; its release goes nowhere either.
-    link_press: bool,
+    /// The link a Ctrl+press landed on. It opens if the button comes up on it; the
+    /// release goes nowhere else either way.
+    link_press: Option<HoverLink>,
 }
 
+#[derive(Clone)]
 struct HoverLink {
     /// (row in the view, first column, end column) per row the link is on.
     cells: Vec<(i32, usize, usize)>,
@@ -473,24 +475,27 @@ fn handle_mouse(
                     _ => continue,
                 };
 
-                // Ctrl+click on a link: the app opens it. The press and its release start
-                // no selection and never reach the program.
+                // Ctrl+click on a link: the app opens it when the button comes up still on
+                // the link. The press and its release start no selection and never reach
+                // the program.
                 if button == MouseButton::Left {
-                    let on_link = terminal
-                        .view
-                        .hover_link
-                        .as_ref()
-                        .filter(|link| modifiers.command && link.covers(row, col));
-                    if *pressed
-                        && inside
-                        && let Some(link) = on_link
-                    {
-                        terminal.view.link_click = Some(link.target.clone());
-                        terminal.view.link_press = true;
-                        continue;
-                    }
-                    if !*pressed && terminal.view.link_press {
-                        terminal.view.link_press = false;
+                    if *pressed {
+                        // A press whose release never came (another window took the
+                        // mouse) must not hold on to this one's release.
+                        terminal.view.link_press = None;
+                        let on_link = terminal
+                            .view
+                            .hover_link
+                            .as_ref()
+                            .filter(|link| modifiers.command && link.covers(row, col));
+                        if inside && let Some(link) = on_link {
+                            terminal.view.link_press = Some(link.clone());
+                            continue;
+                        }
+                    } else if let Some(link) = terminal.view.link_press.take() {
+                        if inside && link.covers(row, col) {
+                            terminal.view.link_click = Some(link.target);
+                        }
                         continue;
                     }
                 }
@@ -1091,6 +1096,32 @@ mod tests {
         // A plain click on a link opens nothing either.
         h.click(0, 10, NONE);
         assert_eq!(h.term.take_link_click(), None);
+    }
+
+    #[test]
+    fn moving_off_the_link_before_letting_go_opens_nothing() {
+        let mut h = Harness::new(&format!("go {LINK}"));
+        let (on, off) = (h.pos(0, 10), h.pos(0, 0));
+        h.frame(vec![Event::PointerMoved(on)], CTRL);
+        h.button(on, true, CTRL);
+        h.frame(vec![Event::PointerMoved(off)], CTRL);
+        h.button(off, false, CTRL);
+        assert_eq!(h.term.take_link_click(), None);
+    }
+
+    #[test]
+    fn a_lost_release_after_a_link_press_swallows_no_later_click() {
+        // The browser can take focus while the button is down, so its release may never come.
+        let mut h = Harness::new(&format!("\x1b[?1000hgo {LINK}"));
+        let on = h.pos(0, 10);
+        h.frame(vec![Event::PointerMoved(on)], CTRL);
+        h.button(on, true, CTRL);
+        // Next, a plain click elsewhere goes to the program, release included.
+        h.click(0, 0, NONE);
+        assert!(
+            h.term.view.reporting_button.is_none(),
+            "the program never got the release"
+        );
     }
 
     #[test]
