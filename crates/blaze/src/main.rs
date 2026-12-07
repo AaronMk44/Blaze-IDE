@@ -12,6 +12,7 @@ mod memory;
 mod model;
 mod preview;
 mod project_info;
+mod running;
 mod shortcuts;
 mod status;
 mod stopper;
@@ -32,6 +33,12 @@ fn main() -> eframe::Result {
         .is_some_and(|arg| arg == preview::helper::HELPER_FLAG)
     {
         std::process::exit(preview::helper::run_helper());
+    }
+    // Held to the end of `main` so the installer can see Blaze is open. (Not `let _ =`,
+    // which would drop it at once.)
+    let running_mark = running::mark(running::MUTEX_NAME);
+    if running_mark.is_none() {
+        log::warn!("couldn't mark Blaze as running; setup won't know to ask you to close it");
     }
     forget_parent_claude();
     // Killing Blaze must not leave `claude` processes behind.
