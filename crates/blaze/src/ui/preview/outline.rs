@@ -243,8 +243,9 @@ impl Drawer<'_> {
 
     /// One top-level block, or one slide card.
     fn item(&mut self, ui: &mut Ui, outline: &Outline, i: usize) {
+        let t = colors(ui);
         match outline {
-            Outline::Document(blocks) => self.block(ui, &blocks[i], TEXT),
+            Outline::Document(blocks) => self.block(ui, &blocks[i], t.text),
             Outline::Slides(slides) => self.slide(ui, i, &slides[i]),
         }
     }
@@ -256,6 +257,7 @@ impl Drawer<'_> {
     }
 
     fn block(&mut self, ui: &mut Ui, block: &Block, color: Color32) {
+        let t = colors(ui);
         match block {
             Block::Heading { level, runs } => {
                 ui.add_space(10.0);
@@ -277,16 +279,17 @@ impl Drawer<'_> {
                 ui.add_space(10.0);
             }
             Block::Placeholder(text) => {
-                ui.label(RichText::new(text).size(BODY_SIZE).color(TEXT_FAINT));
+                ui.label(RichText::new(text).size(BODY_SIZE).color(t.text_faint));
                 ui.add_space(6.0);
             }
         }
     }
 
     fn slide(&mut self, ui: &mut Ui, index: usize, slide: &Slide) {
+        let t = colors(ui);
         Frame::new()
-            .fill(BG_PANEL_ALT)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(t.bg_panel_alt)
+            .stroke(Stroke::new(1.0, t.border))
             .corner_radius(CornerRadius::same(RADIUS))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
@@ -294,27 +297,27 @@ impl Drawer<'_> {
                 ui.label(
                     RichText::new(format!("Slide {}", index + 1))
                         .size(SMALL_SIZE)
-                        .color(TEXT_FAINT),
+                        .color(t.text_faint),
                 );
                 ui.add_space(8.0);
                 if slide.title.iter().any(|r| !r.text.trim().is_empty()) {
-                    paragraph(ui, &slide.title, heading_size(2), true, TEXT, None);
+                    paragraph(ui, &slide.title, heading_size(2), true, t.text, None);
                     ui.add_space(10.0);
                 }
-                self.blocks(ui, &slide.body, TEXT);
+                self.blocks(ui, &slide.body, t.text);
                 if !slide.notes.is_empty() {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Notes").size(SMALL_SIZE).color(TEXT_FAINT));
+                        ui.label(RichText::new("Notes").size(SMALL_SIZE).color(t.text_faint));
                         let rest = ui.available_rect_before_wrap();
                         ui.painter().hline(
                             rest.left() + 8.0..=rest.right(),
                             rest.center().y,
-                            Stroke::new(1.0, BORDER),
+                            Stroke::new(1.0, t.border),
                         );
                     });
                     ui.add_space(8.0);
-                    self.blocks(ui, &slide.notes, TEXT_MUTED);
+                    self.blocks(ui, &slide.notes, t.text_muted);
                 }
             });
         ui.add_space(12.0);
@@ -322,6 +325,7 @@ impl Drawer<'_> {
 
     /// The picture once drawn; a box of its shape until then; "[picture]" if it failed.
     fn picture(&mut self, ui: &mut Ui, entry: &str, size_pt: Option<[f32; 2]>) {
+        let t = colors(ui);
         let shot = Shot::Embedded(entry.to_string());
         if self
             .state
@@ -329,7 +333,11 @@ impl Drawer<'_> {
             .get(&shot)
             .is_some_and(|(v, _)| *v == self.version)
         {
-            ui.label(RichText::new("[picture]").size(BODY_SIZE).color(TEXT_FAINT));
+            ui.label(
+                RichText::new("[picture]")
+                    .size(BODY_SIZE)
+                    .color(t.text_faint),
+            );
             return;
         }
         let shown = self.state.pictures.get(&shot);
@@ -357,9 +365,9 @@ impl Drawer<'_> {
                     .image(shown.picture.texture.id(), rect, whole, Color32::WHITE);
             }
             None => {
-                ui.painter().rect_filled(rect, 4, BG_HOVER);
+                ui.painter().rect_filled(rect, 4, t.bg_hover);
                 ui.painter()
-                    .rect_stroke(rect, 4, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                    .rect_stroke(rect, 4, Stroke::new(1.0, t.border), StrokeKind::Inside);
             }
         }
         let long_side = size_step(size.max_elem() * self.ppp, STEPS[STEPS.len() - 1]);
@@ -379,6 +387,7 @@ fn paragraph(
     color: Color32,
     list_level: Option<u8>,
 ) {
+    let t = colors(ui);
     let indent = list_level.map_or(0.0, |level| (f32::from(level) + 1.0) * LIST_INDENT);
     let mut job = LayoutJob::default();
     job.wrap.max_width = (ui.available_width() - indent).max(40.0);
@@ -408,7 +417,7 @@ fn paragraph(
                 egui::Align2::LEFT_TOP,
                 "•",
                 FontId::proportional(size),
-                TEXT_MUTED,
+                t.text_muted,
             );
         }
         ui.add(Label::new(galley));
@@ -417,6 +426,7 @@ fn paragraph(
 
 /// A grid with borders; each cell's text wraps inside its column.
 fn table(ui: &mut Ui, rows: &[Vec<String>]) {
+    let t = colors(ui);
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     if columns == 0 {
         return;
@@ -425,7 +435,7 @@ fn table(ui: &mut Ui, rows: &[Vec<String>]) {
     let column = width / columns as f32;
     let font = FontId::proportional(BODY_SIZE - 0.5);
     for (r, row) in rows.iter().enumerate() {
-        let color = if r == 0 { TEXT } else { TEXT_SECONDARY };
+        let color = if r == 0 { t.text } else { t.text_secondary };
         let galleys: Vec<_> = (0..columns)
             .map(|c| {
                 let text = row.get(c).cloned().unwrap_or_default();
@@ -446,9 +456,9 @@ fn table(ui: &mut Ui, rows: &[Vec<String>]) {
                 vec2(column, height),
             );
             if r == 0 {
-                painter.rect_filled(cell, 0, BG_HOVER);
+                painter.rect_filled(cell, 0, t.bg_hover);
             }
-            painter.rect_stroke(cell, 0, Stroke::new(1.0, BORDER), StrokeKind::Middle);
+            painter.rect_stroke(cell, 0, Stroke::new(1.0, t.border), StrokeKind::Middle);
             painter.galley(cell.min + CELL_PAD, galley, color);
         }
     }

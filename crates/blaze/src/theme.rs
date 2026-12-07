@@ -1,4 +1,4 @@
-//! Colors, fonts and egui style (BLAZE_SPEC.md §6). Dark only for v1.
+//! Colors (a dark and a light set), fonts and egui style (BLAZE_SPEC.md §6).
 
 use std::sync::Arc;
 
@@ -11,22 +11,6 @@ use egui::{
 const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
-
-pub const BG_TERMINAL: Color32 = hex(0x0F1012);
-pub const BG_PANEL_ALT: Color32 = hex(0x16171A);
-pub const BG_SELECTED: Color32 = hex(0x26282E);
-pub const BORDER: Color32 = hex(0x2A2C32);
-pub const TEXT: Color32 = hex(0xE2E3E6);
-pub const TEXT_SECONDARY: Color32 = hex(0xC4C6CC);
-pub const TEXT_MUTED: Color32 = hex(0xA4A7AF);
-pub const TEXT_FAINT: Color32 = hex(0x8A8D95);
-
-// Not in the spec's table; picked to sit between the ones above.
-/// Row hover.
-pub const BG_HOVER: Color32 = hex(0x1F2025);
-
-// Code viewer (files panel).
-pub const CODE_GUTTER: Color32 = hex(0x5F626A);
 
 pub const UI_SIZE: f32 = 13.0;
 pub const SMALL_SIZE: f32 = 11.5;

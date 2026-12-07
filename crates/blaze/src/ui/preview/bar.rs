@@ -20,12 +20,13 @@ pub fn bar(ui: &mut Ui, left: &str, right: impl FnOnce(&mut Ui)) {
 
 /// The bar, drawn in a place set aside earlier (for text known only after the content).
 pub fn bar_in(ui: &mut Ui, rect: Rect, left: &str, right: impl FnOnce(&mut Ui)) {
+    let t = colors(ui);
     let painter = ui.painter();
-    painter.rect_filled(rect, 0, BG_PANEL_ALT);
+    painter.rect_filled(rect, 0, t.bg_panel_alt);
     painter.hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, t.border),
     );
     let inner = rect.shrink2(vec2(12.0, 0.0));
     let mut ui = ui.new_child(
@@ -40,7 +41,7 @@ pub fn bar_in(ui: &mut Ui, rect: Rect, left: &str, right: impl FnOnce(&mut Ui)) 
             Label::new(
                 RichText::new(left)
                     .font(FontId::proportional(SMALL_SIZE))
-                    .color(TEXT_MUTED),
+                    .color(t.text_muted),
             )
             .truncate(),
         );
@@ -49,14 +50,15 @@ pub fn bar_in(ui: &mut Ui, rect: Rect, left: &str, right: impl FnOnce(&mut Ui)) 
 
 /// A small button for the bar.
 pub fn bar_button(ui: &mut Ui, text: &str, hint: &str) -> bool {
+    let t = colors(ui);
     ui.add(
         Button::new(
             RichText::new(text)
                 .font(FontId::proportional(SMALL_SIZE))
-                .color(TEXT),
+                .color(t.text),
         )
         .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0, t.border))
         .corner_radius(CornerRadius::same(4))
         .min_size(vec2(26.0, 20.0)),
     )
@@ -66,6 +68,7 @@ pub fn bar_button(ui: &mut Ui, text: &str, hint: &str) -> bool {
 
 /// Segmented switch, e.g. ["Picture", "Source"]. Returns true when changed.
 pub fn switch(ui: &mut Ui, options: &[&str], selected: &mut usize) -> bool {
+    let t = colors(ui);
     let mut changed = false;
     let order: Vec<usize> = if ui.layout().prefer_right_to_left() {
         (0..options.len()).rev().collect()
@@ -79,14 +82,14 @@ pub fn switch(ui: &mut Ui, options: &[&str], selected: &mut usize) -> bool {
             let button = Button::new(
                 RichText::new(options[i])
                     .font(FontId::proportional(SMALL_SIZE))
-                    .color(if on { TEXT } else { TEXT_MUTED }),
+                    .color(if on { t.text } else { t.text_muted }),
             )
             .fill(if on {
-                BG_SELECTED
+                t.bg_selected
             } else {
                 Color32::TRANSPARENT
             })
-            .stroke(Stroke::new(1.0, BORDER))
+            .stroke(Stroke::new(1.0, t.border))
             .corner_radius(CornerRadius::ZERO)
             .min_size(vec2(0.0, 20.0));
             if ui.add(button).clicked() && !on {
@@ -117,5 +120,25 @@ mod tests {
             image_bar_text(1920, 1080, "PNG", 250_880, 0.63),
             "1920 × 1080 · PNG · 245.0 KB · 63%"
         );
+    }
+
+    #[test]
+    fn the_preview_bar_follows_the_theme() {
+        use crate::testutil::{has_fill, has_text_color, shapes};
+        use egui::ThemePreference;
+
+        let other = |set: &Colors| if set.dark { &LIGHT } else { &DARK };
+        for (pref, set) in [
+            (ThemePreference::Light, &LIGHT),
+            (ThemePreference::Dark, &DARK),
+        ] {
+            let s = shapes(pref, |ui| bar(ui, "640 × 480 · PNG", |_| {}));
+            assert!(has_fill(&s, set.bg_panel_alt), "{pref:?} fill");
+            assert!(has_text_color(&s, set.text_muted), "{pref:?} text");
+            assert!(
+                !has_text_color(&s, other(set).text_muted),
+                "{pref:?} other text"
+            );
+        }
     }
 }

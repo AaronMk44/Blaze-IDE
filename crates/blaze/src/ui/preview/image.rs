@@ -165,6 +165,7 @@ pub fn show(
             ui.painter(),
             image_rect.intersect(ui.clip_rect()),
             image_rect.min,
+            colors(ui),
         );
         let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         ui.painter()
@@ -203,12 +204,12 @@ fn draw_side(kind: PreviewKind, long_px: f32, original_long: u32) -> u32 {
     }
 }
 
-/// Squares of BG_HOVER and BORDER over `visible`, lined up with `origin`.
-fn checkerboard(painter: &Painter, visible: Rect, origin: Pos2) {
+/// Squares of the hover and border colors over `visible`, lined up with `origin`.
+fn checkerboard(painter: &Painter, visible: Rect, origin: Pos2, t: &Colors) {
     if !visible.is_positive() {
         return;
     }
-    painter.rect_filled(visible, 0, BG_HOVER);
+    painter.rect_filled(visible, 0, t.bg_hover);
     let cells = |from: f32, to: f32, start: f32| {
         ((from - start) / CHECK).floor() as i64..((to - start) / CHECK).ceil() as i64
     };
@@ -217,7 +218,7 @@ fn checkerboard(painter: &Painter, visible: Rect, origin: Pos2) {
             if (row + col).rem_euclid(2) == 0 {
                 let min = origin + vec2(col as f32, row as f32) * CHECK;
                 let square = Rect::from_min_size(min, Vec2::splat(CHECK)).intersect(visible);
-                painter.rect_filled(square, 0, BORDER);
+                painter.rect_filled(square, 0, t.border);
             }
         }
     }

@@ -78,6 +78,7 @@ pub fn show(
     wants: &mut Vec<Want>,
     _font: &TermFont,
 ) {
+    let t = colors(ui);
     let version = file.version;
     let state = &mut file.preview;
     state.seen(Instant::now());
@@ -123,7 +124,7 @@ pub fn show(
     let mut visible = 0..0;
     let mut current = 0;
     let output = scroll.show_viewport(ui, |ui, viewport| {
-        ui.painter().rect_filled(ui.clip_rect(), 0, BG_TERMINAL);
+        ui.painter().rect_filled(ui.clip_rect(), 0, t.canvas);
         let (rect, _) = ui.allocate_exact_size(content.max(viewport.size()), Sense::hover());
         visible = visible_pages(&tops, viewport.top(), viewport.height());
         current = current_page(&tops, viewport.top(), viewport.height());
@@ -151,7 +152,7 @@ pub fn show(
                     Align2::CENTER_CENTER,
                     message,
                     FontId::proportional(SMALL_SIZE),
-                    Color32::from_gray(90),
+                    t.page_note,
                 );
             }
         }
@@ -179,7 +180,7 @@ pub fn show(
             Label::new(
                 RichText::new(percent(zoom))
                     .font(FontId::proportional(SMALL_SIZE))
-                    .color(TEXT_MUTED),
+                    .color(t.text_muted),
             ),
         );
         if bar_button(ui, "−", "Zoom out") {
@@ -224,11 +225,12 @@ pub fn show(
 
 /// A white page with a soft shadow, and its picture once drawn.
 fn draw_page(ui: &Ui, page: Rect, texture: Option<egui::TextureId>) {
+    let t = colors(ui);
     let shadow = Shadow {
         offset: [0, 2],
         blur: 10,
         spread: 0,
-        color: Color32::from_black_alpha(110),
+        color: t.shadow_popup,
     };
     let painter = ui.painter();
     painter.add(shadow.as_shape(page, 0));
@@ -358,5 +360,25 @@ mod tests {
             texts.iter().any(|t| t == "This PDF has no pages."),
             "{texts:?}"
         );
+    }
+
+    #[test]
+    fn the_pdf_backdrop_uses_the_canvas_color() {
+        use crate::testutil::{has_fill, shapes};
+        use egui::ThemePreference;
+
+        // A 1-page PDF with no picture yet: the area behind the page is canvas.
+        let mut file = pdf_file(vec![[612.0, 792.0]]);
+        let s = shapes(ThemePreference::Light, |ui| {
+            show(
+                ui,
+                Path::new("a.pdf"),
+                &mut file,
+                &mut Vec::new(),
+                &TermFont::default(),
+            )
+        });
+        assert!(has_fill(&s, LIGHT.canvas));
+        assert!(!has_fill(&s, DARK.canvas));
     }
 }

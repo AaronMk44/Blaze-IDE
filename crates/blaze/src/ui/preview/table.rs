@@ -122,6 +122,7 @@ pub fn table_bar_text(table: &Table) -> String {
 
 /// Draws `file`, whose content is a table.
 pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
+    let t = colors(ui);
     let version = file.version;
     let OpenFile {
         content,
@@ -178,7 +179,7 @@ pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
 
             // Columns touch; each cell pads its own text. Stripes a little lighter.
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.visuals_mut().faint_bg_color = BG_HOVER;
+            ui.visuals_mut().faint_bg_color = t.bg_hover;
             let mut builder = TableBuilder::new(ui)
                 .id_salt(("table", path))
                 .striped(true)
@@ -204,7 +205,7 @@ pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
                     for col in shown.clone() {
                         header.col(|ui| {
                             fill_header(ui);
-                            cell(ui, table.cell(0, col), bold.clone(), TEXT);
+                            cell(ui, table.cell(0, col), bold.clone(), t.text);
                         });
                     }
                     if after > 0.0 {
@@ -216,14 +217,14 @@ pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
                         let r = row.index() + 1;
                         row.col(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                cell(ui, &thousands(r), mono.clone(), CODE_GUTTER);
+                                cell(ui, &thousands(r), mono.clone(), t.code_gutter);
                             });
                         });
                         if before > 0.0 {
                             row.col(|_| {});
                         }
                         for col in shown.clone() {
-                            row.col(|ui| cell(ui, table.cell(r, col), mono.clone(), TEXT));
+                            row.col(|ui| cell(ui, table.cell(r, col), mono.clone(), t.text));
                         }
                         if after > 0.0 {
                             row.col(|_| {});
@@ -236,12 +237,13 @@ pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
 
 /// The header row's background, with a line under it.
 fn fill_header(ui: &mut Ui) {
+    let t = colors(ui);
     let rect = ui.max_rect();
-    ui.painter().rect_filled(rect, 0, BG_PANEL_ALT);
+    ui.painter().rect_filled(rect, 0, t.bg_panel_alt);
     ui.painter().hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, t.border),
     );
 }
 
