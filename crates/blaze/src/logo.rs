@@ -120,4 +120,62 @@ mod tests {
         let lower = pixel(&icon, (0.55 * 64.0) as u32, (0.6 * 64.0) as u32);
         assert_eq!(&lower[..3], &[BOLT_DEEP.r(), BOLT_DEEP.g(), BOLT_DEEP.b()]);
     }
+
+    /// Frame sizes in assets/blaze.ico.
+    const ICON_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
+
+    /// assets/blaze.ico as it should be: one PNG frame per size, drawn by `icon`.
+    fn ico_bytes() -> Vec<u8> {
+        use image::codecs::ico::{IcoEncoder, IcoFrame};
+        let frames: Vec<IcoFrame> = ICON_SIZES
+            .iter()
+            .map(|&size| {
+                let rgba = icon(size).rgba;
+                IcoFrame::as_png(&rgba, size, size, image::ExtendedColorType::Rgba8).unwrap()
+            })
+            .collect();
+        let mut out = Vec::new();
+        IcoEncoder::new(&mut out).encode_images(&frames).unwrap();
+        out
+    }
+
+    /// Each frame of an ICO file whose frames are PNGs: (size, RGBA pixels).
+    fn ico_frames(bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
+        let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!((u16_at(0), u16_at(2)), (0, 1), "not an icon file");
+        (0..u16_at(4) as usize)
+            .map(|i| {
+                let entry = 6 + 16 * i;
+                let size = match bytes[entry] {
+                    0 => 256,
+                    n => u32::from(n),
+                };
+                let (len, offset) = (u32_at(entry + 8) as usize, u32_at(entry + 12) as usize);
+                let png = &bytes[offset..offset + len];
+                let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                    .expect("PNG frame");
+                (size, image.to_rgba8().into_raw())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_committed_icon_matches_the_logo() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/blaze.ico");
+        if std::env::var_os("BLAZE_WRITE_ICON").is_some() {
+            std::fs::write(path, ico_bytes()).unwrap();
+        }
+        let bytes =
+            std::fs::read(path).expect("assets/blaze.ico (make it with BLAZE_WRITE_ICON=1)");
+        let frames = ico_frames(&bytes);
+        let sizes: Vec<u32> = frames.iter().map(|(s, _)| *s).collect();
+        assert_eq!(sizes, ICON_SIZES);
+        for (size, rgba) in frames {
+            assert!(
+                rgba == icon(size).rgba,
+                "the {size} px frame differs from the logo"
+            );
+        }
+    }
 }
