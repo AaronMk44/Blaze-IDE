@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use blaze_term::TerminalOptions;
 
-use super::askpass::{MODE_VAR, SERVER_VAR, TOKEN_VAR};
+use super::askpass::{HOST_VAR, MODE_VAR, SERVER_VAR, TOKEN_VAR, USER_VAR};
 use crate::config::Server;
 
 /// What ssh needs to use Blaze as its password helper. Never the password itself.
@@ -62,6 +62,9 @@ pub fn ssh_options(program: String, server: &Server, helper: Option<&Helper>) ->
         env.insert(MODE_VAR.into(), "1".into());
         env.insert(SERVER_VAR.into(), h.server_id.clone());
         env.insert(TOKEN_VAR.into(), h.token.clone());
+        // So the helper gives the password only to this server's own login question.
+        env.insert(USER_VAR.into(), server.user.clone());
+        env.insert(HOST_VAR.into(), server.host.clone());
     }
     TerminalOptions {
         program: Some(program),
@@ -120,8 +123,10 @@ mod tests {
             keys,
             [
                 "BLAZE_SSH_ASKPASS",
+                "BLAZE_SSH_HOST",
                 "BLAZE_SSH_SERVER",
                 "BLAZE_SSH_TOKEN",
+                "BLAZE_SSH_USER",
                 "SSH_ASKPASS",
                 "SSH_ASKPASS_REQUIRE"
             ]
@@ -131,6 +136,8 @@ mod tests {
         assert_eq!(o.env["BLAZE_SSH_ASKPASS"], "1");
         assert_eq!(o.env["BLAZE_SSH_SERVER"], "s1");
         assert_eq!(o.env["BLAZE_SSH_TOKEN"], "Local\\Blaze-SSH-1");
+        assert_eq!(o.env["BLAZE_SSH_USER"], "deploy");
+        assert_eq!(o.env["BLAZE_SSH_HOST"], "203.0.113.10");
         assert_eq!(
             o.args.last().map(String::as_str),
             Some("deploy@203.0.113.10")

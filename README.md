@@ -65,11 +65,13 @@ running on the other side. Blaze remembers which side was open.
 - **Servers.** Add one with the `+` next to SERVERS: name, host, port, user and an optional
   password. Click a server to connect; click it again later to see its session. One session
   per server, and several servers can be connected at once (green dot). Right-click a server to
-  connect, disconnect, edit or remove it. When a connection ends, a "Disconnected — Reconnect"
+  connect, disconnect, edit or remove it (Remove works once it's disconnected). When a connection ends, a "Disconnected — Reconnect"
   banner sits above the kept text.
 - **Passwords** are kept in Windows Credential Manager (as `Blaze SSH/<id>`), never in
-  `config.toml`. Blaze gives ssh the saved password once per connection; if the server
-  refuses it, ssh asks in the terminal and Edit fixes the saved one. Leave the password blank
+  `config.toml`. Blaze gives ssh the saved password once per connection, and only when ssh
+  asks for that server's own `user@host` login; if the server refuses it, ssh asks in the
+  terminal and Edit fixes the saved one. A jump host from `~/.ssh/config`, or a `HostName`
+  there that changes the address, is asked about in the terminal instead. Leave the password blank
   to use your SSH keys. Saved passwords are Windows-only; on macOS and Linux ssh asks in the
   terminal.
 - **New servers.** The first time, ssh asks in the terminal whether to trust the server's key:

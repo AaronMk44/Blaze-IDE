@@ -928,6 +928,10 @@ impl App {
     }
 
     fn remove_server(&mut self, id: &str) {
+        // The menu offers Remove only when disconnected; never end a live session here.
+        if self.ssh_running(id) {
+            return;
+        }
         if let Some(i) = self.ssh_index(id) {
             let mut live = self.ssh.remove(i);
             live.term.shutdown();

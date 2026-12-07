@@ -1,6 +1,6 @@
 //! Left column in SSH mode: the SERVERS list.
 
-use egui::{Align, Layout, RichText, ScrollArea, Sense, Ui, pos2, vec2};
+use egui::{Align, Button, Layout, RichText, ScrollArea, Sense, Ui, pos2, vec2};
 
 use crate::app::{Action, App};
 use crate::config::Server;
@@ -88,30 +88,85 @@ fn server_row(
         actions.push(Action::SelectServer(server.id.clone()));
     }
     response.context_menu(|ui| {
-        if connected {
-            if ui.button("Disconnect").clicked() {
-                actions.push(Action::DisconnectServer(server.id.clone()));
+        for item in menu(connected) {
+            let id = server.id.clone();
+            let (clicked, action) = match item {
+                Item::Connect => (ui.button("Connect").clicked(), Action::ConnectServer(id)),
+                Item::Disconnect => (
+                    ui.button("Disconnect").clicked(),
+                    Action::DisconnectServer(id),
+                ),
+                Item::Edit => (
+                    ui.button("Edit").clicked(),
+                    Action::OpenServerForm(Some(id)),
+                ),
+                Item::Remove { enabled } => (
+                    ui.add_enabled(enabled, Button::new("Remove"))
+                        .on_disabled_hover_text("Disconnect first")
+                        .on_hover_text(
+                            "Blaze forgets the server, its saved password and its own snippets.",
+                        )
+                        .clicked(),
+                    Action::RemoveServer(id),
+                ),
+            };
+            if clicked {
+                actions.push(action);
                 ui.close();
             }
-        } else if ui.button("Connect").clicked() {
-            actions.push(Action::ConnectServer(server.id.clone()));
-            ui.close();
-        }
-        if ui.button("Edit").clicked() {
-            actions.push(Action::OpenServerForm(Some(server.id.clone())));
-            ui.close();
-        }
-        let remove = ui
-            .button("Remove")
-            .on_hover_text("Blaze forgets the server, its saved password and its own snippets.");
-        if remove.clicked() {
-            actions.push(Action::RemoveServer(server.id.clone()));
-            ui.close();
         }
     });
     response.on_hover_text(format!(
-        "{}
-{}@{}:{}",
+        "{}\n{}@{}:{}",
         server.name, server.user, server.host, server.port
     ));
+}
+
+/// One entry in a server's right-click menu.
+#[derive(Debug, PartialEq, Eq)]
+enum Item {
+    Connect,
+    Disconnect,
+    Edit,
+    Remove { enabled: bool },
+}
+
+/// A server's right-click menu. Remove is off while connected (like Remove for a project
+/// with running sessions): it would end the session and drop the password and snippets.
+fn menu(connected: bool) -> [Item; 3] {
+    let first = if connected {
+        Item::Disconnect
+    } else {
+        Item::Connect
+    };
+    [
+        first,
+        Item::Edit,
+        Item::Remove {
+            enabled: !connected,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Remove ends the session and drops the saved password and the server's snippets,
+    /// so a misclick next to Edit must not do that to a live session.
+    #[test]
+    fn remove_is_off_while_connected() {
+        assert_eq!(
+            menu(true),
+            [
+                Item::Disconnect,
+                Item::Edit,
+                Item::Remove { enabled: false }
+            ]
+        );
+        assert_eq!(
+            menu(false),
+            [Item::Connect, Item::Edit, Item::Remove { enabled: true }]
+        );
+    }
 }

@@ -15,6 +15,9 @@ pub const MODE_VAR: &str = "BLAZE_SSH_ASKPASS";
 pub const SERVER_VAR: &str = "BLAZE_SSH_SERVER";
 /// The connection's one-use token (see [`token`]).
 pub const TOKEN_VAR: &str = "BLAZE_SSH_TOKEN";
+/// The server's user and host: the saved password is only for their login.
+pub const USER_VAR: &str = "BLAZE_SSH_USER";
+pub const HOST_VAR: &str = "BLAZE_SSH_HOST";
 
 /// How to answer one question.
 #[derive(Debug, PartialEq, Eq)]
@@ -30,12 +33,35 @@ pub fn is_password_question(prompt: &str) -> bool {
     prompt.trim().to_lowercase().ends_with("password:")
 }
 
-/// How to answer `prompt`. `take_token` is called only for a password question, and the
-/// saved password goes out only when it returns true (the first time per connection).
+/// Whether `prompt` asks for `user`'s password on `host`: `user@host's password:`
+/// (password login) or `(user@host) Password:` (keyboard-interactive). A jump host from
+/// `~/.ssh/config` logs in through the same helper; its questions name another host.
+/// ssh lowercases the host and cuts the user to 30 bytes and the host to 128.
+fn asks_for_this_server(prompt: &str, user: &str, host: &str) -> bool {
+    if user.is_empty() || host.is_empty() || !is_password_question(prompt) {
+        return false;
+    }
+    let login = format!("{}@{}", cut(user, 30), cut(host, 128)).to_lowercase();
+    let prompt = prompt.trim().to_lowercase();
+    prompt.starts_with(&format!("{login}'s ")) || prompt.starts_with(&format!("({login}) "))
+}
+
+/// The start of `text`, at most `max` bytes, not splitting a letter.
+fn cut(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// How to answer `prompt`. `take_token` is called only for this server's password
+/// question, and the saved password goes out only when it returns true (the first time
+/// per connection).
 /// Typing shows only for yes/no questions (trusting a new server); everything else is
 /// typed hidden, so a secret question Blaze doesn't recognize never shows on screen.
-pub fn decide(prompt: &str, take_token: impl FnOnce() -> bool) -> Answer {
-    if is_password_question(prompt) && take_token() {
+pub fn decide(prompt: &str, user: &str, host: &str, take_token: impl FnOnce() -> bool) -> Answer {
+    if asks_for_this_server(prompt, user, host) && take_token() {
         return Answer::Saved;
     }
     Answer::Ask {
@@ -51,13 +77,15 @@ pub fn run() -> i32 {
         .unwrap_or_default();
     let server = std::env::var(SERVER_VAR).unwrap_or_default();
     let token_name = std::env::var(TOKEN_VAR).unwrap_or_default();
+    let user = std::env::var(USER_VAR).unwrap_or_default();
+    let host = std::env::var(HOST_VAR).unwrap_or_default();
     // ssh reads the answer from this pipe. Keep a copy before attaching to the console,
     // which may change what "standard output" means.
     let out = match answer_pipe() {
         Ok(out) => out,
         Err(e) => return failed(&e),
     };
-    let answer = match decide(&prompt, || {
+    let answer = match decide(&prompt, &user, &host, || {
         !token_name.is_empty() && token::take(&token_name)
     }) {
         Answer::Saved => match secret::read(&secret::target(&server)) {
@@ -221,6 +249,9 @@ fn ask_in_console(_prompt: &str, _echo: bool) -> io::Result<String> {
 mod tests {
     use super::*;
 
+    const USER: &str = "deploy";
+    const HOST: &str = "web-01";
+
     const HOST_KEY: &str = "The authenticity of host '203.0.113.10 (203.0.113.10)' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ";
 
     #[test]
@@ -241,21 +272,68 @@ mod tests {
     #[test]
     fn only_password_questions_use_the_token() {
         let mut used = false;
-        let answer = decide(HOST_KEY, || {
+        let answer = decide(HOST_KEY, USER, HOST, || {
             used = true;
             true
         });
         assert_eq!(answer, Answer::Ask { echo: true });
         assert!(!used);
         assert_eq!(
-            decide("Verification code: ", || true),
+            decide("Verification code: ", USER, HOST, || true),
             Answer::Ask { echo: false }
         );
         assert_eq!(
-            decide("deploy@web-01's password: ", || false),
+            decide("deploy@web-01's password: ", USER, HOST, || false),
             Answer::Ask { echo: false }
         );
-        assert_eq!(decide("deploy@web-01's password: ", || true), Answer::Saved);
+        assert_eq!(
+            decide("deploy@web-01's password: ", USER, HOST, || true),
+            Answer::Saved
+        );
+    }
+
+    /// With `ProxyJump` in `~/.ssh/config`, the jump host logs in first through the same
+    /// helper. Its password question must not get (or use up) this server's password.
+    #[test]
+    fn a_jump_hosts_password_question_never_gets_the_saved_password() {
+        let mut used = false;
+        let answer = decide("deploy@bastion's password: ", USER, HOST, || {
+            used = true;
+            true
+        });
+        assert_eq!(answer, Answer::Ask { echo: false });
+        assert!(!used, "the jump host must not use up the token");
+        assert_eq!(
+            decide("(deploy@bastion) Password:", USER, HOST, || true),
+            Answer::Ask { echo: false }
+        );
+        // Another user on the same host isn't this server's login either.
+        assert_eq!(
+            decide("root@web-01's password: ", USER, HOST, || true),
+            Answer::Ask { echo: false }
+        );
+        // This server's own questions, in both login styles; ssh lowercases the host.
+        assert_eq!(
+            decide("deploy@web-01's password: ", USER, HOST, || true),
+            Answer::Saved
+        );
+        assert_eq!(
+            decide("(deploy@web-01) Password:", USER, HOST, || true),
+            Answer::Saved
+        );
+        assert_eq!(
+            decide(
+                "deploy@web-01.example.com's password: ",
+                USER,
+                "Web-01.Example.com",
+                || true
+            ),
+            Answer::Saved
+        );
+        // ssh cuts the user to 30 bytes in the question.
+        let long = "a".repeat(40);
+        let prompt = format!("{}@web-01's password: ", &long[..30]);
+        assert_eq!(decide(&prompt, &long, HOST, || true), Answer::Saved);
     }
 
     #[cfg(windows)]
@@ -263,8 +341,12 @@ mod tests {
     fn saved_password_only_for_the_first_password_question() {
         use crate::ssh::token::{Token, take};
         let token = Token::create().unwrap();
-        let ask = |prompt| decide(prompt, || take(token.name()));
+        let ask = |prompt| decide(prompt, USER, HOST, || take(token.name()));
         assert_eq!(ask(HOST_KEY), Answer::Ask { echo: true });
+        assert_eq!(
+            ask("deploy@bastion's password: "),
+            Answer::Ask { echo: false }
+        );
         assert_eq!(ask("deploy@web-01's password: "), Answer::Saved);
         assert_eq!(
             ask("deploy@web-01's password: "),
