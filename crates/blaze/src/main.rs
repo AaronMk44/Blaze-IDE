@@ -14,6 +14,7 @@ mod preview;
 mod project_info;
 mod running;
 mod shortcuts;
+mod ssh;
 mod status;
 mod stopper;
 mod theme;
