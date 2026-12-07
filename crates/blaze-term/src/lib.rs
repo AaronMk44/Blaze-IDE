@@ -15,6 +15,7 @@ pub mod fonts;
 pub mod input;
 mod job;
 pub mod links;
+mod rows;
 mod terminal;
 mod view;
 

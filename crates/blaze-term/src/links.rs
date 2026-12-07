@@ -28,6 +28,7 @@ pub struct Found {
 }
 
 /// What the terminal needs to know to spot paths to project files.
+#[derive(Clone, Copy)]
 pub struct FileLinks<'a> {
     /// The project folder as text, without `\\?\`.
     pub root: &'a str,

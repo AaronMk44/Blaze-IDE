@@ -23,6 +23,7 @@ use alacritty_terminal::tty;
 
 use crate::colors::Palette;
 use crate::command;
+use crate::links::LinkTarget;
 use crate::view::ViewState;
 
 /// Minimum time between repaints caused by terminal output (~60 fps).
@@ -317,6 +318,12 @@ impl Terminal {
     /// Text the program asked to copy (OSC 52). Taken once.
     pub(crate) fn take_clipboard(&self) -> Option<String> {
         self.shared.clipboard.lock().unwrap().take()
+    }
+
+    /// The link Ctrl+clicked (Cmd+click on macOS) since the last call. Taken once. Opening it
+    /// is up to the caller: web links and project files alike.
+    pub fn take_link_click(&mut self) -> Option<LinkTarget> {
+        self.view.link_click.take()
     }
 
     pub fn palette(&self) -> &Palette {

@@ -19,6 +19,8 @@ use crate::boxdraw;
 use crate::colors::{dim, dim_color};
 use crate::fonts::TermFont;
 use crate::input::{self, MouseAction, MouseButton};
+use crate::links::{FileLinks, Found, LinkTarget, link_at, osc8_target};
+use crate::rows;
 use crate::terminal::Terminal;
 
 /// Two clicks closer than this count as a double click.
@@ -44,6 +46,26 @@ pub(crate) struct ViewState {
     paste_requested: bool,
     /// Reused snapshot of the visible cells.
     cells: Vec<SnapCell>,
+    /// The link under the pointer while Ctrl (Cmd on macOS) is held. Found again each frame.
+    hover_link: Option<HoverLink>,
+    /// The link Ctrl+clicked, waiting for the app (`Terminal::take_link_click`).
+    pub(crate) link_click: Option<LinkTarget>,
+    /// The press of a link click was taken; its release goes nowhere either.
+    link_press: bool,
+}
+
+struct HoverLink {
+    /// (row in the view, first column, end column) per row the link is on.
+    cells: Vec<(i32, usize, usize)>,
+    target: LinkTarget,
+}
+
+impl HoverLink {
+    fn covers(&self, row: usize, col: usize) -> bool {
+        self.cells
+            .iter()
+            .any(|&(r, c0, c1)| r == row as i32 && (c0..c1).contains(&col))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -71,11 +93,22 @@ struct SnapCell {
 pub struct TerminalView<'a> {
     terminal: &'a mut Terminal,
     font: &'a TermFont,
+    files: Option<FileLinks<'a>>,
 }
 
 impl<'a> TerminalView<'a> {
     pub fn new(terminal: &'a mut Terminal, font: &'a TermFont) -> Self {
-        Self { terminal, font }
+        Self {
+            terminal,
+            font,
+            files: None,
+        }
+    }
+
+    /// Let Ctrl+click open paths to the project's files too, not only web links.
+    pub fn file_links(mut self, links: FileLinks<'a>) -> Self {
+        self.files = Some(links);
+        self
     }
 
     /// The egui id of a terminal's widget, e.g. to give it keyboard focus:
@@ -85,7 +118,11 @@ impl<'a> TerminalView<'a> {
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
-        let TerminalView { terminal, font } = self;
+        let TerminalView {
+            terminal,
+            font,
+            files,
+        } = self;
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
         let snap = |v: f32| (v * ppp).round() / ppp;
@@ -146,6 +183,7 @@ impl<'a> TerminalView<'a> {
         }
 
         // ---- Input ----
+        terminal.view.hover_link = hover_link(ui, terminal, &response, &grid, files.as_ref());
         handle_keyboard(ui, terminal, focused, mode);
         handle_mouse(ui, terminal, &response, &grid, mode);
 
@@ -157,6 +195,7 @@ impl<'a> TerminalView<'a> {
         // ---- Draw ----
         let painter = ui.painter_at(rect);
         draw(&painter, terminal, font, &grid, focused, ppp, row_h);
+        draw_link_underline(&painter, terminal, &grid);
 
         // ---- Context menu (only when the program isn't using the mouse) ----
         if !mode.intersects(TermMode::MOUSE_MODE) {
@@ -184,10 +223,62 @@ impl<'a> TerminalView<'a> {
                     ui.close();
                 }
             });
-            response.clone().on_hover_cursor(CursorIcon::Text)
-        } else {
-            response
         }
+        if terminal.view.hover_link.is_some() {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        } else if !mode.intersects(TermMode::MOUSE_MODE) && response.hovered() {
+            ctx.set_cursor_icon(CursorIcon::Text);
+        }
+        response
+    }
+}
+
+/// The link under the pointer, while Ctrl (Cmd on macOS) is held: a link the program marked
+/// (OSC 8) first, else a web address or project path in the text.
+fn hover_link(
+    ui: &Ui,
+    terminal: &Terminal,
+    response: &Response,
+    grid: &Grid<'_>,
+    files: Option<&FileLinks<'_>>,
+) -> Option<HoverLink> {
+    let (command, pos) = ui.input(|i| (i.modifiers.command, i.pointer.latest_pos()));
+    let pos = pos?;
+    if !command || !response.rect.contains(pos) || !response.contains_pointer() {
+        return None;
+    }
+    let (col, row, _) = grid.cell_at(pos);
+    let term = terminal.term.lock();
+    let line = rows::line_through(&term, row);
+    let at = line.char_at(row as i32, col)?;
+    let marked = rows::hyperlink_span(&term, &line, at).and_then(|(uri, start, end)| {
+        let target = osc8_target(&uri, files)?;
+        Some(Found { start, end, target })
+    });
+    let found = marked.or_else(|| link_at(&line.text, at, files))?;
+    Some(HoverLink {
+        cells: rows::link_cells(&line, &found),
+        target: found.target,
+    })
+}
+
+/// Underline the link under the pointer, in its text color.
+fn draw_link_underline(painter: &Painter, terminal: &Terminal, grid: &Grid<'_>) {
+    let Some(link) = &terminal.view.hover_link else {
+        return;
+    };
+    for &(row, c0, c1) in &link.cells {
+        if row < 0 || row as usize >= grid.rows || c0 >= c1 {
+            continue;
+        }
+        let row = row as usize;
+        let color = terminal
+            .view
+            .cells
+            .get(row * grid.cols + c0)
+            .map_or(Color32::GRAY, |cell| cell.fg);
+        let rect = grid.cell_rect(row, c0, c1 - c0);
+        painter.hline(rect.x_range(), rect.bottom() - 1.0, Stroke::new(1.0, color));
     }
 }
 
@@ -381,6 +472,28 @@ fn handle_mouse(
                     PointerButton::Secondary => MouseButton::Right,
                     _ => continue,
                 };
+
+                // Ctrl+click on a link: the app opens it. The press and its release start
+                // no selection and never reach the program.
+                if button == MouseButton::Left {
+                    let on_link = terminal
+                        .view
+                        .hover_link
+                        .as_ref()
+                        .filter(|link| modifiers.command && link.covers(row, col));
+                    if *pressed
+                        && inside
+                        && let Some(link) = on_link
+                    {
+                        terminal.view.link_click = Some(link.target.clone());
+                        terminal.view.link_press = true;
+                        continue;
+                    }
+                    if !*pressed && terminal.view.link_press {
+                        terminal.view.link_press = false;
+                        continue;
+                    }
+                }
 
                 if reporting {
                     if *pressed && inside {
@@ -823,5 +936,173 @@ impl TextRun {
             }
         }
         self.text.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::links::LinkTarget;
+    use crate::terminal::TerminalOptions;
+    use alacritty_terminal::vte::ansi::Processor;
+    use egui::{RawInput, Vec2};
+
+    const CTRL: Modifiers = Modifiers {
+        alt: false,
+        ctrl: true,
+        shift: false,
+        mac_cmd: false,
+        command: true,
+    };
+    const NONE: Modifiers = Modifiers::NONE;
+    const LINK: &str = "https://example.com/abc";
+
+    /// The real widget, run headless: a terminal whose program has already exited, with
+    /// `screen` written straight into its grid.
+    struct Harness {
+        ctx: egui::Context,
+        term: Terminal,
+        font: TermFont,
+        rect: Rect,
+        cell: Vec2,
+    }
+
+    impl Harness {
+        fn new(screen: &str) -> Self {
+            let ctx = egui::Context::default();
+            let (program, args) = if cfg!(windows) {
+                ("cmd.exe", ["/c", "exit"])
+            } else {
+                ("sh", ["-c", "true"])
+            };
+            let options = TerminalOptions {
+                program: Some(program.into()),
+                args: args.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+            let term = Terminal::spawn(&ctx, options).expect("spawn");
+            let start = Instant::now();
+            while term.is_running() && start.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!term.is_running(), "the program didn't exit");
+            let mut h = Self {
+                ctx,
+                term,
+                font: TermFont::default(),
+                rect: Rect::NOTHING,
+                cell: Vec2::ZERO,
+            };
+            // The first frame sizes the grid.
+            h.frame(vec![], NONE);
+            let font_id = h.font.font_id(false, false);
+            let (w, row_h) = h
+                .ctx
+                .fonts_mut(|f| (f.glyph_width(&font_id, 'M'), f.row_height(&font_id)));
+            h.cell = vec2(w.max(1.0), row_h.ceil().max(1.0));
+            let mut parser: Processor = Processor::new();
+            let mut term = h.term.term.lock();
+            parser.advance(&mut *term, b"\x1bc");
+            parser.advance(&mut *term, screen.as_bytes());
+            drop(term);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
+            let mut all = vec![Event::ModifiersChanged(modifiers)];
+            all.extend(events);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))),
+                events: all,
+                ..Default::default()
+            };
+            let (term, font) = (&mut self.term, &self.font);
+            let mut rect = self.rect;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                rect = TerminalView::new(&mut *term, font).show(ui).rect;
+            });
+            // Nothing is painted here; egui insists texture changes are dealt with.
+            output.textures_delta.clear();
+            self.rect = rect;
+        }
+
+        /// Middle of cell (row, col).
+        fn pos(&self, row: usize, col: usize) -> Pos2 {
+            self.rect.min
+                + vec2(
+                    (col as f32 + 0.5) * self.cell.x,
+                    (row as f32 + 0.5) * self.cell.y,
+                )
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool, modifiers: Modifiers) {
+            let event = Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            self.frame(vec![event], modifiers);
+        }
+
+        /// Click cell (row, col). `while_down` runs between the press and the release.
+        fn click_with(
+            &mut self,
+            row: usize,
+            col: usize,
+            modifiers: Modifiers,
+            while_down: impl FnOnce(&Terminal),
+        ) {
+            let pos = self.pos(row, col);
+            self.frame(vec![Event::PointerMoved(pos)], modifiers);
+            self.button(pos, true, modifiers);
+            while_down(&self.term);
+            self.button(pos, false, modifiers);
+        }
+
+        fn click(&mut self, row: usize, col: usize, modifiers: Modifiers) {
+            self.click_with(row, col, modifiers, |_| {});
+        }
+    }
+
+    #[test]
+    fn ctrl_click_on_a_link_hands_it_over_and_selects_nothing() {
+        let mut h = Harness::new(&format!("go {LINK}"));
+        h.click_with(0, 10, CTRL, |t| {
+            assert!(!t.view.selecting, "the press started a selection");
+            assert!(t.term.lock().selection.is_none());
+        });
+        assert_eq!(h.term.take_link_click(), Some(LinkTarget::Web(LINK.into())));
+        assert!(h.term.term.lock().selection.is_none());
+        assert_eq!(h.term.take_link_click(), None);
+    }
+
+    #[test]
+    fn plain_click_and_drag_still_selects() {
+        let mut h = Harness::new(&format!("go {LINK}"));
+        let (from, to) = (h.pos(0, 5), h.pos(0, 10));
+        h.frame(vec![Event::PointerMoved(from)], NONE);
+        h.button(from, true, NONE);
+        h.frame(vec![Event::PointerMoved(to)], NONE);
+        h.button(to, false, NONE);
+        assert_eq!(h.term.take_link_click(), None);
+        let selected = h.term.term.lock().selection_to_string();
+        assert!(selected.is_some_and(|s| !s.is_empty()), "nothing selected");
+        // A plain click on a link opens nothing either.
+        h.click(0, 10, NONE);
+        assert_eq!(h.term.take_link_click(), None);
+    }
+
+    #[test]
+    fn ctrl_click_works_when_the_program_uses_the_mouse() {
+        let mut h = Harness::new(&format!("\x1b[?1000hgo {LINK}"));
+        assert!(h.term.mode().intersects(TermMode::MOUSE_MODE));
+        h.click_with(0, 10, CTRL, |t| {
+            assert!(
+                t.view.reporting_button.is_none(),
+                "the press reached the program"
+            );
+        });
+        assert_eq!(h.term.take_link_click(), Some(LinkTarget::Web(LINK.into())));
     }
 }
