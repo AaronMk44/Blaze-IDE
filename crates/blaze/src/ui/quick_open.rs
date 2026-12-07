@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align2, Color32, Frame, Id, Key, Margin, Modal, Modifiers, RichText, ScrollArea, Sense, Stroke,
+    Align2, Frame, Id, Key, Margin, Modal, Modifiers, RichText, ScrollArea, Sense, Stroke,
     TextEdit, Ui, pos2, vec2,
 };
 
@@ -103,13 +103,14 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     if up || down {
         open.step(down);
     }
+    let t = colors_of(ctx.global_style().visuals.dark_mode);
     let chosen = |hit: &Hit| {
         let list = index.as_ref().expect("hits come from the list");
         from_relative(&root, &list.files[hit.index])
     };
     let frame = Frame::new()
-        .fill(BG_PANEL)
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(t.bg_panel)
+        .stroke(Stroke::new(1.0, t.border))
         .corner_radius(10)
         .inner_margin(10)
         .shadow(ctx.global_style().visuals.window_shadow);
@@ -117,7 +118,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
         Modal::default_area(Id::unique("quick-open")).anchor(Align2::CENTER_TOP, vec2(0.0, 72.0));
     let modal = Modal::new(Id::unique("quick-open"))
         .area(area)
-        .backdrop_color(Color32::from_black_alpha(110))
+        .backdrop_color(t.backdrop_soft)
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
@@ -125,8 +126,8 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
                 TextEdit::singleline(&mut open.query)
                     .hint_text("Go to file… type part of its name")
                     .font(ui_font(14.0))
-                    .text_color(TEXT)
-                    .background_color(BG_INPUT)
+                    .text_color(t.text)
+                    .background_color(t.bg_input)
                     .margin(Margin::symmetric(10, 8))
                     .desired_width(f32::INFINITY),
             );
@@ -163,16 +164,18 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
 }
 
 fn note(ui: &mut Ui, text: &str) {
+    let t = colors(ui);
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.add_space(6.0);
-        ui.label(RichText::new(text).color(TEXT_FAINT));
+        ui.label(RichText::new(text).color(t.text_faint));
     });
     ui.add_space(6.0);
 }
 
 /// The result rows. Returns the row clicked, if any.
 fn results(ui: &mut Ui, open: &mut QuickOpen, list: &AllFiles) -> Option<usize> {
+    let t = colors(ui);
     let mut clicked = None;
     let moved = std::mem::take(&mut open.moved);
     ScrollArea::vertical()
@@ -184,12 +187,17 @@ fn results(ui: &mut Ui, open: &mut QuickOpen, list: &AllFiles) -> Option<usize> 
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
                 let selected = i == open.selected;
-                row_background(ui.painter(), rect, selected, response.hovered(), colors(ui));
-                let job = row_text(&list.files[hit.index], &hit.positions, rect.width() - 20.0);
+                row_background(ui.painter(), rect, selected, response.hovered(), t);
+                let job = row_text(
+                    &list.files[hit.index],
+                    &hit.positions,
+                    rect.width() - 20.0,
+                    t,
+                );
                 let galley = ui.painter().layout_job(job);
                 let y = rect.center().y - galley.size().y / 2.0;
                 ui.painter()
-                    .galley(pos2(rect.left() + 10.0, y), galley, TEXT);
+                    .galley(pos2(rect.left() + 10.0, y), galley, t.text);
                 if selected && moved {
                     response.scroll_to_me(None);
                 }
@@ -202,12 +210,12 @@ fn results(ui: &mut Ui, open: &mut QuickOpen, list: &AllFiles) -> Option<usize> 
 }
 
 /// "main.rs   src/app" with the matched letters in the accent color, cut to one line.
-fn row_text(path: &str, positions: &[usize], max_width: f32) -> LayoutJob {
+fn row_text(path: &str, positions: &[usize], max_width: f32, t: &Colors) -> LayoutJob {
     let chars: Vec<char> = path.chars().collect();
     let name_start = chars.iter().rposition(|&c| c == '/').map_or(0, |i| i + 1);
-    let mut parts = vec![(name_start..chars.len(), TEXT, UI_SIZE)];
+    let mut parts = vec![(name_start..chars.len(), t.text, UI_SIZE)];
     if name_start > 0 {
-        parts.push((0..name_start - 1, TEXT_FAINT, SMALL_SIZE));
+        parts.push((0..name_start - 1, t.text_faint, SMALL_SIZE));
     }
     let mut job = LayoutJob::default();
     for (n, (range, color, size)) in parts.into_iter().enumerate() {
@@ -216,7 +224,7 @@ fn row_text(path: &str, positions: &[usize], max_width: f32) -> LayoutJob {
         }
         for i in range {
             let format = if positions.contains(&i) {
-                TextFormat::simple(strong_font(size), ACCENT)
+                TextFormat::simple(strong_font(size), t.accent)
             } else {
                 TextFormat::simple(ui_font(size), color)
             };
@@ -230,6 +238,7 @@ fn row_text(path: &str, positions: &[usize], max_width: f32) -> LayoutJob {
 }
 
 fn footer(ui: &mut Ui, list: &AllFiles) {
+    let t = colors(ui);
     let count = list.files.len();
     let mut text = format!("{count} files · ↑↓ to move · Enter to open · Esc to close");
     if list.truncated {
@@ -238,7 +247,7 @@ fn footer(ui: &mut Ui, list: &AllFiles) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(6.0);
-        ui.label(RichText::new(text).size(SMALL_SIZE).color(TEXT_FAINT));
+        ui.label(RichText::new(text).size(SMALL_SIZE).color(t.text_faint));
     });
 }
 

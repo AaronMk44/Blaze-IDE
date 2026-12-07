@@ -29,6 +29,7 @@ const MAX_DRAW_CHARS: usize = 2000;
 
 /// Draws the panel. Returns what the visible previews want from the preview helper.
 pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> {
+    let t = colors(ui);
     let was_open = app.cfg.ui.right_open;
     let project = app.active_project().map(|p| p.id.clone());
     let changed = project.as_deref().map_or(0, |id| app.changed_count(id));
@@ -44,7 +45,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
         .resizable(true)
         .default_size(cfg.ui.right_width)
         .size_range(320.0..=900.0)
-        .frame(Frame::new().fill(BG_PANEL_ALT))
+        .frame(Frame::new().fill(t.bg_panel_alt))
         .show_collapsible(ui, &mut cfg.ui.right_open, |ui| {
             header(ui, changed);
             match files {
@@ -72,18 +73,19 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
 }
 
 fn header(ui: &mut Ui, changed: usize) {
+    let t = colors(ui);
     Panel::top("files_header")
         .exact_size(52.0)
         .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(section_label("Files", colors(ui)));
+                ui.label(section_label("Files", t));
                 if changed > 0 {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{changed} changed by Claude"))
                                 .size(SMALL_SIZE)
-                                .color(RUNNING),
+                                .color(t.running),
                         );
                     });
                 }
@@ -155,17 +157,18 @@ fn tree_row(
     selected: Option<&Path>,
     actions: &mut Vec<Action>,
 ) {
+    let t = colors(ui);
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     let x = rect.left() + 12.0 + row.depth as f32 * INDENT;
     let painter = ui.painter().clone();
     let (entry, expanded) = match &row.kind {
         RowKind::Error(e) => {
-            let text = one_line(ui, e, ui_font(SMALL_SIZE), ERROR, rect.right() - x - 28.0);
+            let text = one_line(ui, e, ui_font(SMALL_SIZE), t.error, rect.right() - x - 28.0);
             painter.galley(
                 pos2(x + 16.0, rect.center().y - text.size().y / 2.0),
                 text,
-                ERROR,
+                t.error,
             );
             return;
         }
@@ -173,16 +176,20 @@ fn tree_row(
     };
     let is_selected = selected == Some(entry.path.as_path());
     if is_selected {
-        painter.rect_filled(rect, 0, BG_SELECTED);
+        painter.rect_filled(rect, 0, t.bg_selected);
     } else if response.hovered() {
-        painter.rect_filled(rect, 0, BG_HOVER);
+        painter.rect_filled(rect, 0, t.bg_hover);
     }
     if entry.is_dir {
-        chevron(&painter, pos2(x + 5.0, rect.center().y), expanded);
+        chevron(&painter, pos2(x + 5.0, rect.center().y), expanded, t);
     }
     let changed = !entry.is_dir && changes.is_changed(&entry.path);
     let right = rect.right() - if changed { 34.0 } else { 12.0 };
-    let color = if is_selected { TEXT } else { TEXT_SECONDARY };
+    let color = if is_selected {
+        t.text
+    } else {
+        t.text_secondary
+    };
     let name = one_line(
         ui,
         &entry.name,
@@ -201,7 +208,7 @@ fn tree_row(
             Align2::RIGHT_CENTER,
             "M",
             mono_font(MONO_SIZE),
-            RUNNING,
+            t.running,
         );
     }
 
@@ -227,8 +234,8 @@ fn tree_row(
 }
 
 /// "›" when closed, "⌄" when open, drawn with lines.
-fn chevron(painter: &egui::Painter, c: egui::Pos2, open: bool) {
-    let stroke = Stroke::new(1.3, TEXT_FAINT);
+fn chevron(painter: &egui::Painter, c: egui::Pos2, open: bool, t: &Colors) {
+    let stroke = Stroke::new(1.3, t.text_faint);
     let points = if open {
         [
             c + vec2(-3.5, -1.5),
@@ -255,6 +262,7 @@ fn tabs(
     actions: &mut Vec<Action>,
     wants: &mut Vec<Want>,
 ) {
+    let t = colors(ui);
     if pf.dock.iter_all_tabs().next().is_none() {
         return note(ui, "Click a file in the tree to open it here.");
     }
@@ -271,7 +279,7 @@ fn tabs(
     };
     DockArea::new(&mut pf.dock)
         .id(Id::unique("code_tabs"))
-        .style(dock_style(ui.style()))
+        .style(dock_style(ui.style(), t))
         .show_add_buttons(false)
         .show_leaf_collapse_buttons(false)
         .show_leaf_close_all_buttons(false)
@@ -280,7 +288,7 @@ fn tabs(
     // 2 px accent line on top of the active tab.
     if let Some(rect) = viewer.active_rect {
         let bar = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + 2.0));
-        ui.painter().rect_filled(bar, 0, ACCENT);
+        ui.painter().rect_filled(bar, 0, t.accent);
     }
     let close = std::mem::take(&mut viewer.close);
     for path in close {
@@ -366,15 +374,15 @@ impl TabViewer for CodeTabs<'_> {
     }
 }
 
-fn dock_style(base: &egui::Style) -> egui_dock::Style {
+fn dock_style(base: &egui::Style, t: &Colors) -> egui_dock::Style {
     let mut s = egui_dock::Style::from_egui(base);
     s.dock_area_padding = None;
     s.main_surface_border_stroke = Stroke::NONE;
     s.main_surface_border_rounding = CornerRadius::ZERO;
 
-    s.tab_bar.bg_fill = BG_PANEL_ALT;
+    s.tab_bar.bg_fill = t.bg_panel_alt;
     s.tab_bar.height = 34.0;
-    s.tab_bar.hline_color = BORDER;
+    s.tab_bar.hline_color = t.border;
     s.tab_bar.corner_radius = CornerRadius::ZERO;
     s.tab_bar.fill_tab_bar = false;
 
@@ -384,27 +392,27 @@ fn dock_style(base: &egui::Style) -> egui_dock::Style {
         outline_color: Color32::TRANSPARENT,
         corner_radius: CornerRadius::ZERO,
     };
-    s.tab.active = tab(BG_PANEL, TEXT);
-    s.tab.focused = tab(BG_PANEL, TEXT);
-    s.tab.active_with_kb_focus = tab(BG_PANEL, TEXT);
-    s.tab.focused_with_kb_focus = tab(BG_PANEL, TEXT);
-    s.tab.inactive = tab(BG_PANEL_ALT, TEXT_MUTED);
-    s.tab.inactive_with_kb_focus = tab(BG_PANEL_ALT, TEXT_MUTED);
-    s.tab.hovered = tab(BG_HOVER, TEXT);
+    s.tab.active = tab(t.bg_panel, t.text);
+    s.tab.focused = tab(t.bg_panel, t.text);
+    s.tab.active_with_kb_focus = tab(t.bg_panel, t.text);
+    s.tab.focused_with_kb_focus = tab(t.bg_panel, t.text);
+    s.tab.inactive = tab(t.bg_panel_alt, t.text_muted);
+    s.tab.inactive_with_kb_focus = tab(t.bg_panel_alt, t.text_muted);
+    s.tab.hovered = tab(t.bg_hover, t.text);
     s.tab.hline_below_active_tab_name = false;
-    s.tab.tab_body.bg_fill = BG_PANEL;
+    s.tab.tab_body.bg_fill = t.bg_panel;
     s.tab.tab_body.stroke = Stroke::NONE;
     s.tab.tab_body.corner_radius = CornerRadius::ZERO;
     s.tab.tab_body.inner_margin = Margin::ZERO;
 
-    s.buttons.close_tab_color = TEXT_FAINT;
-    s.buttons.close_tab_active_color = TEXT;
-    s.buttons.close_tab_bg_fill = BG_HOVER;
+    s.buttons.close_tab_color = t.text_faint;
+    s.buttons.close_tab_active_color = t.text;
+    s.buttons.close_tab_bg_fill = t.bg_hover;
 
-    s.separator.color_idle = BORDER;
-    s.separator.color_hovered = BORDER_INPUT;
-    s.separator.color_dragged = ACCENT;
-    s.overlay.selection_color = ACCENT.gamma_multiply(0.25);
+    s.separator.color_idle = t.border;
+    s.separator.color_hovered = t.border_input;
+    s.separator.color_dragged = t.accent;
+    s.overlay.selection_color = t.accent.gamma_multiply(0.25);
     s
 }
 
@@ -449,6 +457,7 @@ pub(crate) fn text_view(
     spans: Option<&Vec<Vec<Span>>>,
     font: &TermFont,
 ) {
+    let t = colors(ui);
     let mono = mono_font(MONO_SIZE);
     let (char_w, line_h) = ui
         .ctx()
@@ -477,10 +486,10 @@ pub(crate) fn text_view(
                     Align2::RIGHT_CENTER,
                     (i + 1).to_string(),
                     mono.clone(),
-                    CODE_GUTTER,
+                    t.code_gutter,
                 );
                 let line_spans = spans.and_then(|s| s.get(i)).map(Vec::as_slice);
-                let job = line_job(file.line(i), line_spans, &fonts);
+                let job = line_job(file.line(i), line_spans, &fonts, t);
                 let code = Rect::from_min_max(pos2(rect.left() + gutter, rect.top()), rect.max);
                 code_line(ui, code, job);
             }
@@ -507,7 +516,7 @@ struct CodeFonts {
     italic: FontId,
 }
 
-fn line_job(line: &str, spans: Option<&[Span]>, fonts: &CodeFonts) -> LayoutJob {
+fn line_job(line: &str, spans: Option<&[Span]>, fonts: &CodeFonts, t: &Colors) -> LayoutJob {
     let line = match line.char_indices().nth(MAX_DRAW_CHARS) {
         Some((cut, _)) => &line[..cut],
         None => line,
@@ -525,31 +534,31 @@ fn line_job(line: &str, spans: Option<&[Span]>, fonts: &CodeFonts) -> LayoutJob 
             continue;
         }
         if start > at {
-            job.append(&line[at..start], 0.0, format(Token::Plain, fonts));
+            job.append(&line[at..start], 0.0, format(Token::Plain, fonts, t));
         }
-        job.append(&line[start..end], 0.0, format(span.token, fonts));
+        job.append(&line[start..end], 0.0, format(span.token, fonts, t));
         at = end;
     }
     if at < line.len() || job.sections.is_empty() {
-        job.append(&line[at..], 0.0, format(Token::Plain, fonts));
+        job.append(&line[at..], 0.0, format(Token::Plain, fonts, t));
     }
     job
 }
 
-fn format(token: Token, fonts: &CodeFonts) -> TextFormat {
+fn format(token: Token, fonts: &CodeFonts, t: &Colors) -> TextFormat {
     let (color, font) = match token {
-        Token::Plain => (TEXT, &fonts.regular),
-        Token::Comment => (CODE_COMMENT, &fonts.regular),
-        Token::String => (CODE_STRING, &fonts.regular),
-        Token::Number => (CODE_NUMBER, &fonts.regular),
-        Token::Keyword => (CODE_KEYWORD, &fonts.regular),
-        Token::Type => (CODE_TYPE, &fonts.regular),
-        Token::Function => (CODE_FUNCTION, &fonts.regular),
-        Token::Meta => (TEXT_MUTED, &fonts.regular),
-        Token::Heading => (ACCENT, &fonts.bold),
-        Token::Emphasis => (TEXT, &fonts.italic),
-        Token::Strong => (TEXT, &fonts.bold),
-        Token::Invalid => (ERROR, &fonts.regular),
+        Token::Plain => (t.text, &fonts.regular),
+        Token::Comment => (t.code_comment, &fonts.regular),
+        Token::String => (t.code_string, &fonts.regular),
+        Token::Number => (t.code_number, &fonts.regular),
+        Token::Keyword => (t.code_keyword, &fonts.regular),
+        Token::Type => (t.code_type, &fonts.regular),
+        Token::Function => (t.code_function, &fonts.regular),
+        Token::Meta => (t.text_muted, &fonts.regular),
+        Token::Heading => (t.accent, &fonts.bold),
+        Token::Emphasis => (t.text, &fonts.italic),
+        Token::Strong => (t.text, &fonts.bold),
+        Token::Invalid => (t.error, &fonts.regular),
     };
     TextFormat {
         font_id: font.clone(),
@@ -584,5 +593,32 @@ mod tests {
             })
             .expect("the line was painted");
         assert!((text.left() - rect.left()).abs() < 1.0, "text at {text:?}");
+    }
+
+    #[test]
+    fn the_code_view_uses_the_themes_code_colors() {
+        use crate::files::highlight::Highlighter;
+        use crate::testutil::{TempDir, has_text_color, shapes};
+        use egui::ThemePreference;
+
+        // One file, highlighted once, drawn in Light then Dark with the same spans.
+        let dir = TempDir::new("code-colors");
+        let path = dir.path().join("main.rs");
+        std::fs::write(&path, "let s = \"hi\";\n").unwrap();
+        let Content::Text(file) = crate::files::load::load(&path) else {
+            panic!("not text");
+        };
+        let spans = Highlighter::new()
+            .highlight(&path, &file, &|| false)
+            .expect("rust is highlighted");
+        let font = install_fonts(&egui::Context::default());
+        for (pref, set) in [
+            (ThemePreference::Light, &LIGHT),
+            (ThemePreference::Dark, &DARK),
+        ] {
+            let s = shapes(pref, |ui| text_view(ui, &path, &file, Some(&spans), &font));
+            assert!(has_text_color(&s, set.code_gutter), "{pref:?} gutter");
+            assert!(has_text_color(&s, set.code_string), "{pref:?} string");
+        }
     }
 }

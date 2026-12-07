@@ -12,48 +12,21 @@ const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-#[allow(dead_code)] // the old constants go in Task 4 of the light-theme plan
-pub const BG_WINDOW: Color32 = hex(0x121316);
 pub const BG_TERMINAL: Color32 = hex(0x0F1012);
-pub const BG_PANEL: Color32 = hex(0x18191D);
 pub const BG_PANEL_ALT: Color32 = hex(0x16171A);
 pub const BG_SELECTED: Color32 = hex(0x26282E);
 pub const BORDER: Color32 = hex(0x2A2C32);
-pub const BORDER_INPUT: Color32 = hex(0x33363D);
 pub const TEXT: Color32 = hex(0xE2E3E6);
 pub const TEXT_SECONDARY: Color32 = hex(0xC4C6CC);
 pub const TEXT_MUTED: Color32 = hex(0xA4A7AF);
 pub const TEXT_FAINT: Color32 = hex(0x8A8D95);
-pub const ACCENT: Color32 = hex(0xE8955F);
-pub const RUNNING: Color32 = hex(0x63C38D);
-#[allow(dead_code)] // the needs-you badge arrives in Milestone 5
-pub const NEEDS_YOU: Color32 = hex(0xE8955F);
-pub const ERROR: Color32 = hex(0xE08484);
 
 // Not in the spec's table; picked to sit between the ones above.
 /// Row hover.
 pub const BG_HOVER: Color32 = hex(0x1F2025);
-/// Text inputs.
-pub const BG_INPUT: Color32 = hex(0x131417);
-/// Dark text on accent buttons.
-pub const ON_ACCENT: Color32 = hex(0x1E140D);
-/// Darker half of the logo bolt.
-#[allow(dead_code)] // the old constants go in Task 4 of the light-theme plan
-pub const ACCENT_DEEP: Color32 = hex(0xC8743F);
-/// Detection box: green (sessions found) and red (problem) tints.
-pub const OK_FILL: Color32 = hex(0x17241C);
-pub const OK_BORDER: Color32 = hex(0x2B4A36);
-pub const BAD_FILL: Color32 = hex(0x261A1B);
-pub const BAD_BORDER: Color32 = hex(0x4E2E30);
 
 // Code viewer (files panel).
 pub const CODE_GUTTER: Color32 = hex(0x5F626A);
-pub const CODE_COMMENT: Color32 = hex(0x7D8089);
-pub const CODE_STRING: Color32 = hex(0xA9C98A);
-pub const CODE_NUMBER: Color32 = hex(0xE5866E);
-pub const CODE_KEYWORD: Color32 = ACCENT;
-pub const CODE_TYPE: Color32 = hex(0x7FAEE6);
-pub const CODE_FUNCTION: Color32 = hex(0xE6C580);
 
 pub const UI_SIZE: f32 = 13.0;
 pub const SMALL_SIZE: f32 = 11.5;
@@ -240,6 +213,8 @@ pub struct Colors {
     pub canvas: Color32,
     pub banner: Color32,
     pub backdrop: Color32,
+    /// The lighter dimming behind quick open.
+    pub backdrop_soft: Color32,
     pub shadow_window: Color32,
     pub shadow_popup: Color32,
     pub page_note: Color32,
@@ -284,6 +259,7 @@ pub const DARK: Colors = Colors {
     canvas: hex(0x0F1012),
     banner: hex(0x1C1D21),
     backdrop: Color32::from_black_alpha(150),
+    backdrop_soft: Color32::from_black_alpha(110),
     shadow_window: Color32::from_black_alpha(140),
     shadow_popup: Color32::from_black_alpha(110),
     page_note: Color32::from_gray(90),
@@ -330,6 +306,7 @@ pub const LIGHT: Colors = Colors {
     // Only drawn inside the dark terminal frame.
     banner: hex(0x1C1D21),
     backdrop: Color32::from_black_alpha(60),
+    backdrop_soft: Color32::from_black_alpha(45),
     shadow_window: Color32::from_black_alpha(40),
     shadow_popup: Color32::from_black_alpha(30),
     // Drawn on a white PDF page.
@@ -392,6 +369,7 @@ mod tests {
         assert_eq!(d.canvas, hex(0x0F1012)); // the PDF backdrop used BG_TERMINAL
         assert_eq!(d.banner, hex(0x1C1D21));
         assert_eq!(d.backdrop, Color32::from_black_alpha(150));
+        assert_eq!(d.backdrop_soft, Color32::from_black_alpha(110)); // quick open
         assert_eq!(d.shadow_window, Color32::from_black_alpha(140));
         assert_eq!(d.shadow_popup, Color32::from_black_alpha(110));
         assert_eq!(d.page_note, Color32::from_gray(90));

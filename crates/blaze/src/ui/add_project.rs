@@ -30,14 +30,15 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
     } = app;
     let Some(add) = add.as_mut() else { return };
 
+    let t = colors_of(ctx.global_style().visuals.dark_mode);
     let frame = Frame::new()
-        .fill(BG_PANEL)
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(t.bg_panel)
+        .stroke(Stroke::new(1.0, t.border))
         .corner_radius(10)
         .inner_margin(22)
         .shadow(ctx.global_style().visuals.window_shadow);
     let modal = Modal::new(Id::unique("add-project"))
-        .backdrop_color(Color32::from_black_alpha(150))
+        .backdrop_color(t.backdrop)
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
@@ -67,11 +68,12 @@ pub fn show(app: &mut App, ctx: &egui::Context, actions: &mut Vec<Action>) {
 }
 
 fn title(ui: &mut Ui, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Add project")
                 .font(strong_font(18.0))
-                .color(TEXT),
+                .color(t.text),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if close_button(ui).clicked() {
@@ -82,20 +84,22 @@ fn title(ui: &mut Ui, actions: &mut Vec<Action>) {
     ui.add_space(2.0);
     ui.label(
         RichText::new("Pick a folder. Any Claude sessions you've already run there will show up straight away.")
-            .color(TEXT_MUTED),
+            .color(t.text_muted),
     );
 }
 
 fn field_label(ui: &mut Ui, text: &str) {
+    let t = colors(ui);
     ui.label(
         RichText::new(text)
             .font(strong_font(12.5))
-            .color(TEXT_SECONDARY),
+            .color(t.text_secondary),
     );
     ui.add_space(2.0);
 }
 
 fn folder_fields(ui: &mut Ui, add: &mut AddProject, picker_open: bool, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     field_label(ui, "Folder");
     ui.horizontal(|ui| {
         let browse_width = 92.0;
@@ -116,9 +120,9 @@ fn folder_fields(ui: &mut Ui, add: &mut AddProject, picker_open: bool, actions: 
         }
         let browse = ui.add_enabled(
             !picker_open,
-            Button::new(RichText::new("Browse…").color(TEXT))
+            Button::new(RichText::new("Browse…").color(t.text))
                 .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, BORDER_INPUT))
+                .stroke(Stroke::new(1.0, t.border_input))
                 .corner_radius(RADIUS)
                 .min_size(vec2(browse_width, 34.0)),
         );
@@ -141,6 +145,7 @@ enum Look {
 }
 
 fn detection_box(ui: &mut Ui, add: &AddProject, cfg: &Config) {
+    let t = colors(ui);
     let (look, headline, details): (Look, String, Vec<String>) = match add.current() {
         _ if add.folder.trim().is_empty() => (
             Look::Neutral,
@@ -166,8 +171,8 @@ fn detection_box(ui: &mut Ui, add: &AddProject, cfg: &Config) {
                     Some(branch) => format!("Git repo · ⎇ {branch}"),
                     None => "Not a git repo".to_owned(),
                 }];
-                if let Some(t) = info.last_activity {
-                    details.push(format!("Last session {}", ago_long(secs_since(t))));
+                if let Some(at) = info.last_activity {
+                    details.push(format!("Last session {}", ago_long(secs_since(at))));
                 }
                 if info.claude_md {
                     details.push("CLAUDE.md present".to_owned());
@@ -193,9 +198,9 @@ fn detection_box(ui: &mut Ui, add: &AddProject, cfg: &Config) {
         },
     };
     let (fill, border, color) = match look {
-        Look::Good => (OK_FILL, OK_BORDER, RUNNING),
-        Look::Neutral => (BG_PANEL_ALT, BORDER, TEXT_SECONDARY),
-        Look::Bad => (BAD_FILL, BAD_BORDER, ERROR),
+        Look::Good => (t.ok_fill, t.ok_border, t.running),
+        Look::Neutral => (t.bg_panel_alt, t.border, t.text_secondary),
+        Look::Bad => (t.bad_fill, t.bad_border, t.error),
     };
     let indent = if matches!(look, Look::Good) {
         22.0
@@ -212,7 +217,7 @@ fn detection_box(ui: &mut Ui, add: &AddProject, cfg: &Config) {
             ui.horizontal(|ui| {
                 if matches!(look, Look::Good) {
                     let (rect, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
-                    check_mark(ui.painter(), rect.center(), RUNNING);
+                    check_mark(ui.painter(), rect.center(), t.running);
                 }
                 ui.label(
                     RichText::new(headline)
@@ -228,7 +233,7 @@ fn detection_box(ui: &mut Ui, add: &AddProject, cfg: &Config) {
                     ui.add_space(indent);
                     ui.spacing_mut().item_spacing.x = 22.0;
                     for d in details {
-                        ui.label(RichText::new(d).size(12.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(d).size(12.0).color(t.text_muted));
                     }
                 });
             }
@@ -243,6 +248,7 @@ fn history_box(
     home: Option<&Path>,
     actions: &mut Vec<Action>,
 ) {
+    let t = colors(ui);
     let rows: Vec<&HistoryFolder> = history
         .iter()
         .filter(|f| f.exists && cfg.find_by_path(&f.path).is_none())
@@ -253,7 +259,7 @@ fn history_box(
     }
     ui.add_space(14.0);
     Frame::new()
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0, t.border))
         .corner_radius(8)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -282,6 +288,7 @@ fn history_row(
     home: Option<&Path>,
     actions: &mut Vec<Action>,
 ) {
+    let t = colors(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
     let button_rect = egui::Rect::from_min_size(
         pos2(rect.right() - 12.0 - 52.0, rect.center().y - 14.0),
@@ -289,9 +296,9 @@ fn history_row(
     );
     let add = ui.put(
         button_rect,
-        Button::new(RichText::new("Add").color(TEXT))
+        Button::new(RichText::new("Add").color(t.text))
             .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0, BORDER_INPUT))
+            .stroke(Stroke::new(1.0, t.border_input))
             .corner_radius(RADIUS),
     );
     if add.clicked() {
@@ -306,11 +313,11 @@ fn history_row(
         ui,
         &display_path(&folder.path, home),
         mono_font(MONO_SIZE),
-        TEXT,
+        t.text,
         width,
     );
     ui.painter()
-        .galley(pos2(rect.left() + 12.0, rect.top() + 9.0), path, TEXT);
+        .galley(pos2(rect.left() + 12.0, rect.top() + 9.0), path, t.text);
     let sessions = match folder.session_count {
         1 => "1 session".to_owned(),
         n => format!("{n} sessions"),
@@ -319,15 +326,16 @@ fn history_row(
         "{sessions} · {}",
         ago_long(secs_since(folder.last_activity))
     );
-    let meta = one_line(ui, &meta, ui_font(SMALL_SIZE), TEXT_FAINT, width);
+    let meta = one_line(ui, &meta, ui_font(SMALL_SIZE), t.text_faint, width);
     ui.painter().galley(
         pos2(rect.left() + 12.0, rect.top() + 29.0),
         meta,
-        TEXT_FAINT,
+        t.text_faint,
     );
 }
 
 fn footer(ui: &mut Ui, add: &mut AddProject, cfg: &Config, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     let ready = add.ready(cfg).map(|info| info.path.clone());
     let mut submit = false;
     ui.horizontal(|ui| {
@@ -338,14 +346,14 @@ fn footer(ui: &mut Ui, add: &mut AddProject, cfg: &Config, actions: &mut Vec<Act
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let fill = if ready.is_some() {
-                ACCENT
+                t.accent
             } else {
-                ACCENT.gamma_multiply(0.45)
+                t.accent.gamma_multiply(0.45)
             };
             let button = Button::new(
                 RichText::new("Add project")
                     .font(strong_font(UI_SIZE))
-                    .color(ON_ACCENT),
+                    .color(t.on_accent),
             )
             .fill(fill)
             .corner_radius(RADIUS)
@@ -353,7 +361,7 @@ fn footer(ui: &mut Ui, add: &mut AddProject, cfg: &Config, actions: &mut Vec<Act
             if ui.add_enabled(ready.is_some(), button).clicked() {
                 submit = true;
             }
-            if text_button(ui, "Cancel", TEXT_SECONDARY).clicked() {
+            if text_button(ui, "Cancel", t.text_secondary).clicked() {
                 actions.push(Action::CloseAddProject);
             }
         });
