@@ -1,6 +1,6 @@
 # Code | SSH: servers and snippets in Blaze — design
 
-Status: draft for the owner's approval (2026-12-07). Checked by a builder read-through; its two fixes are in.
+Status: approved by the owner (2026-12-07). Checked by a builder read-through; its two fixes are in.
 
 ## Why
 
