@@ -9,7 +9,7 @@ use egui::{
 };
 
 use crate::app::{Action, App};
-use crate::config::Project;
+use crate::config::{Project, ThemeChoice};
 use crate::memory::format_memory;
 use crate::model::{LiveRef, Row, When, session_rows};
 use crate::project_info::display_path;
@@ -26,7 +26,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         .frame(Frame::new().fill(t.bg_panel))
         .show(ui, |ui| {
             brand(ui);
-            totals(app, ui);
+            totals(app, ui, actions);
             CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
                 projects(app, ui, actions);
                 ui.add_space(10.0);
@@ -57,7 +57,7 @@ fn brand(ui: &mut Ui) {
         });
 }
 
-fn totals(app: &App, ui: &mut Ui) {
+fn totals(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let t = colors(ui);
     Panel::bottom("totals")
         .exact_size(36.0)
@@ -77,12 +77,20 @@ fn totals(app: &App, ui: &mut Ui) {
                     ui.label(small(" · ".to_owned(), t.text_faint));
                     ui.label(small(format!("{waiting} needs you"), t.needs_you));
                 }
-                if let Some(bytes) = app.memory.bytes() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let choice = app.cfg.ui.theme;
+                    if text_button(ui, theme_label(choice), t.text_faint)
+                        .on_hover_text(theme_tooltip(choice))
+                        .clicked()
+                    {
+                        actions.push(Action::CycleTheme);
+                    }
+                    if let Some(bytes) = app.memory.bytes() {
+                        ui.label(small(" · ".to_owned(), t.text_faint));
                         ui.label(small(format_memory(bytes), t.text_faint))
                             .on_hover_text("Memory Blaze itself uses (not counting claude)");
-                    });
-                }
+                    }
+                });
             });
         });
 }
@@ -419,4 +427,60 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
             ui.close();
         }
     });
+}
+
+/// The footer button's text for each setting.
+fn theme_label(choice: ThemeChoice) -> &'static str {
+    match choice {
+        ThemeChoice::System => "◐ System",
+        ThemeChoice::Light => "☀ Light",
+        ThemeChoice::Dark => "☾ Dark",
+    }
+}
+
+/// What the next click does.
+fn theme_tooltip(choice: ThemeChoice) -> &'static str {
+    match choice {
+        ThemeChoice::System => "Follows your system setting. Click for Light.",
+        ThemeChoice::Light => "Always light. Click for Dark.",
+        ThemeChoice::Dark => "Always dark. Click to follow your system.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_theme_button_cycles_system_light_dark() {
+        let order: Vec<_> = std::iter::successors(Some(ThemeChoice::System), |t| Some(t.next()))
+            .take(4)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ThemeChoice::System,
+                ThemeChoice::Light,
+                ThemeChoice::Dark,
+                ThemeChoice::System
+            ]
+        );
+        assert_eq!(theme_label(ThemeChoice::System), "◐ System");
+        assert_eq!(theme_label(ThemeChoice::Light), "☀ Light");
+        assert_eq!(theme_label(ThemeChoice::Dark), "☾ Dark");
+    }
+
+    #[test]
+    fn the_bundled_fonts_draw_the_theme_symbols() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        // The fonts take effect from the next frame.
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        for symbol in ["◐", "☀", "☾"] {
+            let found = ctx.fonts_mut(|f| f.has_glyphs(&ui_font(SMALL_SIZE), symbol));
+            assert!(found, "{symbol}");
+        }
+    }
 }

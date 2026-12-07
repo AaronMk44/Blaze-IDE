@@ -160,6 +160,8 @@ pub enum Action {
     OpenFile(PathBuf),
     CopyText(String),
     CloseQuickOpen,
+    /// Footer button: System → Light → Dark → System.
+    CycleTheme,
 }
 
 pub struct App {
@@ -201,7 +203,6 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
         let font = theme::install_fonts(ctx);
-        theme::apply_style(ctx, egui::ThemePreference::Dark);
 
         let cfg_path = config::default_path();
         let loaded = match cfg_path.as_deref() {
@@ -212,6 +213,8 @@ impl App {
             },
         };
         let mut cfg = loaded.config;
+        theme::apply_style(ctx, cfg.ui.theme.preference());
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(cfg.ui.theme.title_bar()));
         if cfg
             .ui
             .active_project
@@ -671,6 +674,13 @@ impl App {
             }
             Action::CopyId(session) => ctx.copy_text(session),
             Action::DismissNotice => self.notice = None,
+            Action::CycleTheme => {
+                let choice = self.cfg.ui.theme.next();
+                self.cfg.ui.theme = choice;
+                ctx.set_theme(choice.preference());
+                ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(choice.title_bar()));
+                self.cfg_dirty = true;
+            }
             Action::ToggleDir(dir) => {
                 if let Some(pf) = self.active_files()
                     && let Some(dir) = pf.tree.toggle(&dir)

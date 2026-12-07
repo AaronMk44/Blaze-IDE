@@ -38,6 +38,9 @@ cargo test -p blaze            # config, launch args, session rows, workers
   prompt or a question). The window title counts them, and the taskbar flashes when a session
   you aren't looking at starts waiting.
 - The footer shows how many sessions run, how many need you, and Blaze's own memory use.
+- Light and dark: the button at the right of the footer switches System → Light → Dark.
+  System follows your Windows setting. The choice is saved as `theme` under `[ui]` in
+  `config.toml`. The terminal stays dark in both.
 
 ### Keyboard shortcuts
 

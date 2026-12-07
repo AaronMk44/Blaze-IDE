@@ -43,6 +43,54 @@ pub struct UiState {
     pub active_session: HashMap<String, String>,
     /// Code tabs left open, per project id.
     pub open_tabs: HashMap<String, OpenTabs>,
+    /// System, Light or Dark.
+    #[serde(deserialize_with = "any_theme")]
+    pub theme: ThemeChoice,
+}
+
+/// Any value loads: one that isn't "system", "light" or "dark" means System, so a typo
+/// can't stop the rest of the file from loading.
+fn any_theme<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ThemeChoice, D::Error> {
+    let value = toml::Value::deserialize(d)?;
+    Ok(value.try_into().unwrap_or_default())
+}
+
+/// The look: follow Windows, or always light, or always dark.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    /// The footer button's order: System → Light → Dark → System.
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    pub fn preference(self) -> egui::ThemePreference {
+        match self {
+            Self::System => egui::ThemePreference::System,
+            Self::Light => egui::ThemePreference::Light,
+            Self::Dark => egui::ThemePreference::Dark,
+        }
+    }
+
+    /// For the Windows title bar.
+    pub fn title_bar(self) -> egui::SystemTheme {
+        match self {
+            Self::System => egui::SystemTheme::SystemDefault,
+            Self::Light => egui::SystemTheme::Light,
+            Self::Dark => egui::SystemTheme::Dark,
+        }
+    }
 }
 
 /// A project's open code tabs: paths relative to the project, with `/` separators.
@@ -64,6 +112,7 @@ impl Default for UiState {
             active_project: None,
             active_session: HashMap::new(),
             open_tabs: HashMap::new(),
+            theme: ThemeChoice::System,
         }
     }
 }
@@ -258,5 +307,47 @@ mod tests {
         let p = c.find_by_path(Path::new("/code/blog/")).unwrap();
         assert_eq!(p.name, "blog");
         assert!(c.find_by_path(Path::new("/code/other")).is_none());
+    }
+
+    #[test]
+    fn the_theme_saves_and_loads() {
+        let mut c = Config::default();
+        c.ui.theme = ThemeChoice::Light;
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("theme = \"light\""), "{text}");
+        assert_eq!(
+            toml::from_str::<Config>(&text).unwrap().ui.theme,
+            ThemeChoice::Light
+        );
+    }
+
+    #[test]
+    fn a_missing_theme_means_system() {
+        let c: Config = toml::from_str("[ui]\nright_open = false\n").unwrap();
+        assert_eq!(c.ui.theme, ThemeChoice::System);
+    }
+
+    #[test]
+    fn a_bad_theme_keeps_the_other_settings() {
+        for bad in ["\"purple\"", "5", "\"\"", "\"LIGHT \"", "[1, 2]"] {
+            let text = format!(
+                "[[projects]]\nid = \"p\"\nname = \"Garden\"\npath = \"/tmp/garden\"\n\n[ui]\ntheme = {bad}\nright_open = false\n"
+            );
+            let c: Config = toml::from_str(&text).unwrap_or_else(|e| panic!("{bad}: {e}"));
+            assert_eq!(c.ui.theme, ThemeChoice::System, "{bad}");
+            assert_eq!(c.projects.len(), 1, "{bad}");
+            assert!(!c.ui.right_open, "{bad}");
+        }
+    }
+
+    #[test]
+    fn theme_choice_maps_to_egui_and_the_title_bar() {
+        use egui::{SystemTheme, ThemePreference};
+        assert_eq!(ThemeChoice::System.preference(), ThemePreference::System);
+        assert_eq!(ThemeChoice::Light.preference(), ThemePreference::Light);
+        assert_eq!(ThemeChoice::Dark.preference(), ThemePreference::Dark);
+        assert_eq!(ThemeChoice::System.title_bar(), SystemTheme::SystemDefault);
+        assert_eq!(ThemeChoice::Light.title_bar(), SystemTheme::Light);
+        assert_eq!(ThemeChoice::Dark.title_bar(), SystemTheme::Dark);
     }
 }
