@@ -18,11 +18,12 @@ use crate::timefmt::{ago_short, local, secs_since, session_when, started};
 use crate::ui::widgets::*;
 
 pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     let panel = Panel::left("sidebar")
         .resizable(true)
         .default_size(app.cfg.ui.left_width)
         .size_range(240.0..=420.0)
-        .frame(Frame::new().fill(BG_PANEL))
+        .frame(Frame::new().fill(t.bg_panel))
         .show(ui, |ui| {
             brand(ui);
             totals(app, ui);
@@ -42,6 +43,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
 }
 
 fn brand(ui: &mut Ui) {
+    let t = colors(ui);
     Panel::top("brand")
         .exact_size(44.0)
         .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
@@ -50,12 +52,13 @@ fn brand(ui: &mut Ui) {
                 let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                 crate::logo::paint_bolt(ui.painter(), rect);
                 ui.add_space(2.0);
-                ui.label(RichText::new("Blaze").font(strong_font(14.0)).color(TEXT));
+                ui.label(RichText::new("Blaze").font(strong_font(14.0)).color(t.text));
             });
         });
 }
 
 fn totals(app: &App, ui: &mut Ui) {
+    let t = colors(ui);
     Panel::bottom("totals")
         .exact_size(36.0)
         .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
@@ -66,17 +69,17 @@ fn totals(app: &App, ui: &mut Ui) {
                 let running = app.total_running();
                 let waiting = app.total_needs_you();
                 if running == 0 {
-                    ui.label(small("Nothing running".to_owned(), TEXT_FAINT));
+                    ui.label(small("Nothing running".to_owned(), t.text_faint));
                 } else {
-                    ui.label(small(format!("{running} running"), RUNNING));
+                    ui.label(small(format!("{running} running"), t.running));
                 }
                 if waiting > 0 {
-                    ui.label(small(" · ".to_owned(), TEXT_FAINT));
-                    ui.label(small(format!("{waiting} needs you"), NEEDS_YOU));
+                    ui.label(small(" · ".to_owned(), t.text_faint));
+                    ui.label(small(format!("{waiting} needs you"), t.needs_you));
                 }
                 if let Some(bytes) = app.memory.bytes() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(small(format_memory(bytes), TEXT_FAINT))
+                        ui.label(small(format_memory(bytes), t.text_faint))
                             .on_hover_text("Memory Blaze itself uses (not counting claude)");
                     });
                 }
@@ -85,10 +88,11 @@ fn totals(app: &App, ui: &mut Ui) {
 }
 
 fn projects(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
-        ui.label(section_label("Projects"));
+        ui.label(section_label("Projects", t));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(12.0);
             if plus_button(ui).clicked() {
@@ -101,7 +105,9 @@ fn projects(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     if app.cfg.projects.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(16.0);
-            ui.label(RichText::new("No projects yet. Click + to add a folder.").color(TEXT_FAINT));
+            ui.label(
+                RichText::new("No projects yet. Click + to add a folder.").color(t.text_faint),
+            );
         });
         return;
     }
@@ -119,6 +125,7 @@ fn project_row(
     active: bool,
     actions: &mut Vec<Action>,
 ) {
+    let t = colors(ui);
     let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let rect = outer.shrink2(vec2(8.0, 1.0));
 
@@ -129,8 +136,8 @@ fn project_row(
             rect,
             TextEdit::singleline(text)
                 .font(ui_font(UI_SIZE))
-                .text_color(TEXT)
-                .background_color(BG_INPUT)
+                .text_color(t.text)
+                .background_color(t.bg_input)
                 .margin(Margin::symmetric(10, 6)),
         );
         if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -152,22 +159,22 @@ fn project_row(
         Sense::click(),
     );
     let painter = ui.painter();
-    row_background(painter, rect, active, response.hovered());
+    row_background(painter, rect, active, response.hovered(), t);
 
     // Badge on the right: "needs you", else "N running", else how long ago the last
     // session was active.
     let running = app.running_in(&project.id);
     let missing = app.is_missing(&project.id);
     let (badge, color) = if app.needs_you_in(&project.id) > 0 {
-        ("needs you".to_owned(), NEEDS_YOU)
+        ("needs you".to_owned(), t.needs_you)
     } else if missing && running == 0 {
-        ("folder gone".to_owned(), ERROR)
+        ("folder gone".to_owned(), t.error)
     } else if running > 0 {
-        (format!("{running} running"), RUNNING)
-    } else if let Some(t) = app.last_activity(&project.id) {
-        (ago_short(secs_since(t)), TEXT_FAINT)
+        (format!("{running} running"), t.running)
+    } else if let Some(at) = app.last_activity(&project.id) {
+        (ago_short(secs_since(at)), t.text_faint)
     } else {
-        (String::new(), TEXT_FAINT)
+        (String::new(), t.text_faint)
     };
     let badge = painter.layout_no_wrap(badge, ui_font(SMALL_SIZE), color);
     let badge_pos = pos2(
@@ -182,10 +189,10 @@ fn project_row(
     painter.galley(badge_pos, badge, color);
 
     let (font, color) = match (active, missing) {
-        (true, false) => (strong_font(UI_SIZE), TEXT),
-        (true, true) => (strong_font(UI_SIZE), TEXT_MUTED),
-        (false, false) => (ui_font(UI_SIZE), TEXT_SECONDARY),
-        (false, true) => (ui_font(UI_SIZE), TEXT_FAINT),
+        (true, false) => (strong_font(UI_SIZE), t.text),
+        (true, true) => (strong_font(UI_SIZE), t.text_muted),
+        (false, false) => (ui_font(UI_SIZE), t.text_secondary),
+        (false, true) => (ui_font(UI_SIZE), t.text_faint),
     };
     let name = one_line(
         ui,
@@ -225,17 +232,18 @@ fn project_row(
 }
 
 fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     let Some(project) = app.active_project().cloned() else {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(16.0);
-            ui.label(RichText::new("Add a project to see its sessions.").color(TEXT_FAINT));
+            ui.label(RichText::new("Add a project to see its sessions.").color(t.text_faint));
         });
         return;
     };
 
     ui.horizontal(|ui| {
         ui.add_space(16.0);
-        let mut label = section_label(&format!("Sessions · {}", project.name));
+        let mut label = section_label(&format!("Sessions · {}", project.name), t);
         label.wrap.max_width = ui.available_width() - 16.0;
         label.wrap.max_rows = 1;
         label.wrap.overflow_character = Some('…');
@@ -286,7 +294,7 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    ui.label(section_label(label));
+                    ui.label(section_label(label, t));
                 });
                 ui.add_space(2.0);
                 for row in group {
@@ -309,13 +317,14 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(16.0);
-                    ui.label(RichText::new(text).color(TEXT_FAINT));
+                    ui.label(RichText::new(text).color(t.text_faint));
                 });
             }
         });
 }
 
 fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     let preview = row
         .preview
         .as_deref()
@@ -330,12 +339,12 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
     );
 
     let painter = ui.painter();
-    row_background(painter, rect, selected, response.hovered());
+    row_background(painter, rect, selected, response.hovered(), t);
     if selected {
         painter.rect_stroke(
             rect,
             RADIUS,
-            Stroke::new(1.0, BORDER_INPUT),
+            Stroke::new(1.0, t.border_input),
             StrokeKind::Inside,
         );
     }
@@ -344,13 +353,17 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
     let width = rect.right() - 10.0 - x;
     let mut y = rect.top() + 8.0;
     if row.running {
-        let color = if row.needs_you { NEEDS_YOU } else { RUNNING };
+        let color = if row.needs_you {
+            t.needs_you
+        } else {
+            t.running
+        };
         dot(painter, pos2(rect.left() + 13.0, y + 8.0), color);
     }
     let (font, color) = if row.running {
-        (strong_font(UI_SIZE), TEXT)
+        (strong_font(UI_SIZE), t.text)
     } else {
-        (ui_font(UI_SIZE), TEXT_SECONDARY)
+        (ui_font(UI_SIZE), t.text_secondary)
     };
     painter.galley(
         pos2(x, y),
@@ -361,14 +374,14 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
     if let Some(p) = preview {
         painter.galley(
             pos2(x, y),
-            one_line(ui, p, ui_font(12.0), TEXT_MUTED, width),
-            TEXT_MUTED,
+            one_line(ui, p, ui_font(12.0), t.text_muted, width),
+            t.text_muted,
         );
         y += 18.0;
     }
     let when = match row.when {
-        When::Started(t) => started(local(t)),
-        When::LastActive(t) => session_when(local(t), local(SystemTime::now())),
+        When::Started(at) => started(local(at)),
+        When::LastActive(at) => session_when(local(at), local(SystemTime::now())),
     };
     let meta = match &row.branch {
         Some(branch) => format!("{branch} · {when}"),
@@ -376,8 +389,8 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
     };
     painter.galley(
         pos2(x, y + 1.0),
-        one_line(ui, &meta, ui_font(SMALL_SIZE), TEXT_FAINT, width),
-        TEXT_FAINT,
+        one_line(ui, &meta, ui_font(SMALL_SIZE), t.text_faint, width),
+        t.text_faint,
     );
 
     if response.clicked() {

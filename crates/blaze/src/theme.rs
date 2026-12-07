@@ -12,6 +12,7 @@ const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
+#[allow(dead_code)] // the old constants go in Task 4 of the light-theme plan
 pub const BG_WINDOW: Color32 = hex(0x121316);
 pub const BG_TERMINAL: Color32 = hex(0x0F1012);
 pub const BG_PANEL: Color32 = hex(0x18191D);
@@ -37,6 +38,7 @@ pub const BG_INPUT: Color32 = hex(0x131417);
 /// Dark text on accent buttons.
 pub const ON_ACCENT: Color32 = hex(0x1E140D);
 /// Darker half of the logo bolt.
+#[allow(dead_code)] // the old constants go in Task 4 of the light-theme plan
 pub const ACCENT_DEEP: Color32 = hex(0xC8743F);
 /// Detection box: green (sessions found) and red (problem) tints.
 pub const OK_FILL: Color32 = hex(0x17241C);
@@ -335,18 +337,15 @@ pub const LIGHT: Colors = Colors {
 };
 
 /// The set for `ui`: dark or light, by its style.
-#[allow(dead_code)] // used from Task 2 of the light-theme plan
 pub fn colors(ui: &egui::Ui) -> &'static Colors {
     colors_of(ui.visuals().dark_mode)
 }
 
-#[allow(dead_code)] // used from Task 2 of the light-theme plan
 pub fn colors_of(dark: bool) -> &'static Colors {
     if dark { &DARK } else { &LIGHT }
 }
 
 /// Give `ui` (and everything inside it) the dark style, whatever the window's theme.
-#[allow(dead_code)] // used from Task 2 of the light-theme plan
 pub fn use_dark(ui: &mut egui::Ui) {
     let dark = ui.ctx().style_of(Theme::Dark);
     ui.set_style(dark);

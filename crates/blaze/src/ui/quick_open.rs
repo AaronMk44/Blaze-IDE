@@ -184,7 +184,7 @@ fn results(ui: &mut Ui, open: &mut QuickOpen, list: &AllFiles) -> Option<usize> 
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
                 let selected = i == open.selected;
-                row_background(ui.painter(), rect, selected, response.hovered());
+                row_background(ui.painter(), rect, selected, response.hovered(), colors(ui));
                 let job = row_text(&list.files[hit.index], &hit.positions, rect.width() - 20.0);
                 let galley = ui.painter().layout_job(job);
                 let y = rect.center().y - galley.size().y / 2.0;

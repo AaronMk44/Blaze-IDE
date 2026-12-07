@@ -3,8 +3,9 @@
 
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
 
-use crate::theme::{ACCENT, ACCENT_DEEP};
-
+/// The bolt keeps one look in both themes (the window icon stays dark).
+const BOLT: Color32 = Color32::from_rgb(0xE8, 0x95, 0x5F);
+const BOLT_DEEP: Color32 = Color32::from_rgb(0xC8, 0x74, 0x3F);
 const BACKGROUND: Color32 = Color32::from_rgb(0x1E, 0x1F, 0x23);
 /// Corner radius of the icon's square, as a share of its size.
 const CORNER: f32 = 0.17;
@@ -15,7 +16,7 @@ const LOWER: [[f32; 2]; 3] = [[0.506, 0.463], [0.767, 0.463], [0.392, 0.923]];
 
 /// Draw the bolt alone (no square) into `rect`.
 pub fn paint_bolt(painter: &Painter, rect: Rect) {
-    for (tri, color) in [(UPPER, ACCENT), (LOWER, ACCENT_DEEP)] {
+    for (tri, color) in [(UPPER, BOLT), (LOWER, BOLT_DEEP)] {
         let points = tri.iter().map(|p| place(rect, *p)).collect();
         painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
     }
@@ -74,9 +75,9 @@ fn color_at(x: f32, y: f32) -> Option<Color32> {
         return None;
     }
     if in_triangle(x, y, LOWER) {
-        Some(ACCENT_DEEP)
+        Some(BOLT_DEEP)
     } else if in_triangle(x, y, UPPER) {
-        Some(ACCENT)
+        Some(BOLT)
     } else {
         Some(BACKGROUND)
     }
@@ -114,12 +115,9 @@ mod tests {
         assert_eq!(&bg, &[0x1E, 0x1F, 0x23, 255]);
         // Inside the upper triangle, near its middle.
         let upper = pixel(&icon, (0.45 * 64.0) as u32, (0.45 * 64.0) as u32);
-        assert_eq!(&upper[..3], &[ACCENT.r(), ACCENT.g(), ACCENT.b()]);
+        assert_eq!(&upper[..3], &[BOLT.r(), BOLT.g(), BOLT.b()]);
         // Inside the lower triangle.
         let lower = pixel(&icon, (0.55 * 64.0) as u32, (0.6 * 64.0) as u32);
-        assert_eq!(
-            &lower[..3],
-            &[ACCENT_DEEP.r(), ACCENT_DEEP.g(), ACCENT_DEEP.b()]
-        );
+        assert_eq!(&lower[..3], &[BOLT_DEEP.r(), BOLT_DEEP.g(), BOLT_DEEP.b()]);
     }
 }

@@ -260,7 +260,10 @@ fn history_box(
             Frame::new()
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    ui.label(section_label("Other folders with Claude history"));
+                    ui.label(section_label(
+                        "Other folders with Claude history",
+                        colors(ui),
+                    ));
                 });
             ScrollArea::vertical().max_height(162.0).show(ui, |ui| {
                 // Rows sit flush; the dividers separate them. (3 rows = exactly 162 px, no scrollbar.)

@@ -2,9 +2,7 @@
 //! (BLAZE_SPEC.md §4.2).
 
 use blaze_term::TerminalView;
-use egui::{
-    Align, CentralPanel, Color32, Frame, Layout, Margin, Panel, RichText, Sense, Ui, pos2, vec2,
-};
+use egui::{Align, CentralPanel, Frame, Layout, Margin, Panel, RichText, Sense, Ui, pos2, vec2};
 
 use crate::app::{Action, App};
 use crate::config::Project;
@@ -41,10 +39,11 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
 }
 
 fn notice_bar(ui: &mut Ui, text: &str, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     Panel::top("notice")
         .frame(
             Frame::new()
-                .fill(BAD_FILL)
+                .fill(t.bad_fill)
                 .inner_margin(Margin::symmetric(16, 8)),
         )
         .show(ui, |ui| {
@@ -54,7 +53,7 @@ fn notice_bar(ui: &mut Ui, text: &str, actions: &mut Vec<Action>) {
                         actions.push(Action::DismissNotice);
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).color(ERROR)).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).color(t.error)).wrap());
                     });
                 });
             });
@@ -62,6 +61,7 @@ fn notice_bar(ui: &mut Ui, text: &str, actions: &mut Vec<Action>) {
 }
 
 fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     let live = app.live_index(id).map(|i| &app.live[i]);
     let meta = app.meta(&project.id, id);
     let running = live.is_some_and(|l| l.running());
@@ -85,7 +85,7 @@ fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec
 
     Panel::top("session_header")
         .exact_size(52.0)
-        .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin {
+        .frame(Frame::new().fill(t.bg_window).inner_margin(Margin {
             left: 18,
             right: 14,
             top: 0,
@@ -118,30 +118,23 @@ fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec
                 let mut x = rest.left();
                 if running {
                     let waiting = live.is_some_and(|l| l.needs_you());
-                    let color = if waiting { NEEDS_YOU } else { RUNNING };
+                    let color = if waiting { t.needs_you } else { t.running };
                     dot(painter, pos2(x + 3.0, rest.center().y - 8.0), color);
                     x += 14.0;
                 }
                 let width = rest.right() - 12.0 - x;
-                let title = one_line(ui, &title, strong_font(14.0), TEXT, width);
-                painter.galley(pos2(x, rest.center().y - 17.0), title, TEXT);
-                let sub = one_line(ui, &sub, mono_font(11.5), TEXT_FAINT, width);
-                painter.galley(pos2(x, rest.center().y + 3.0), sub, TEXT_FAINT);
+                let title = one_line(ui, &title, strong_font(14.0), t.text, width);
+                painter.galley(pos2(x, rest.center().y - 17.0), title, t.text);
+                let sub = one_line(ui, &sub, mono_font(11.5), t.text_faint, width);
+                painter.galley(pos2(x, rest.center().y + 3.0), sub, t.text_faint);
             });
         });
 }
 
 fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec<Action>) {
     let has_meta = app.meta(&project.id, id).is_some();
-    let terminal_frame = Frame::new().fill(BG_TERMINAL).inner_margin(Margin {
-        left: 14,
-        right: 6,
-        top: 8,
-        bottom: 6,
-    });
-    CentralPanel::default()
-        .frame(terminal_frame)
-        .show(ui, |ui| {
+    CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+        terminal_frame_ui(ui, |ui| {
             let Some(i) = app.live_index(id) else {
                 not_running(ui, id, has_meta, actions);
                 return;
@@ -162,6 +155,7 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
             }
             TerminalView::new(term, &app.font).show(ui);
         });
+    });
 }
 
 /// "Session ended — Resume", above the kept terminal contents.
@@ -172,8 +166,9 @@ fn ended_banner(
     exit_code: Option<i32>,
     actions: &mut Vec<Action>,
 ) {
+    let t = colors(ui);
     Frame::new()
-        .fill(Color32::from_rgb(0x1C, 0x1D, 0x21))
+        .fill(t.banner)
         .corner_radius(RADIUS)
         .inner_margin(Margin::symmetric(12, 6))
         .show(ui, |ui| {
@@ -183,13 +178,13 @@ fn ended_banner(
                     .filter(|c| *c != 0)
                     .map(|c| format!(" (exit code {c})"))
                     .unwrap_or_default();
-                ui.label(RichText::new(format!("Session ended{code} —")).color(TEXT_MUTED));
+                ui.label(RichText::new(format!("Session ended{code} —")).color(t.text_muted));
                 if has_meta {
-                    if ui.link(RichText::new("Resume").color(ACCENT)).clicked() {
+                    if ui.link(RichText::new("Resume").color(t.accent)).clicked() {
                         actions.push(Action::Resume(id.to_owned()));
                     }
                 } else if ui
-                    .link(RichText::new("Start a new session").color(ACCENT))
+                    .link(RichText::new("Start a new session").color(t.accent))
                     .clicked()
                 {
                     actions.push(Action::NewSession);
@@ -200,16 +195,17 @@ fn ended_banner(
 }
 
 fn not_running(ui: &mut Ui, id: &str, has_meta: bool, actions: &mut Vec<Action>) {
+    let t = colors(ui);
     centered(ui, |ui| {
         ui.label(
             RichText::new("This session isn't running.")
                 .font(strong_font(15.0))
-                .color(TEXT),
+                .color(t.text),
         );
         ui.add_space(4.0);
         ui.label(
             RichText::new("Resume it to pick up where you left off, or fork a copy.")
-                .color(TEXT_FAINT),
+                .color(t.text_faint),
         );
         ui.add_space(14.0);
         if has_meta {
@@ -217,7 +213,7 @@ fn not_running(ui: &mut Ui, id: &str, has_meta: bool, actions: &mut Vec<Action>)
                 actions.push(Action::Resume(id.to_owned()));
             }
             ui.add_space(4.0);
-            if text_button(ui, "Fork a copy", TEXT_SECONDARY).clicked() {
+            if text_button(ui, "Fork a copy", t.text_secondary).clicked() {
                 actions.push(Action::Fork(id.to_owned()));
             }
         }
@@ -225,9 +221,10 @@ fn not_running(ui: &mut Ui, id: &str, has_meta: bool, actions: &mut Vec<Action>)
 }
 
 fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Action>) {
-    CentralPanel::default().frame(Frame::new().fill(BG_WINDOW)).show(ui, |ui| {
+    let t = colors(ui);
+    CentralPanel::default().frame(Frame::new().fill(t.bg_window)).show(ui, |ui| {
         centered(ui, |ui| {
-            ui.label(RichText::new(&project.name).font(strong_font(18.0)).color(TEXT));
+            ui.label(RichText::new(&project.name).font(strong_font(18.0)).color(t.text));
             ui.add_space(4.0);
             let count = app.sessions.get(&project.id).map(|s| s.list.len()).unwrap_or(0);
             let hint = match count {
@@ -235,14 +232,14 @@ fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Actio
                 1 => "Pick the session on the left to resume it, or start a new one.".to_owned(),
                 n => format!("Pick one of the {n} sessions on the left to resume it, or start a new one."),
             };
-            ui.label(RichText::new(hint).color(TEXT_FAINT));
+            ui.label(RichText::new(hint).color(t.text_faint));
             ui.add_space(14.0);
             if accent_button(ui, "+ New session").clicked() {
                 actions.push(Action::NewSession);
             }
             if let Err(e) = &app.claude {
                 ui.add_space(10.0);
-                ui.label(RichText::new(e).color(ERROR));
+                ui.label(RichText::new(e).color(t.error));
             }
             ui.add_space(22.0);
             shortcut_hints(ui);
@@ -250,7 +247,7 @@ fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Actio
             ui.label(
                 RichText::new("Right-click a session to fork it or copy its ID. Running sessions keep running when you switch.")
                     .size(SMALL_SIZE)
-                    .color(TEXT_FAINT),
+                    .color(t.text_faint),
             );
         });
     });
@@ -258,6 +255,7 @@ fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Actio
 
 /// The keyboard shortcuts, one per line.
 fn shortcut_hints(ui: &mut Ui) {
+    let t = colors(ui);
     let ctrl = if cfg!(target_os = "macos") {
         "⌘"
     } else {
@@ -276,9 +274,9 @@ fn shortcut_hints(ui: &mut Ui) {
     ];
     for (keys, what) in rows {
         let mut job = egui::text::LayoutJob::default();
-        let key_format = egui::TextFormat::simple(mono_font(SMALL_SIZE), TEXT_SECONDARY);
+        let key_format = egui::TextFormat::simple(mono_font(SMALL_SIZE), t.text_secondary);
         job.append(&keys, 0.0, key_format);
-        let text_format = egui::TextFormat::simple(ui_font(SMALL_SIZE), TEXT_FAINT);
+        let text_format = egui::TextFormat::simple(ui_font(SMALL_SIZE), t.text_faint);
         job.append(what, 8.0, text_format);
         ui.label(job);
     }
@@ -287,25 +285,26 @@ fn shortcut_hints(ui: &mut Ui) {
         ui.label(
             RichText::new("Inside a session add Shift (Ctrl+Shift+N, P, B, W): Claude Code uses the Ctrl ones.")
                 .size(SMALL_SIZE)
-                .color(TEXT_FAINT),
+                .color(t.text_faint),
         );
     }
 }
 
 /// The project's folder was deleted or moved.
 fn missing_folder(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Action>) {
-    CentralPanel::default().frame(Frame::new().fill(BG_WINDOW)).show(ui, |ui| {
+    let t = colors(ui);
+    CentralPanel::default().frame(Frame::new().fill(t.bg_window)).show(ui, |ui| {
         centered(ui, |ui| {
-            ui.label(RichText::new(&project.name).font(strong_font(18.0)).color(TEXT));
+            ui.label(RichText::new(&project.name).font(strong_font(18.0)).color(t.text));
             ui.add_space(4.0);
-            ui.label(RichText::new("This project's folder is gone.").color(ERROR));
+            ui.label(RichText::new("This project's folder is gone.").color(t.error));
             ui.add_space(8.0);
             let path = crate::project_info::display_path(&project.path, app.home.as_deref());
-            ui.label(RichText::new(path).font(mono_font(MONO_SIZE)).color(TEXT_SECONDARY));
+            ui.label(RichText::new(path).font(mono_font(MONO_SIZE)).color(t.text_secondary));
             ui.add_space(8.0);
             ui.label(
                 RichText::new("It was deleted, moved or renamed, or its drive isn't connected. Blaze looks again every 30 seconds. Your Claude sessions are untouched.")
-                    .color(TEXT_FAINT),
+                    .color(t.text_faint),
             );
             ui.add_space(16.0);
             if app.running_in(&project.id) == 0
@@ -320,16 +319,17 @@ fn missing_folder(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<A
 }
 
 fn welcome(ui: &mut Ui, actions: &mut Vec<Action>) {
-    CentralPanel::default().frame(Frame::new().fill(BG_WINDOW)).show(ui, |ui| {
+    let t = colors(ui);
+    CentralPanel::default().frame(Frame::new().fill(t.bg_window)).show(ui, |ui| {
         centered(ui, |ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
             crate::logo::paint_bolt(ui.painter(), rect);
             ui.add_space(10.0);
-            ui.label(RichText::new("Welcome to Blaze").font(strong_font(20.0)).color(TEXT));
+            ui.label(RichText::new("Welcome to Blaze").font(strong_font(20.0)).color(t.text));
             ui.add_space(4.0);
             ui.label(
                 RichText::new("Add a project folder. Any Claude sessions you've already run there show up straight away.")
-                    .color(TEXT_FAINT),
+                    .color(t.text_faint),
             );
             ui.add_space(16.0);
             if accent_button(ui, "+ Add project").clicked() {
@@ -346,4 +346,57 @@ fn centered(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         ui.set_max_width(460.0);
         add(ui);
     });
+}
+
+/// The terminal's dark frame: always the dark style, whatever the window's theme.
+fn terminal_frame_ui(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.scope(|ui| {
+        use_dark(ui);
+        let t = colors(ui);
+        Frame::new()
+            .fill(t.bg_terminal)
+            .inner_margin(Margin {
+                left: 14,
+                right: 6,
+                top: 8,
+                bottom: 6,
+            })
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                add(ui)
+            });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{has_fill, has_text_color, shapes};
+    use egui::ThemePreference;
+
+    #[test]
+    fn the_welcome_screen_follows_the_theme() {
+        for (pref, set) in [
+            (ThemePreference::Light, &LIGHT),
+            (ThemePreference::Dark, &DARK),
+        ] {
+            let s = shapes(pref, |ui| welcome(ui, &mut Vec::new()));
+            assert!(has_fill(&s, set.bg_window), "{pref:?}");
+            assert!(has_text_color(&s, set.text), "{pref:?}");
+        }
+    }
+
+    #[test]
+    fn the_terminal_frame_stays_dark_in_a_light_window() {
+        let s = shapes(ThemePreference::Light, |ui| {
+            terminal_frame_ui(ui, |ui| not_running(ui, "id", true, &mut Vec::new()));
+        });
+        assert!(has_fill(&s, DARK.bg_terminal));
+        assert!(has_text_color(&s, DARK.text)); // "This session isn't running."
+        assert!(has_fill(&s, DARK.accent)); // the Resume button
+        assert!(
+            !has_text_color(&s, LIGHT.text),
+            "light text inside the dark frame"
+        );
+    }
 }

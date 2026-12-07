@@ -77,7 +77,7 @@ fn header(ui: &mut Ui, changed: usize) {
         .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(section_label("Files"));
+                ui.label(section_label("Files", colors(ui)));
                 if changed > 0 {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(

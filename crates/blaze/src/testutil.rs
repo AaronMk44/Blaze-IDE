@@ -56,3 +56,59 @@ pub fn in_process_helper() -> (
     });
     (launch, ended)
 }
+
+/// Draw `f` in an 800×600 window using `preference` (fonts and Blaze's styles installed)
+/// and return every painted shape.
+pub fn shapes(preference: egui::ThemePreference, f: impl FnMut(&mut egui::Ui)) -> Vec<egui::Shape> {
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply_style(&ctx, preference);
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        )),
+        ..Default::default()
+    };
+    // The fonts take effect from the next frame.
+    ctx.run_ui(input(), |_| {}).textures_delta.clear();
+    let mut output = ctx.run_ui(input(), f);
+    output.textures_delta.clear(); // no painter here
+    output.shapes.into_iter().map(|s| s.shape).collect()
+}
+
+/// Every shape, with `Shape::Vec`s opened up.
+fn flat(shapes: &[egui::Shape]) -> Vec<&egui::Shape> {
+    let mut out = Vec::new();
+    for shape in shapes {
+        match shape {
+            egui::Shape::Vec(inner) => out.extend(flat(inner)),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Some rectangle is filled with `color`.
+pub fn has_fill(shapes: &[egui::Shape], color: egui::Color32) -> bool {
+    flat(shapes)
+        .into_iter()
+        .any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == color))
+}
+
+/// Some text is drawn in `color` (a section's own color, or the fallback for sections
+/// without one, or an override).
+pub fn has_text_color(shapes: &[egui::Shape], color: egui::Color32) -> bool {
+    flat(shapes).into_iter().any(|s| {
+        let egui::Shape::Text(t) = s else {
+            return false;
+        };
+        if t.override_text_color == Some(color) {
+            return true;
+        }
+        t.galley.job.sections.iter().any(|section| {
+            let own = section.format.color;
+            own == color || (own == egui::Color32::PLACEHOLDER && t.fallback_color == color)
+        })
+    })
+}
