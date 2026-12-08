@@ -4,5 +4,6 @@
 pub mod config_writer;
 pub mod files;
 pub mod folder_picker;
+pub mod git;
 pub mod preview;
 pub mod sessions;
