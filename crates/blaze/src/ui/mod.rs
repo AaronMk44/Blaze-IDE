@@ -2,7 +2,10 @@
 
 pub mod add_project;
 pub mod close_prompt;
+pub mod confirm;
+pub mod diff_view;
 pub mod files_panel;
+pub mod git_tab;
 pub mod preview;
 pub mod quick_open;
 pub mod server_form;

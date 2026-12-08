@@ -562,8 +562,8 @@ impl GitPanel {
         }
     }
 
-    /// No command other than a fetch is running.
-    fn idle(&self) -> bool {
+    /// No command other than a fetch is running: the buttons can be used.
+    pub fn idle(&self) -> bool {
         self.pending.iter().all(|op| *op == Op::Fetch)
     }
 
