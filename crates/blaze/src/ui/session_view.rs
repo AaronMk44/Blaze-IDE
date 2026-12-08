@@ -144,10 +144,11 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
             if !app.live[i].running() {
                 ended_banner(ui, id, has_meta, app.live[i].term.exit_code(), actions);
             }
+            let modal = app.modal_open();
             let term = &mut app.live[i].term;
             let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
             if wants_focus
-                && !app.close_prompt
+                && !modal
                 && app.add.is_none()
                 && app.renaming.is_none()
                 && app.quick_open.is_none()

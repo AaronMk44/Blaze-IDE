@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use blaze_term::TermFont;
 use egui::text::LayoutJob;
 use egui::{
-    Align, Align2, CentralPanel, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin,
-    Panel, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, TextWrapMode, Ui, WidgetText,
-    pos2, vec2,
+    Align, Align2, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Label,
+    Layout, Margin, Panel, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, TextWrapMode, Ui,
+    WidgetText, pos2, vec2,
 };
 use egui_dock::{DockArea, TabViewer};
 
@@ -19,8 +19,9 @@ use crate::files::highlight::{Span, Token};
 use crate::files::load::{Content, TextFile, format_size};
 use crate::files::project::{OpenFile, ProjectFiles, Tab as CodeTab};
 use crate::files::tree::{DirListing, Row, RowKind};
+use crate::git::state::{GitAction, GitPanel};
 use crate::theme::*;
-use crate::ui::widgets::{note, one_line, section_label};
+use crate::ui::widgets::{branch_icon, note, one_line, section_label};
 use crate::workers::preview::Want;
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -53,6 +54,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
         cfg, files, font, ..
     } = app;
     let files = project.as_deref().and_then(|id| files.get_mut(id));
+    let branch = files.as_ref().and_then(|pf| pf.git.branch_label());
     let tree_height = &mut cfg.ui.files_tree_height;
     let mut tree_resized = false;
     let mut wants = Vec::new();
@@ -69,7 +71,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
                 crate::ui::snippets::panel(ui, &shared, &this, server.as_ref(), connected, actions);
                 return;
             }
-            header(ui, changed);
+            header(ui, changed, branch.as_deref(), actions);
             match files {
                 Some(pf) => tree_resized = body(ui, pf, font, tree_height, actions, &mut wants),
                 None => {
@@ -94,7 +96,9 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
     wants
 }
 
-fn header(ui: &mut Ui, changed: usize) {
+/// "FILES", then on the right "N changed by Claude" and the branch. Both open the Git tab.
+/// `branch`: None outside a repo (the icon still shows).
+fn header(ui: &mut Ui, changed: usize, branch: Option<&str>, actions: &mut Vec<Action>) {
     let t = colors(ui);
     Panel::top("files_header")
         .exact_size(52.0)
@@ -102,17 +106,51 @@ fn header(ui: &mut Ui, changed: usize) {
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.label(section_label("Files", t));
-                if changed > 0 {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut open = branch_button(ui, branch).clicked();
+                    if changed > 0 {
+                        ui.add_space(10.0);
+                        let label = Label::new(
                             RichText::new(format!("{changed} changed by Claude"))
                                 .size(SMALL_SIZE)
                                 .color(t.running),
-                        );
-                    });
-                }
+                        )
+                        .sense(Sense::click());
+                        open |= ui
+                            .add(label)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Open the Git tab")
+                            .clicked();
+                    }
+                    if open {
+                        actions.push(Action::Git(GitAction::Open));
+                    }
+                });
             });
         });
+}
+
+/// The branch icon and the branch's name, as one button.
+fn branch_button(ui: &mut Ui, branch: Option<&str>) -> egui::Response {
+    let t = colors(ui);
+    const ICON: f32 = 14.0;
+    let label = branch.map(|b| one_line(ui, b, mono_font(SMALL_SIZE), t.text_secondary, 160.0));
+    let width = ICON + label.as_ref().map_or(0.0, |g| 6.0 + g.size().x);
+    let (rect, response) = ui.allocate_exact_size(vec2(width + 8.0, 26.0), Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, RADIUS, t.bg_hover);
+    }
+    let left = rect.left() + 4.0;
+    let icon = Rect::from_min_size(pos2(left, rect.center().y - ICON / 2.0), vec2(ICON, ICON));
+    branch_icon(painter, icon, t.text_muted);
+    if let Some(label) = label {
+        let at = pos2(left + ICON + 6.0, rect.center().y - label.size().y / 2.0);
+        painter.galley(at, label, t.text_secondary);
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Open the Git tab")
 }
 
 /// Tree on top, tabs below. Returns true if the tree's height changed.
@@ -291,6 +329,7 @@ fn tabs(
     let active = pf.dock.find_active_focused().map(|(_, tab)| tab.clone());
     let mut viewer = CodeTabs {
         open: &mut pf.open,
+        git: &mut pf.git,
         root: &pf.tree.root,
         font,
         active: active.as_ref(),
@@ -323,6 +362,7 @@ fn tabs(
 
 struct CodeTabs<'a> {
     open: &'a mut HashMap<PathBuf, OpenFile>,
+    git: &'a mut GitPanel,
     root: &'a Path,
     font: &'a TermFont,
     /// The tab in front of the focused part.
@@ -349,7 +389,7 @@ impl TabViewer for CodeTabs<'_> {
                 |n| n.to_string_lossy().into_owned(),
             ),
             CodeTab::Git => "Git".to_owned(),
-            CodeTab::Diff => "Diff".to_owned(),
+            CodeTab::Diff => self.git.diff_title(),
         };
         RichText::new(name).size(MONO_SIZE).into()
     }
@@ -363,8 +403,12 @@ impl TabViewer for CodeTabs<'_> {
                 self.wants,
                 self.font,
             ),
-            // Drawn once the Git tab is wired in (nothing opens these tabs before that).
-            CodeTab::Git | CodeTab::Diff => {}
+            CodeTab::Git => {
+                let mut git = Vec::new();
+                crate::ui::git_tab::show(ui, self.git, &mut git);
+                self.actions.extend(git.into_iter().map(Action::Git));
+            }
+            CodeTab::Diff => crate::ui::diff_view::show(ui, self.git.shown.as_ref()),
         }
     }
 
@@ -745,5 +789,36 @@ mod tests {
         assert_eq!(jump_offset(500, 200, 20.0, 300.0), 3880.0);
         assert_eq!(jump_offset(5, 0, 20.0, 300.0), 0.0);
         assert_eq!(jump_offset(0, 10, 20.0, 300.0), 0.0);
+    }
+
+    fn header_texts(branch: Option<&str>) -> Vec<String> {
+        fn texts(shapes: &[egui::Shape], out: &mut Vec<String>) {
+            for shape in shapes {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(inner) => texts(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut actions = Vec::new();
+        let painted = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
+            header(ui, 0, branch, &mut actions)
+        });
+        let mut out = Vec::new();
+        texts(&painted, &mut out);
+        out
+    }
+
+    #[test]
+    fn the_header_shows_the_branch() {
+        let texts = header_texts(Some("main"));
+        assert!(texts.contains(&"main".to_owned()), "{texts:?}");
+        assert!(texts.contains(&"FILES".to_owned()), "{texts:?}");
+    }
+
+    #[test]
+    fn the_header_has_no_label_outside_a_repo() {
+        assert_eq!(header_texts(None), vec!["FILES".to_owned()]);
     }
 }

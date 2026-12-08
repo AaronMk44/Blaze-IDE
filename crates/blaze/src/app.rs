@@ -11,6 +11,7 @@ use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
 use crate::config::{self, Config, Mode, Project, Server};
 use crate::files::project::ProjectFiles;
+use crate::git::state::{GitAction, RepoState};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
 use crate::project_info;
@@ -27,6 +28,7 @@ use crate::workers::files::{
     self as files_worker, Cmd as FilesCmd, Event as FilesEvent, FilesWorker,
 };
 use crate::workers::folder_picker::FolderPicker;
+use crate::workers::git::{self as git_worker, GitWorker};
 use crate::workers::preview::{PreviewWorker, Timing, this_program};
 use crate::workers::sessions::{self, Cmd, Detected, Detection, Event, FolderInfo, SessionWorker};
 use crate::{theme, ui};
@@ -207,6 +209,8 @@ pub enum Action {
     RunSnippet(String),
     /// "Close Blaze?": stay open.
     KeepWorking,
+    /// Something done in the Git tab (or the FILES header's git button).
+    Git(GitAction),
     /// "Close Blaze?": close anyway, ending what runs.
     ConfirmExit,
 }
@@ -251,6 +255,7 @@ pub struct App {
     writer: ConfigWriter,
     worker: SessionWorker,
     files_worker: FilesWorker,
+    git_worker: GitWorker,
     /// Runs the helper process that decodes previews.
     preview: PreviewWorker,
     picker: FolderPicker,
@@ -312,6 +317,7 @@ impl App {
             writer: ConfigWriter::spawn(cfg_path),
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
             files_worker: files_worker::spawn(ctx.clone()),
+            git_worker: git_worker::spawn(ctx.clone()),
             preview,
             picker: FolderPicker::default(),
             title_bar: theme::TitleBar::default(),
@@ -504,8 +510,11 @@ impl App {
                         pf.highlighted(&path, version, spans.clone());
                     }
                 }
-                // Task 8 refreshes the Git tab here.
-                FilesEvent::GitChanged { .. } => {}
+                FilesEvent::GitChanged { root } => {
+                    if let Some(pf) = self.files.values_mut().find(|pf| pf.tree.root == root) {
+                        pf.git.mark_git_stale(Instant::now());
+                    }
+                }
                 FilesEvent::AllFiles { root, all } => {
                     if let Some(pf) = self.files.values_mut().find(|pf| pf.tree.root == root) {
                         pf.indexed(all);
@@ -525,6 +534,7 @@ impl App {
                         continue;
                     };
                     let refresh = pf.changed(changes, SystemTime::now());
+                    pf.git.mark_stale(Instant::now());
                     for dir in refresh.list {
                         let _ = self.files_worker.tx.send(FilesCmd::List(dir));
                     }
@@ -534,6 +544,85 @@ impl App {
                 }
             }
         }
+    }
+
+    fn drain_git_events(&mut self) {
+        while let Ok(event) = self.git_worker.rx.try_recv() {
+            let Some(pf) = self
+                .files
+                .values_mut()
+                .find(|pf| pf.tree.root == event.root())
+            else {
+                continue;
+            };
+            for cmd in pf.git.apply(event) {
+                let _ = self.git_worker.tx.send(cmd);
+            }
+        }
+    }
+
+    /// Send the git reads that are due, and wake up for the next one.
+    fn tick_git(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        for pf in self.files.values_mut() {
+            let tab_open = pf.has_git_tab();
+            for cmd in pf.git.requests(now, tab_open) {
+                let _ = self.git_worker.tx.send(cmd);
+            }
+            if let Some(due) = pf.git.next_due() {
+                ctx.request_repaint_after(due.saturating_duration_since(now));
+            }
+        }
+    }
+
+    /// Something done in the active project's Git tab.
+    fn git_action(&mut self, ctx: &egui::Context, action: GitAction) {
+        let Some(id) = self.cfg.ui.active_project.clone() else {
+            return;
+        };
+        match action {
+            GitAction::Copy(text) => return ctx.copy_text(text),
+            GitAction::OpenFile(path) => {
+                let top = match self.files.get(&id).map(|pf| &pf.git.repo) {
+                    Some(RepoState::Ready { top }) => top.join(path),
+                    _ => return,
+                };
+                // The same form as the tree's paths, so the file isn't opened twice.
+                let path = std::fs::canonicalize(&top).unwrap_or(top);
+                return self.open_file_at(path, None);
+            }
+            GitAction::Open if !self.cfg.ui.right_open => {
+                self.cfg.ui.right_open = true;
+                self.cfg_dirty = true;
+            }
+            _ => {}
+        }
+        let claude_running = self.running_in(&id);
+        let Some(pf) = self.files.get_mut(&id) else {
+            return;
+        };
+        if action == GitAction::Open {
+            pf.show_git();
+        }
+        let outcome = pf.git.act(action, claude_running);
+        for cmd in outcome.cmds {
+            let _ = self.git_worker.tx.send(cmd);
+        }
+        if outcome.show_diff_tab {
+            pf.show_diff();
+        }
+    }
+
+    /// A dialog that holds the keyboard is open: "Close Blaze?" or a Git tab question.
+    pub fn modal_open(&self) -> bool {
+        self.close_prompt
+            || self
+                .cfg
+                .ui
+                .active_project
+                .as_deref()
+                .and_then(|id| self.files.get(id))
+                .is_some_and(|pf| pf.git.confirm.is_some())
     }
 
     /// Watch the shown project and any with a running session (Claude only edits while it
@@ -852,6 +941,7 @@ impl App {
                 self.close_prompt = false;
                 self.focus_terminal = true;
             }
+            Action::Git(action) => self.git_action(ctx, action),
             Action::ConfirmExit => {
                 self.close_prompt = false;
                 self.allow_close = true;
@@ -1058,7 +1148,7 @@ impl App {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.add.is_some()
-            || self.close_prompt
+            || self.modal_open()
             || self.renaming.is_some()
             || self.server_form.is_some()
             || self.snippet_form.is_some()
@@ -1310,8 +1400,10 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drain_events();
         self.drain_file_events();
+        self.drain_git_events();
         self.drain_preview_events();
         self.prepare_files();
+        self.tick_git(&ctx);
         self.poll_picker();
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);
@@ -1335,6 +1427,21 @@ impl eframe::App for App {
         ui::server_form::show(self, &ctx, &mut actions);
         ui::snippet_form::show(self, &ctx, &mut actions);
         ui::close_prompt::show(self, &ctx, &mut actions);
+        if !self.close_prompt
+            && let Some(id) = self.cfg.ui.active_project.clone()
+            && let Some(confirm) = self
+                .files
+                .get_mut(&id)
+                .and_then(|pf| pf.git.confirm.as_mut())
+            && let Some(go) = ui::confirm::show(&ctx, confirm)
+        {
+            let answer = if go {
+                GitAction::Confirmed
+            } else {
+                GitAction::Cancelled
+            };
+            actions.push(Action::Git(answer));
+        }
         if self.add.is_some() {
             ui::add_project::show(self, &ctx, &mut actions);
         }

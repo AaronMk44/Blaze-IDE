@@ -58,6 +58,29 @@ prints a made-up conversation, not Claude Code itself.
   would end. **Keep working** is the default (Enter and Esc keep Blaze open); only a click on
   the red **Exit** closes it. With nothing running, Blaze closes at once.
 
+### Git tab
+
+Click the branch name (`⎇ main`) or "N changed by Claude" in the FILES header to open a
+**Git** tab next to the file tabs. It uses the git you have installed (2.31 or newer), with
+your own settings and logins: Git Credential Manager, SSH keys and commit signing work as
+they do in a terminal.
+
+- **Changes:** STAGED and CHANGES lists, like VS Code. `+` stages a file, `−` unstages it,
+  `+ all` / `− all` do the whole list. Type a message and click **Commit N files**
+  (Ctrl+Enter in the box also commits). Blaze never writes the message for you.
+- **Diffs:** click a file to see its changes in a **Diff** tab under the list; ↑ and ↓ move
+  through the list. Past commits work the same way from **History**.
+- **Discard** puts a file back to its last staged or committed version, and deletes a new
+  file git doesn't have. It asks first, and it can't be undone.
+- **History:** the branch's commits, 100 at a time; `↑` marks commits not pushed yet.
+- **Branches:** click one to switch to it; click a remote branch to make a local branch that
+  follows it. `+ New branch` makes one from the current commit. While a Claude session runs
+  in the project, switching asks first.
+- **Pull, Push, Sync:** Sync is Pull, then Push. A branch's first push sets its remote
+  branch. Never a force push. Blaze checks the remote when the tab opens.
+- The tab stays current on its own: commits, pulls and switches Claude makes in its terminal
+  show up within about a second.
+
 ### SSH mode
 
 The `Code | SSH` switch under the Blaze name swaps the window to your servers. Code is

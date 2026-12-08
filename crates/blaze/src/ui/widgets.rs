@@ -250,3 +250,21 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
         .line_segment([c + vec2(3.3, 3.3), c + vec2(6.5, 6.5)], stroke);
     response
 }
+
+/// A git branch drawn with lines: a trunk with a commit at each end, and a branch off it.
+pub fn branch_icon(painter: &Painter, rect: Rect, color: Color32) {
+    let at = |x: f32, y: f32| {
+        pos2(
+            rect.left() + x * rect.width(),
+            rect.top() + y * rect.height(),
+        )
+    };
+    let stroke = Stroke::new(1.4, color);
+    let r = rect.width() * 0.13;
+    painter.circle_stroke(at(0.28, 0.16), r, stroke);
+    painter.circle_stroke(at(0.28, 0.84), r, stroke);
+    painter.circle_stroke(at(0.76, 0.3), r, stroke);
+    painter.line_segment([at(0.28, 0.29), at(0.28, 0.71)], stroke);
+    painter.line_segment([at(0.76, 0.43), at(0.76, 0.5)], stroke);
+    painter.line_segment([at(0.76, 0.5), at(0.28, 0.68)], stroke);
+}

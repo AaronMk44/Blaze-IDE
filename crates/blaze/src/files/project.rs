@@ -14,6 +14,7 @@ use super::listing::{AllFiles, from_relative, to_relative};
 use super::load::Content;
 use super::tree::FileTree;
 use crate::config::OpenTabs;
+use crate::git::state::GitPanel;
 use crate::preview::state::PreviewState;
 use crate::workers::files::Change;
 
@@ -65,6 +66,9 @@ pub struct ProjectFiles {
     pub dock: DockState<Tab>,
     pub open: HashMap<PathBuf, OpenFile>,
     pub changes: ChangeLog,
+    /// The Git tab's state (kept even while the tab is closed: the FILES header shows the
+    /// branch).
+    pub git: GitPanel,
     /// Every file in the project, for quick-open.
     pub index: Option<Arc<AllFiles>>,
     /// No file came or went since the index was asked for.
@@ -75,6 +79,7 @@ pub struct ProjectFiles {
 impl ProjectFiles {
     pub fn new(root: PathBuf) -> Self {
         Self {
+            git: GitPanel::new(root.clone()),
             tree: FileTree::new(root),
             dock: DockState::new(Vec::new()),
             open: HashMap::new(),

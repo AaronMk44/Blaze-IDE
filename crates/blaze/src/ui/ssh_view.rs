@@ -107,13 +107,10 @@ fn body(app: &mut App, ui: &mut Ui, server: &Server, i: usize, actions: &mut Vec
             if !app.ssh[i].running() {
                 disconnected_banner(ui, server, app.ssh[i].term.exit_code(), actions);
             }
+            let modal = app.modal_open();
             let term = &mut app.ssh[i].term;
             let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
-            if wants_focus
-                && !app.close_prompt
-                && app.server_form.is_none()
-                && app.snippet_form.is_none()
-            {
+            if wants_focus && !modal && app.server_form.is_none() && app.snippet_form.is_none() {
                 ui.ctx()
                     .memory_mut(|m| m.request_focus(TerminalView::id(term)));
                 app.focus_terminal = false;

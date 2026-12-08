@@ -15,8 +15,8 @@ use crate::git::state::{GitAction, GitPanel, Pick, RepoState, View};
 use crate::theme::*;
 use crate::timefmt::ago_short;
 use crate::ui::widgets::{
-    accent_button, close_button, divider, dot, note, one_line, outlined_button, row_background,
-    section_label, text_button,
+    accent_button, branch_icon, close_button, divider, dot, note, one_line, outlined_button,
+    row_background, section_label, text_button,
 };
 use crate::workers::git::Progress;
 
@@ -120,7 +120,9 @@ fn top_bar(ui: &mut Ui, panel: &GitPanel, actions: &mut Vec<GitAction>) {
                 }
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let label = format!("⎇ {}", panel.branch_label().unwrap_or_default());
+                let (icon, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                branch_icon(ui.painter(), icon, t.text_muted);
+                let label = panel.branch_label().unwrap_or_default();
                 ui.add(
                     Label::new(
                         RichText::new(label)
@@ -267,11 +269,13 @@ fn changes(
         note(ui, "No changes. Everything is committed.");
         return false;
     }
-    // The lists take what the commit box leaves: its height last frame, or a guess at first.
+    // The lists take what the commit box leaves: the height it took last frame (gaps
+    // included), or a guess at first.
     let box_id = Id::unique("git_commit_box_height");
-    let guess = 3.0 * ui.ctx().fonts_mut(|f| f.row_height(&ui_font(UI_SIZE))) + 80.0;
+    let guess = 3.0 * ui.ctx().fonts_mut(|f| f.row_height(&ui_font(UI_SIZE))) + 100.0;
     let box_height = ui.data(|d| d.get_temp::<f32>(box_id)).unwrap_or(guess);
-    let list_height = (ui.available_height() - box_height).max(60.0);
+    let gap = ui.spacing().item_spacing.y;
+    let list_height = (ui.available_height() - box_height - gap).max(60.0);
     let idle = panel.idle();
     let mut has_keys = false;
     let lists = &*panel;
@@ -312,11 +316,12 @@ fn changes(
             }
             ui.add_space(8.0);
         });
+    let top = ui.cursor().top();
     divider(ui);
-    let commit = Frame::new()
+    Frame::new()
         .inner_margin(Margin::symmetric(PAD as i8, 10))
         .show(ui, |ui| commit_box(ui, panel, actions));
-    let height = commit.response.rect.height();
+    let height = ui.cursor().top() - top;
     ui.data_mut(|d| d.insert_temp(box_id, height));
     has_keys
 }
@@ -345,7 +350,9 @@ fn commit_box(ui: &mut Ui, panel: &mut GitPanel, actions: &mut Vec<GitAction>) {
             .desired_width(f32::INFINITY),
     );
     ui.add_space(8.0);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    // A row just as tall as the button: the box's height is measured each frame.
+    let row = vec2(ui.available_width(), 34.0);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
         let n = panel.status.staged.len();
         let text = if n == 1 {
             "Commit 1 file".to_owned()
@@ -1006,7 +1013,7 @@ mod tests {
             "U",
             "docs/notes.md",
             "Changes (2)",
-            "⎇ main",
+            "main",
         ] {
             assert!(
                 painted.iter().any(|(t, _)| t == want),
@@ -1113,6 +1120,55 @@ mod tests {
             painted.iter().any(|(t, _)| t == "No commits yet."),
             "{painted:?}"
         );
-        assert!(painted.iter().any(|(t, _)| t == "⎇ main"));
+        assert!(painted.iter().any(|(t, _)| t == "main"));
+    }
+
+    #[test]
+    fn the_commit_button_fits_in_the_tab() {
+        let mut st = on_main();
+        st.staged = vec![change("src/login.rs", Kind::Modified)];
+        st.unstaged = vec![change("docs/notes.md", Kind::Untracked)];
+        let mut p = panel(st);
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, egui::ThemePreference::Dark);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        // A bad first frame (the tab still being laid out) left a wrong height behind: the
+        // next frames must measure the real one.
+        ctx.data_mut(|d| d.insert_temp(Id::unique("git_commit_box_height"), 300.0_f32));
+        let mut actions = Vec::new();
+        let mut last = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(input(), |ui| show(ui, &mut p, &mut actions));
+            out.textures_delta.clear();
+            last = out.shapes.into_iter().map(|s| s.shape).collect();
+        }
+        let button = last
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text() == "Commit 1 file" => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("the commit button's text");
+        // The button is 32 px tall around its text: all of it shows.
+        let bottom = button.center().y + 16.0;
+        assert!(bottom <= 600.0, "button ends at {bottom}");
+        // And it sits right under the three-line message box, with no gap.
+        let hint = last
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text().starts_with("Commit message") => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("the message box's hint");
+        let below = button.center().y - hint.top();
+        assert!(below < 100.0, "button is {below} px under the box's top");
     }
 }
