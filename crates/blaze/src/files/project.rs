@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use egui_dock::DockState;
+use egui_dock::{DockState, NodeIndex};
 
 use super::changes::{ChangeKind, ChangeLog};
 use super::highlight::Span;
@@ -16,6 +16,19 @@ use super::tree::FileTree;
 use crate::config::OpenTabs;
 use crate::preview::state::PreviewState;
 use crate::workers::files::Change;
+
+/// What a code tab shows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Tab {
+    File(PathBuf),
+    /// The project's Git tab.
+    Git,
+    /// The diff of the file last clicked in the Git tab.
+    Diff,
+}
+
+/// Of the Diff tab's first split, the part the tabs above it keep.
+const DIFF_SPLIT: f32 = 0.4;
 
 /// A file shown in a tab.
 pub struct OpenFile {
@@ -49,7 +62,7 @@ pub struct Refresh {
 
 pub struct ProjectFiles {
     pub tree: FileTree,
-    pub dock: DockState<PathBuf>,
+    pub dock: DockState<Tab>,
     pub open: HashMap<PathBuf, OpenFile>,
     pub changes: ChangeLog,
     /// Every file in the project, for quick-open.
@@ -74,9 +87,10 @@ impl ProjectFiles {
 
     /// Show `path` in a tab, opening one if needed. Returns the version to load, if any.
     pub fn open_file(&mut self, path: PathBuf) -> Option<u64> {
-        let is_new = self.dock.find_tab(&path).is_none();
+        let tab = Tab::File(path.clone());
+        let is_new = self.dock.find_tab(&tab).is_none();
         if is_new {
-            self.dock.push_to_focused_leaf(path.clone());
+            self.dock.push_to_focused_leaf(tab.clone());
             self.open.insert(
                 path.clone(),
                 OpenFile {
@@ -89,11 +103,56 @@ impl ProjectFiles {
                 },
             );
         }
-        if let Some(at) = self.dock.find_tab(&path) {
+        self.bring_to_front(&tab);
+        is_new.then_some(1)
+    }
+
+    /// Makes `tab` the one shown in its part, and focuses that part.
+    fn bring_to_front(&mut self, tab: &Tab) {
+        if let Some(at) = self.dock.find_tab(tab) {
             let _ = self.dock.set_active_tab(at);
             self.dock.set_focused_node_and_surface(at.node_path());
         }
-        is_new.then_some(1)
+    }
+
+    /// Open the Git tab in the focused part, or bring it to the front.
+    pub fn show_git(&mut self) {
+        if !self.has_git_tab() {
+            self.dock.push_to_focused_leaf(Tab::Git);
+        }
+        self.bring_to_front(&Tab::Git);
+    }
+
+    pub fn has_git_tab(&self) -> bool {
+        self.dock.find_tab(&Tab::Git).is_some()
+    }
+
+    /// Show the Diff tab. The first time, the tab area splits: what was there stays on top
+    /// and the Diff tab opens below. After that it is brought to the front where it is,
+    /// without moving the focus, so new file tabs keep opening on top.
+    pub fn show_diff(&mut self) {
+        if let Some(at) = self.dock.find_tab(&Tab::Diff) {
+            let _ = self.dock.set_active_tab(at);
+            return;
+        }
+        if self.dock.iter_all_tabs().next().is_none() {
+            self.dock.push_to_focused_leaf(Tab::Diff);
+            return;
+        }
+        let [top, _] = self.dock.main_surface_mut().split_below(
+            NodeIndex::root(),
+            DIFF_SPLIT,
+            vec![Tab::Diff],
+        );
+        let focus = self
+            .dock
+            .find_tab(&Tab::Git)
+            .map(|at| at.node_path())
+            .unwrap_or(egui_dock::NodePath {
+                surface: egui_dock::SurfaceIndex::main(),
+                node: top,
+            });
+        self.dock.set_focused_node_and_surface(focus);
     }
 
     /// Like [`Self::open_file`], then scroll to `line` once the text is shown.
@@ -107,7 +166,10 @@ impl ProjectFiles {
 
     /// The file in the focused tab.
     pub fn active_file(&mut self) -> Option<PathBuf> {
-        self.dock.find_active_focused().map(|(_, tab)| tab.clone())
+        match self.dock.find_active_focused() {
+            Some((_, Tab::File(path))) => Some(path.clone()),
+            _ => None,
+        }
     }
 
     /// Should the app ask for the file list? True once until the answer arrives, then
@@ -137,12 +199,16 @@ impl ProjectFiles {
         let files = self
             .dock
             .iter_all_tabs()
-            .filter_map(|(_, path)| to_relative(root, path))
+            .filter_map(|(_, tab)| match tab {
+                Tab::File(path) => to_relative(root, path),
+                _ => None,
+            })
             .collect();
         let active = self
             .active_file()
             .and_then(|path| to_relative(&self.tree.root, &path));
-        OpenTabs { files, active }
+        let git = self.has_git_tab();
+        OpenTabs { files, active, git }
     }
 
     /// Open the saved tabs again. Returns the files to read.
@@ -155,6 +221,9 @@ impl ProjectFiles {
                 loads.push((path, version));
             }
         }
+        if saved.git {
+            self.show_git();
+        }
         if let Some(active) = &saved.active {
             self.open_file(from_relative(&root, active));
         }
@@ -163,13 +232,15 @@ impl ProjectFiles {
 
     /// Close the tab in front. False if there are no tabs.
     pub fn close_active_tab(&mut self) -> bool {
-        let Some(tab) = self
-            .active_file()
-            .and_then(|path| self.dock.find_tab(&path))
+        let Some(at) = self
+            .dock
+            .find_active_focused()
+            .map(|(_, tab)| tab.clone())
+            .and_then(|tab| self.dock.find_tab(&tab))
         else {
             return false;
         };
-        self.dock.remove_tab(tab);
+        self.dock.remove_tab(at);
         self.forget_closed();
         true
     }
@@ -177,8 +248,10 @@ impl ProjectFiles {
     /// Drop the contents of tabs that were closed.
     pub fn forget_closed(&mut self) {
         let dock = &self.dock;
-        self.open
-            .retain(|path, _| dock.iter_all_tabs().any(|(_, tab)| tab == path));
+        self.open.retain(|path, _| {
+            dock.iter_all_tabs()
+                .any(|(_, tab)| matches!(tab, Tab::File(p) if p == path))
+        });
     }
 
     /// Free the pictures of previews that have been out of sight for a while.
@@ -259,7 +332,13 @@ mod tests {
     }
 
     fn tabs(p: &ProjectFiles) -> Vec<PathBuf> {
-        p.dock.iter_all_tabs().map(|(_, t)| t.clone()).collect()
+        p.dock
+            .iter_all_tabs()
+            .filter_map(|(_, t)| match t {
+                Tab::File(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn entry(path: &str, is_dir: bool) -> Entry {
@@ -340,6 +419,7 @@ mod tests {
             OpenTabs {
                 files: vec!["a.rs".into(), "src/lib.rs".into()],
                 active: Some("a.rs".into()),
+                git: false,
             }
         );
         assert_eq!(
@@ -353,6 +433,7 @@ mod tests {
         let saved = OpenTabs {
             files: vec!["a.rs".into(), "src/lib.rs".into()],
             active: Some("a.rs".into()),
+            git: false,
         };
         let mut p = ProjectFiles::new("/p".into());
         let lib = Path::new("/p").join("src").join("lib.rs");
@@ -404,7 +485,7 @@ mod tests {
     fn closed_tabs_lose_their_contents() {
         let mut p = sample();
         let path = tabs(&p).remove(0);
-        let at = p.dock.find_tab(&path).unwrap();
+        let at = p.dock.find_tab(&Tab::File(path.clone())).unwrap();
         p.dock.remove_tab(at);
         p.forget_closed();
         assert!(p.open.is_empty());
@@ -482,5 +563,70 @@ mod tests {
     fn root_text_drops_the_windows_prefix() {
         let text = root_text(Path::new(r"\\?\D:\My Code\app"));
         assert!(text.eq_ignore_ascii_case(r"D:\My Code\app"), "{text}");
+    }
+
+    fn leaves(pf: &ProjectFiles) -> usize {
+        pf.dock.iter_leaves().count()
+    }
+
+    #[test]
+    fn the_first_diff_splits_below_and_later_ones_reuse_it() {
+        let mut pf = ProjectFiles::new(PathBuf::from("/p"));
+        pf.open_file(PathBuf::from("/p/a.rs"));
+        pf.show_git();
+        pf.show_diff();
+        assert_eq!(leaves(&pf), 2);
+        pf.show_diff();
+        assert_eq!(leaves(&pf), 2);
+        assert_eq!(
+            pf.dock
+                .iter_all_tabs()
+                .filter(|(_, t)| **t == Tab::Diff)
+                .count(),
+            1
+        );
+        // New files still open on top, next to Git, not next to Diff.
+        pf.open_file(PathBuf::from("/p/b.rs"));
+        let top = pf.dock.find_tab(&Tab::Git).unwrap().node_path();
+        let b = Tab::File(PathBuf::from("/p/b.rs"));
+        assert_eq!(pf.dock.find_tab(&b).unwrap().node_path(), top);
+    }
+
+    #[test]
+    fn closing_the_diff_removes_the_bottom_part() {
+        let mut pf = ProjectFiles::new(PathBuf::from("/p"));
+        pf.show_git();
+        pf.show_diff();
+        let at = pf.dock.find_tab(&Tab::Diff).unwrap();
+        pf.dock.remove_tab(at);
+        assert_eq!(leaves(&pf), 1);
+        pf.show_diff();
+        assert_eq!(leaves(&pf), 2);
+    }
+
+    #[test]
+    fn the_git_tab_is_saved_and_restored() {
+        let mut pf = ProjectFiles::new(PathBuf::from("/p"));
+        pf.open_file(PathBuf::from("/p/a.rs"));
+        pf.show_git();
+        pf.show_diff();
+        let saved = pf.saved_tabs();
+        assert!(saved.git);
+        assert_eq!(saved.files, ["a.rs"]);
+        let mut again = ProjectFiles::new(PathBuf::from("/p"));
+        again.restore_tabs(&saved);
+        assert!(again.has_git_tab());
+        assert!(
+            again.dock.find_tab(&Tab::Diff).is_none(),
+            "the Diff tab isn't saved"
+        );
+    }
+
+    #[test]
+    fn ctrl_w_closes_the_git_tab_too() {
+        let mut pf = ProjectFiles::new(PathBuf::from("/p"));
+        pf.show_git();
+        assert!(pf.close_active_tab());
+        assert!(!pf.has_git_tab());
     }
 }

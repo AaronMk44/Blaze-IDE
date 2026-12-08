@@ -1029,10 +1029,10 @@ impl App {
         };
         let tabs = pf.saved_tabs();
         let saved = self.cfg.ui.open_tabs.get(&id);
-        if saved == Some(&tabs) || (saved.is_none() && tabs.files.is_empty()) {
+        if saved == Some(&tabs) || (saved.is_none() && tabs.is_empty()) {
             return;
         }
-        if tabs.files.is_empty() {
+        if tabs.is_empty() {
             self.cfg.ui.open_tabs.remove(&id);
         } else {
             self.cfg.ui.open_tabs.insert(id, tabs);

@@ -17,7 +17,7 @@ use crate::config::{Mode, Snippet};
 use crate::files::changes::ChangeLog;
 use crate::files::highlight::{Span, Token};
 use crate::files::load::{Content, TextFile, format_size};
-use crate::files::project::{OpenFile, ProjectFiles};
+use crate::files::project::{OpenFile, ProjectFiles, Tab as CodeTab};
 use crate::files::tree::{DirListing, Row, RowKind};
 use crate::theme::*;
 use crate::ui::widgets::{note, one_line, section_label};
@@ -288,12 +288,12 @@ fn tabs(
     if pf.dock.iter_all_tabs().next().is_none() {
         return note(ui, "Click a file in the tree to open it here.");
     }
-    let active = pf.active_file();
+    let active = pf.dock.find_active_focused().map(|(_, tab)| tab.clone());
     let mut viewer = CodeTabs {
         open: &mut pf.open,
         root: &pf.tree.root,
         font,
-        active: active.as_deref(),
+        active: active.as_ref(),
         active_rect: None,
         close: Vec::new(),
         actions,
@@ -313,8 +313,8 @@ fn tabs(
         ui.painter().rect_filled(bar, 0, t.accent);
     }
     let close = std::mem::take(&mut viewer.close);
-    for path in close {
-        if let Some(at) = pf.dock.find_tab(&path) {
+    for tab in close {
+        if let Some(at) = pf.dock.find_tab(&tab) {
             pf.dock.remove_tab(at);
         }
     }
@@ -325,54 +325,68 @@ struct CodeTabs<'a> {
     open: &'a mut HashMap<PathBuf, OpenFile>,
     root: &'a Path,
     font: &'a TermFont,
-    active: Option<&'a Path>,
+    /// The tab in front of the focused part.
+    active: Option<&'a CodeTab>,
     active_rect: Option<Rect>,
     /// Middle-clicked tabs.
-    close: Vec<PathBuf>,
+    close: Vec<CodeTab>,
     actions: &'a mut Vec<Action>,
     /// What the visible previews want from the preview helper.
     wants: &'a mut Vec<Want>,
 }
 
 impl TabViewer for CodeTabs<'_> {
-    type Tab = PathBuf;
+    type Tab = CodeTab;
 
-    fn id(&mut self, tab: &mut PathBuf) -> Id {
+    fn id(&mut self, tab: &mut CodeTab) -> Id {
         Id::unique(("code_tab", &*tab))
     }
 
-    fn title(&mut self, tab: &mut PathBuf) -> WidgetText {
-        let name = tab.file_name().map_or_else(
-            || tab.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
+    fn title(&mut self, tab: &mut CodeTab) -> WidgetText {
+        let name = match tab {
+            CodeTab::File(path) => path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+            CodeTab::Git => "Git".to_owned(),
+            CodeTab::Diff => "Diff".to_owned(),
+        };
         RichText::new(name).size(MONO_SIZE).into()
     }
 
-    fn ui(&mut self, ui: &mut Ui, tab: &mut PathBuf) {
-        code_view(
-            ui,
-            tab,
-            self.open.get_mut(tab.as_path()),
-            self.wants,
-            self.font,
-        );
+    fn ui(&mut self, ui: &mut Ui, tab: &mut CodeTab) {
+        match tab {
+            CodeTab::File(path) => code_view(
+                ui,
+                path,
+                self.open.get_mut(path.as_path()),
+                self.wants,
+                self.font,
+            ),
+            // Drawn once the Git tab is wired in (nothing opens these tabs before that).
+            CodeTab::Git | CodeTab::Diff => {}
+        }
     }
 
-    fn on_tab_button(&mut self, tab: &mut PathBuf, response: &egui::Response) {
+    fn on_tab_button(&mut self, tab: &mut CodeTab, response: &egui::Response) {
         if response.middle_clicked() {
             self.close.push(tab.clone());
         }
-        if self.active == Some(tab.as_path()) {
+        if self.active == Some(&*tab) {
             self.active_rect = Some(response.rect);
         }
-        if response.hovered() {
-            let path = tab.strip_prefix(self.root).unwrap_or(tab);
+        if let CodeTab::File(path) = tab
+            && response.hovered()
+        {
+            let path = path.strip_prefix(self.root).unwrap_or(path);
             response.clone().on_hover_text(path.display().to_string());
         }
     }
 
-    fn context_menu(&mut self, ui: &mut Ui, tab: &mut PathBuf, _path: egui_dock::NodePath) {
+    fn context_menu(&mut self, ui: &mut Ui, tab: &mut CodeTab, _path: egui_dock::NodePath) {
+        let CodeTab::File(tab) = tab else {
+            return;
+        };
         if ui.button("Copy path").clicked() {
             self.actions
                 .push(Action::CopyText(tab.display().to_string()));
@@ -387,12 +401,12 @@ impl TabViewer for CodeTabs<'_> {
         }
     }
 
-    fn allowed_in_windows(&self, _tab: &mut PathBuf) -> bool {
+    fn allowed_in_windows(&self, _tab: &mut CodeTab) -> bool {
         false
     }
 
-    fn scroll_bars(&self, _tab: &PathBuf) -> [bool; 2] {
-        [false, false] // the code view scrolls itself
+    fn scroll_bars(&self, _tab: &CodeTab) -> [bool; 2] {
+        [false, false] // every tab scrolls itself
     }
 }
 

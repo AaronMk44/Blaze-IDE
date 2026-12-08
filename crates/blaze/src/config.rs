@@ -163,6 +163,16 @@ pub struct OpenTabs {
     pub files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
+    /// The Git tab is open.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub git: bool,
+}
+
+impl OpenTabs {
+    /// No file tabs and no Git tab: nothing worth saving.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && !self.git
+    }
 }
 
 impl Default for UiState {
@@ -380,6 +390,7 @@ mod tests {
             OpenTabs {
                 files: vec!["src/main.rs".into(), "README.md".into()],
                 active: Some("README.md".into()),
+                git: false,
             },
         );
         c
@@ -648,5 +659,20 @@ mod tests {
         assert!(!c.set_mode(Mode::Ssh));
         assert!(c.set_mode(Mode::Code));
         assert_eq!(c, before);
+    }
+
+    #[test]
+    fn saved_tabs_without_git_still_load() {
+        let t: OpenTabs = toml::from_str("files = [\"a.rs\"]\nactive = \"a.rs\"\n").unwrap();
+        assert!(!t.git);
+        assert!(!toml::to_string(&t).unwrap().contains("git"));
+        assert!(OpenTabs::default().is_empty());
+        assert!(
+            !OpenTabs {
+                git: true,
+                ..Default::default()
+            }
+            .is_empty()
+        );
     }
 }
