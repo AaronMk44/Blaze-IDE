@@ -504,6 +504,8 @@ impl App {
                         pf.highlighted(&path, version, spans.clone());
                     }
                 }
+                // Task 8 refreshes the Git tab here.
+                FilesEvent::GitChanged { .. } => {}
                 FilesEvent::AllFiles { root, all } => {
                     if let Some(pf) = self.files.values_mut().find(|pf| pf.tree.root == root) {
                         pf.indexed(all);

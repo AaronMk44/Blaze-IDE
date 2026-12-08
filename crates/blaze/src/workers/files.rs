@@ -60,6 +60,11 @@ pub enum Event {
         root: PathBuf,
         all: Arc<AllFiles>,
     },
+    /// git's own state changed under a watched project (a commit, a branch switch, staging),
+    /// e.g. from git run in a terminal. Sent at most once per project per batch.
+    GitChanged {
+        root: PathBuf,
+    },
 }
 
 pub struct FilesWorker {
@@ -99,6 +104,7 @@ pub fn spawn(ctx: egui::Context) -> FilesWorker {
         fs_tx,
         watched: HashMap::new(),
         pending: Vec::new(),
+        git_changed: Vec::new(),
         first_change: None,
         last_change: None,
     };
@@ -134,6 +140,8 @@ struct Worker {
     fs_tx: Sender<(PathBuf, notify::Event)>,
     watched: HashMap<PathBuf, Watched>,
     pending: Vec<(PathBuf, Change)>,
+    /// Projects whose git state changed since the last flush.
+    git_changed: Vec<PathBuf>,
     first_change: Option<Instant>,
     last_change: Option<Instant>,
 }
@@ -224,6 +232,13 @@ impl Worker {
             {
                 watched.rules.forget(dir);
             }
+            if is_git_state(&root, &path) {
+                if !self.git_changed.contains(&root) {
+                    self.git_changed.push(root.clone());
+                }
+                kept = true;
+                continue;
+            }
             let is_dir = kind != ChangeKind::Removed && path.is_dir();
             if watched.rules.is_ignored(&path, is_dir) {
                 continue;
@@ -259,7 +274,38 @@ impl Worker {
         for (root, changes) in by_root {
             self.send(Event::Changed { root, changes });
         }
+        for root in std::mem::take(&mut self.git_changed) {
+            self.send(Event::GitChanged { root });
+        }
     }
+}
+
+/// A change to git's own state under `<root>/.git`: HEAD, the index, refs, or a merge or
+/// rebase in progress. Not lock files, objects or logs (they change along with these).
+pub(crate) fn is_git_state(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root.join(".git")) else {
+        return false;
+    };
+    if path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().ends_with(".lock"))
+    {
+        return false;
+    }
+    rel.components().next().is_some_and(|first| {
+        matches!(
+            first.as_os_str().to_str(),
+            Some(
+                "HEAD"
+                    | "index"
+                    | "MERGE_HEAD"
+                    | "packed-refs"
+                    | "refs"
+                    | "rebase-merge"
+                    | "rebase-apply"
+            )
+        )
+    })
 }
 
 /// What an OS event means for files: created, changed or removed paths.
@@ -502,5 +548,53 @@ mod tests {
         let c = got.iter().find(|c| c.path == docs).unwrap();
         assert!(c.is_dir);
         assert_eq!(c.kind, ChangeKind::Created);
+    }
+
+    #[test]
+    fn git_state_files_are_told_apart() {
+        let root = Path::new("/p");
+        for yes in [
+            ".git/HEAD",
+            ".git/index",
+            ".git/refs/heads/main",
+            ".git/MERGE_HEAD",
+            ".git/rebase-merge/done",
+            ".git/packed-refs",
+        ] {
+            assert!(is_git_state(root, &root.join(yes)), "{yes}");
+        }
+        for no in [
+            ".git/index.lock",
+            ".git/objects/ab/cdef",
+            ".git/logs/HEAD",
+            ".git/FETCH_HEAD",
+            "src/HEAD",
+            ".gitignore",
+        ] {
+            assert!(!is_git_state(root, &root.join(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_commit_in_the_terminal_is_passed_on() {
+        let t = TempDir::new("fw-git");
+        let root = crate::project_info::canonical(t.path()).unwrap();
+        fs::create_dir_all(root.join(".git").join("refs").join("heads")).unwrap();
+        let w = spawn(egui::Context::default());
+        watching(&w, &root);
+        fs::write(root.join(".git").join("index"), "new index").unwrap();
+        let got = loop {
+            match w.rx.recv_timeout(WAIT).expect("an event in time") {
+                Event::GitChanged { root } => break root,
+                Event::Changed { changes, .. } => assert!(
+                    changes
+                        .iter()
+                        .all(|c| !c.path.starts_with(root.join(".git"))),
+                    "{changes:?}"
+                ),
+                _ => {}
+            }
+        };
+        assert_eq!(got, root);
     }
 }
