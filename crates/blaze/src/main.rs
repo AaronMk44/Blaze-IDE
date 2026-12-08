@@ -6,6 +6,7 @@
 mod app;
 mod config;
 mod files;
+mod git;
 mod launch;
 mod logo;
 mod memory;
