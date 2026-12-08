@@ -1,6 +1,6 @@
 # Git tab: review, commit, push and branches in Blaze — design
 
-Status: draft for the owner (2026-12-08). Checked by a builder read-through; its one
+Status: approved by the owner (2026-12-08). Checked by a builder read-through; its one
 question (keep the list in sight next to the diff) answered by the owner: list on top, diff
 below.
 
