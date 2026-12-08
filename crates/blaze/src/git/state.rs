@@ -216,8 +216,10 @@ impl GitPanel {
                     out.cmds.push(self.run(Op::Stage(paths)));
                 }
             }
-            GitAction::Unstage(paths) => {
+            GitAction::Unstage(mut paths) => {
                 if !paths.is_empty() && self.idle() {
+                    // A staged rename is two changes to git: unstage the old name too.
+                    paths.extend(self.staged_old_paths(&paths));
                     let unborn = self.status.head.is_none();
                     out.cmds.push(self.run(Op::Unstage { paths, unborn }));
                 }
@@ -401,6 +403,8 @@ impl GitPanel {
                     self.log_done = !full;
                 }
             }
+            // For the file watcher; the app passes it on.
+            Event::Found { .. } => {}
             Event::Branches { branches, .. } => {
                 self.branches_out = false;
                 self.branches = branches;
@@ -551,13 +555,7 @@ impl GitPanel {
     /// "Diff: login.rs", or "Diff" with nothing shown.
     pub fn diff_title(&self) -> String {
         match &self.shown {
-            Some(shown) => {
-                let path = match &shown.of {
-                    DiffOf::Unstaged(path) | DiffOf::Staged(path) | DiffOf::Untracked(path) => path,
-                    DiffOf::InCommit { path, .. } => path,
-                };
-                format!("Diff: {}", file_name(path))
-            }
+            Some(shown) => format!("Diff: {}", file_name(shown.of.path())),
             None => "Diff".to_owned(),
         }
     }
@@ -698,17 +696,34 @@ impl GitPanel {
         self.diff_cmd(of, ticket)
     }
 
+    /// The old names of the staged renames among `paths`.
+    fn staged_old_paths(&self, paths: &[String]) -> Vec<String> {
+        self.status
+            .staged
+            .iter()
+            .filter(|c| paths.contains(&c.path))
+            .filter_map(|c| c.old_path.clone())
+            .collect()
+    }
+
     fn show_change(&mut self, staged: bool, path: String) -> Cmd {
-        let untracked = !staged
-            && self
-                .status
-                .unstaged
-                .iter()
-                .any(|c| c.path == path && c.kind == Kind::Untracked);
+        let kind = (!staged)
+            .then(|| self.status.unstaged.iter().find(|c| c.path == path))
+            .flatten()
+            .map(|c| c.kind);
         let (of, heading) = if staged {
-            (DiffOf::Staged(path.clone()), "Staged changes")
-        } else if untracked {
+            let old_path = self.staged_old_paths(std::slice::from_ref(&path)).pop();
+            (
+                DiffOf::Staged {
+                    path: path.clone(),
+                    old_path,
+                },
+                "Staged changes",
+            )
+        } else if kind == Some(Kind::Untracked) {
             (DiffOf::Untracked(path.clone()), "New file")
+        } else if kind == Some(Kind::Conflict) {
+            (DiffOf::Conflict(path.clone()), "Conflicted file")
         } else {
             (DiffOf::Unstaged(path.clone()), "Unstaged changes")
         };
@@ -852,6 +867,13 @@ mod tests {
     fn confirm_words(p: &GitPanel) -> (&str, &str, &str, bool) {
         let c = p.confirm.as_ref().expect("a confirm");
         (&c.title, &c.text, &c.risky, c.focus_cancel)
+    }
+
+    fn staged(path: &str) -> DiffOf {
+        DiffOf::Staged {
+            path: path.into(),
+            old_path: None,
+        }
     }
 
     fn s(items: &[&str]) -> Vec<String> {
@@ -1383,13 +1405,13 @@ mod tests {
             0,
         );
         assert!(out.show_diff_tab);
-        assert_eq!(diff_of(&out.cmds), Some(DiffOf::Staged("a".into())));
+        assert_eq!(diff_of(&out.cmds), Some(staged("a")));
         let mut step = |n| diff_of(&p.act(GitAction::Step(n), 0).cmds);
         assert_eq!(step(1), Some(DiffOf::Unstaged("b".into())));
         assert_eq!(step(1), Some(DiffOf::Untracked("c".into())));
         assert_eq!(step(1), None, "stops at the end");
         assert_eq!(step(-1), Some(DiffOf::Unstaged("b".into())));
-        assert_eq!(step(-1), Some(DiffOf::Staged("a".into())));
+        assert_eq!(step(-1), Some(staged("a")));
         assert_eq!(step(-1), None, "stops at the start");
 
         // An open commit's files.
@@ -1692,6 +1714,53 @@ mod tests {
             skip: 0
         }));
         assert!(cmds.contains(&Cmd::Branches(root())));
+    }
+
+    #[test]
+    fn a_staged_rename_is_shown_and_unstaged_with_its_old_name() {
+        let mut p = GitPanel::new(root());
+        let mut st = on_branch("main");
+        st.staged = vec![FileChange {
+            path: "new.rs".into(),
+            old_path: Some("old.rs".into()),
+            kind: Kind::Renamed,
+        }];
+        ready(&mut p, st, &["origin"], Progress::None);
+        let show = GitAction::ShowChange {
+            staged: true,
+            path: "new.rs".into(),
+        };
+        assert_eq!(
+            diff_of(&p.act(show, 0).cmds),
+            Some(DiffOf::Staged {
+                path: "new.rs".into(),
+                old_path: Some("old.rs".into()),
+            })
+        );
+        assert_eq!(
+            p.act(GitAction::Unstage(s(&["new.rs"])), 0).cmds,
+            vec![run(Op::Unstage {
+                paths: s(&["new.rs", "old.rs"]),
+                unborn: false
+            })]
+        );
+    }
+
+    #[test]
+    fn a_conflicted_file_shows_its_conflict() {
+        let mut p = GitPanel::new(root());
+        let mut st = on_branch("main");
+        st.unstaged = vec![change("a.txt", Kind::Conflict)];
+        ready(&mut p, st, &["origin"], Progress::Merge);
+        let show = GitAction::ShowChange {
+            staged: false,
+            path: "a.txt".into(),
+        };
+        assert_eq!(
+            diff_of(&p.act(show, 0).cmds),
+            Some(DiffOf::Conflict("a.txt".into()))
+        );
+        assert_eq!(p.shown.as_ref().unwrap().heading, "Conflicted file");
     }
 
     #[test]

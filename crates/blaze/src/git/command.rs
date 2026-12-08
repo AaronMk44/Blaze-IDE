@@ -66,14 +66,31 @@ impl Op {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DiffOf {
     Unstaged(String),
-    Staged(String),
+    /// `old_path` is set for a staged rename, so the diff is against the old name.
+    Staged {
+        path: String,
+        old_path: Option<String>,
+    },
     /// A new file git doesn't have: Blaze reads it itself.
     Untracked(String),
+    /// A file a merge or rebase stopped on: the file as it is now (with git's markers)
+    /// against the last commit. (Plain `git diff` gives a combined diff Blaze can't show.)
+    Conflict(String),
     InCommit {
         id: String,
         path: String,
         old_path: Option<String>,
     },
+}
+
+impl DiffOf {
+    /// The file, from the top of the repo.
+    pub fn path(&self) -> &str {
+        match self {
+            DiffOf::Unstaged(path) | DiffOf::Untracked(path) | DiffOf::Conflict(path) => path,
+            DiffOf::Staged { path, .. } | DiffOf::InCommit { path, .. } => path,
+        }
+    }
 }
 
 /// Commits per History page.
@@ -99,10 +116,11 @@ fn strings(parts: &[&str]) -> Vec<String> {
 }
 
 /// `parts`, then `--`, then `paths`.
-fn with_paths(parts: &[&str], paths: &[String]) -> Vec<String> {
+/// The paths come on stdin ([`op_stdin`]), one after another with a NUL between: hundreds
+/// of them would pass Windows' 32,000-character command line, and none is read as an option.
+fn paths_from_stdin(parts: &[&str]) -> Vec<String> {
     let mut args = strings(parts);
-    args.push("--".into());
-    args.extend(paths.iter().cloned());
+    args.extend(strings(&["--pathspec-from-file=-", "--pathspec-file-nul"]));
     args
 }
 
@@ -110,16 +128,10 @@ fn with_paths(parts: &[&str], paths: &[String]) -> Vec<String> {
 /// name fails [`plain_name`].
 pub fn op_args(op: &Op) -> Result<Vec<String>, String> {
     Ok(match op {
-        Op::Stage(paths) => with_paths(&["add"], paths),
-        Op::Unstage {
-            paths,
-            unborn: false,
-        } => with_paths(&["restore", "--staged"], paths),
-        Op::Unstage {
-            paths,
-            unborn: true,
-        } => with_paths(&["rm", "--cached", "--quiet"], paths),
-        Op::Discard { tracked, .. } => with_paths(&["restore"], tracked),
+        Op::Stage(_) => paths_from_stdin(&["add"]),
+        Op::Unstage { unborn: false, .. } => paths_from_stdin(&["restore", "--staged"]),
+        Op::Unstage { unborn: true, .. } => paths_from_stdin(&["rm", "--cached", "--quiet"]),
+        Op::Discard { .. } => paths_from_stdin(&["restore"]),
         Op::Commit(_) => strings(&["commit", "-F", "-"]),
         Op::Fetch => strings(&["fetch", "--prune", "--quiet"]),
         Op::Pull => strings(&["pull", "--no-edit"]),
@@ -146,6 +158,17 @@ pub fn op_args(op: &Op) -> Result<Vec<String>, String> {
         Op::Abort(Abort::Merge) => strings(&["merge", "--abort"]),
         Op::Abort(Abort::Rebase) => strings(&["rebase", "--abort"]),
     })
+}
+
+/// What git reads on stdin for `op`: the paths, or the commit message.
+pub fn op_stdin(op: &Op) -> Option<String> {
+    match op {
+        Op::Stage(paths) | Op::Unstage { paths, .. } | Op::Discard { tracked: paths, .. } => {
+            Some(paths.join("\0"))
+        }
+        Op::Commit(message) => Some(message.clone()),
+        _ => None,
+    }
 }
 
 /// Reads never take git's lock, so they don't trip up git commands Claude runs meanwhile.
@@ -210,9 +233,16 @@ pub fn diff_args(of: &DiffOf) -> Option<Vec<String>> {
             args.extend(strings(&["--", path]));
             args
         }
-        DiffOf::Staged(path) => {
+        DiffOf::Conflict(path) => {
             let mut args = read(&base);
-            args.extend(strings(&["--cached", "--", path]));
+            args.extend(strings(&["HEAD", "--", path]));
+            args
+        }
+        DiffOf::Staged { path, old_path } => {
+            let mut args = read(&base);
+            args.extend(strings(&["--cached", "--"]));
+            args.extend(old_path.iter().cloned());
+            args.push(path.clone());
             args
         }
         DiffOf::Untracked(_) => return None,
@@ -234,21 +264,29 @@ pub fn diff_args(of: &DiffOf) -> Option<Vec<String>> {
     })
 }
 
-/// The repo's top folder and its git folder, each on a line.
+/// The repo's top folder, its git folder, and the git folder it shares with other worktrees
+/// (the same folder outside a worktree), each on a line.
 pub fn repo_args() -> Vec<String> {
-    strings(&["rev-parse", "--show-toplevel", "--absolute-git-dir"])
+    strings(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--absolute-git-dir",
+        "--git-common-dir",
+    ])
 }
 
 /// `git` with `args`, run in `top`: no typed logins (fail instead of waiting), no editor, no
-/// console window on Windows. `extra_env` is added last (tests keep git away from the
-/// owner's settings with it).
+/// console window on Windows, and paths are names, never patterns (`a[1].txt` is one file).
+/// `extra_env` is added last (tests keep git away from the owner's settings with it).
 pub fn git_command(top: &Path, args: &[String], extra_env: &[(OsString, OsString)]) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(top)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_MERGE_AUTOEDIT", "no")
-        .env("GIT_EDITOR", "true");
+        .env("GIT_EDITOR", "true")
+        .env("GIT_LITERAL_PATHSPECS", "1");
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
@@ -270,41 +308,42 @@ mod tests {
     }
 
     #[test]
-    fn paths_go_after_double_dash() {
+    fn paths_go_on_stdin_never_the_command_line() {
+        fn with(parts: &[&'static str]) -> Vec<&'static str> {
+            [parts, &["--pathspec-from-file=-", "--pathspec-file-nul"]].concat()
+        }
+        let stage = Op::Stage(s(&["-rf", "a b.txt"]));
+        assert_eq!(op_args(&stage).unwrap(), s(&with(&["add"])));
+        assert_eq!(op_stdin(&stage).as_deref(), Some("-rf\0a b.txt"));
+        let unstage = Op::Unstage {
+            paths: s(&["a"]),
+            unborn: false,
+        };
         assert_eq!(
-            op_args(&Op::Stage(s(&["-rf", "a b.txt"]))).unwrap(),
-            s(&["add", "--", "-rf", "a b.txt"])
+            op_args(&unstage).unwrap(),
+            s(&with(&["restore", "--staged"]))
         );
+        let unstage_new = Op::Unstage {
+            paths: s(&["a"]),
+            unborn: true,
+        };
         assert_eq!(
-            op_args(&Op::Unstage {
-                paths: s(&["a"]),
-                unborn: false
-            })
-            .unwrap(),
-            s(&["restore", "--staged", "--", "a"])
+            op_args(&unstage_new).unwrap(),
+            s(&with(&["rm", "--cached", "--quiet"]))
         );
-        assert_eq!(
-            op_args(&Op::Unstage {
-                paths: s(&["a"]),
-                unborn: true
-            })
-            .unwrap(),
-            s(&["rm", "--cached", "--quiet", "--", "a"])
-        );
-        assert_eq!(
-            op_args(&Op::Discard {
-                tracked: s(&["a"]),
-                untracked: s(&["b"])
-            })
-            .unwrap(),
-            s(&["restore", "--", "a"])
-        );
+        let discard = Op::Discard {
+            tracked: s(&["a", "c"]),
+            untracked: s(&["b"]),
+        };
+        assert_eq!(op_args(&discard).unwrap(), s(&with(&["restore"])));
+        assert_eq!(op_stdin(&discard).as_deref(), Some("a\0c"));
     }
 
     #[test]
     fn the_commit_message_never_goes_on_the_command_line() {
-        let args = op_args(&Op::Commit("Fix \"it\" --amend".into())).unwrap();
-        assert_eq!(args, s(&["commit", "-F", "-"]));
+        let commit = Op::Commit("Fix \"it\" --amend".into());
+        assert_eq!(op_args(&commit).unwrap(), s(&["commit", "-F", "-"]));
+        assert_eq!(op_stdin(&commit).as_deref(), Some("Fix \"it\" --amend"));
     }
 
     #[test]
@@ -385,7 +424,10 @@ mod tests {
     fn reads_never_take_gits_lock() {
         let diffs = [
             DiffOf::Unstaged("a".into()),
-            DiffOf::Staged("a".into()),
+            DiffOf::Staged {
+                path: "a".into(),
+                old_path: None,
+            },
             DiffOf::InCommit {
                 id: "abc".into(),
                 path: "a".into(),
@@ -414,7 +456,11 @@ mod tests {
             ])
         );
         assert_eq!(
-            diff_args(&DiffOf::Staged("a b".into())).unwrap(),
+            diff_args(&DiffOf::Staged {
+                path: "a b".into(),
+                old_path: None,
+            })
+            .unwrap(),
             s(&[
                 "--no-optional-locks",
                 "diff",
@@ -452,6 +498,7 @@ mod tests {
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_MERGE_AUTOEDIT", "no"),
             ("GIT_EDITOR", "true"),
+            ("GIT_LITERAL_PATHSPECS", "1"),
         ] {
             assert!(env.contains(&(k.into(), Some(v.into()))), "{k}");
         }

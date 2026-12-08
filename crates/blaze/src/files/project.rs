@@ -193,6 +193,12 @@ impl ProjectFiles {
         self.index_fresh = false;
     }
 
+    /// Watched again after a gap (or for the first time): git may have changed while
+    /// nobody looked.
+    pub fn watched(&mut self, now: Instant) {
+        self.git.mark_git_stale(now);
+    }
+
     pub fn indexed(&mut self, all: Arc<AllFiles>) {
         self.index = Some(all);
         self.index_loading = false;
@@ -625,6 +631,42 @@ mod tests {
             again.dock.find_tab(&Tab::Diff).is_none(),
             "the Diff tab isn't saved"
         );
+    }
+
+    #[test]
+    fn watching_again_reads_git_again() {
+        use crate::git::parse::Status;
+        use crate::workers::git::{Cmd, Event, Progress};
+        use std::time::Duration;
+        let root = PathBuf::from("/p");
+        let mut pf = ProjectFiles::new(root.clone());
+        let t0 = Instant::now();
+        pf.git.requests(t0, true);
+        pf.git.apply(Event::Status {
+            root: root.clone(),
+            top: root.clone(),
+            status: Status::default(),
+            remotes: Vec::new(),
+            progress: Progress::None,
+        });
+        let t1 = t0 + Duration::from_secs(5);
+        pf.git.requests(t1, true);
+        pf.git.apply(Event::Log {
+            root: root.clone(),
+            skip: 0,
+            commits: Vec::new(),
+            unpushed: Default::default(),
+        });
+        pf.git.apply(Event::Branches {
+            root: root.clone(),
+            branches: Vec::new(),
+        });
+        assert_eq!(pf.git.requests(t1, true), vec![], "nothing left to read");
+        pf.unwatched();
+        pf.watched(t1);
+        let cmds = pf.git.requests(t1 + Duration::from_secs(1), true);
+        assert!(cmds.contains(&Cmd::Status(root.clone())), "{cmds:?}");
+        assert!(cmds.contains(&Cmd::Branches(root)), "{cmds:?}");
     }
 
     #[test]

@@ -39,7 +39,8 @@ fn commit_file_id(commit: &str, path: &str) -> Id {
     Id::unique(("git_commit_file", commit, path))
 }
 
-/// Whether a list row had the keyboard last frame: then the row ↑/↓ moved to takes it.
+/// Whether ↑ or ↓ was pressed on a list row last frame: then the row they moved to takes the
+/// keyboard, once. (Every frame would take it back from the commit box or the terminal.)
 fn keys_id() -> Id {
     Id::unique("git_list_keys")
 }
@@ -73,16 +74,20 @@ pub fn show(ui: &mut Ui, panel: &mut GitPanel, actions: &mut Vec<GitAction>) {
     if panel.progress != Progress::None {
         banner(ui, panel, actions);
     }
-    let had_keys = ui.data(|d| d.get_temp::<bool>(keys_id())).unwrap_or(false);
-    let has_keys = match panel.view {
-        View::Changes => changes(ui, panel, had_keys, actions),
-        View::History => history(ui, panel, had_keys, actions),
+    let follow = ui
+        .data_mut(|d| d.remove_temp::<bool>(keys_id()))
+        .unwrap_or(false);
+    let stepped = match panel.view {
+        View::Changes => changes(ui, panel, follow, actions),
+        View::History => history(ui, panel, follow, actions),
         View::Branches => {
             branches(ui, panel, actions);
             false
         }
     };
-    ui.data_mut(|d| d.insert_temp(keys_id(), has_keys));
+    if stepped {
+        ui.data_mut(|d| d.insert_temp(keys_id(), true));
+    }
 }
 
 // ----- Top -----
@@ -258,13 +263,8 @@ fn banner(ui: &mut Ui, panel: &GitPanel, actions: &mut Vec<GitAction>) {
 
 // ----- Changes -----
 
-/// STAGED and CHANGES, with the commit box below. Returns whether a row has the keyboard.
-fn changes(
-    ui: &mut Ui,
-    panel: &mut GitPanel,
-    had_keys: bool,
-    actions: &mut Vec<GitAction>,
-) -> bool {
+/// STAGED and CHANGES, with the commit box below. Returns whether ↑ or ↓ was pressed on a row.
+fn changes(ui: &mut Ui, panel: &mut GitPanel, follow: bool, actions: &mut Vec<GitAction>) -> bool {
     if panel.status.staged.is_empty() && panel.status.unstaged.is_empty() {
         note(ui, "No changes. Everything is committed.");
         return false;
@@ -277,7 +277,7 @@ fn changes(
     let gap = ui.spacing().item_spacing.y;
     let list_height = (ui.available_height() - box_height - gap).max(60.0);
     let idle = panel.idle();
-    let mut has_keys = false;
+    let mut stepped = false;
     let lists = &*panel;
     ScrollArea::vertical()
         .id_salt("git_changes")
@@ -296,7 +296,7 @@ fn changes(
                     }
                 });
                 for change in staged {
-                    has_keys |= change_row(ui, panel, change, true, had_keys, actions);
+                    stepped |= change_row(ui, panel, change, true, follow, actions);
                 }
             }
             if !unstaged.is_empty() {
@@ -311,7 +311,7 @@ fn changes(
                     }
                 });
                 for change in unstaged {
-                    has_keys |= change_row(ui, panel, change, false, had_keys, actions);
+                    stepped |= change_row(ui, panel, change, false, follow, actions);
                 }
             }
             ui.add_space(8.0);
@@ -323,7 +323,7 @@ fn changes(
         .show(ui, |ui| commit_box(ui, panel, actions));
     let height = ui.cursor().top() - top;
     ui.data_mut(|d| d.insert_temp(box_id, height));
-    has_keys
+    stepped
 }
 
 fn paths(changes: &[FileChange]) -> Vec<String> {
@@ -378,13 +378,13 @@ fn commit_box(ui: &mut Ui, panel: &mut GitPanel, actions: &mut Vec<GitAction>) {
     });
 }
 
-/// A file in Changes: its letter, path, and + or −. Returns whether it has the keyboard.
+/// A file in Changes: its letter, path, and + or −. Returns whether ↑ or ↓ was pressed on it.
 fn change_row(
     ui: &mut Ui,
     panel: &GitPanel,
     change: &FileChange,
     staged: bool,
-    had_keys: bool,
+    follow: bool,
     actions: &mut Vec<GitAction>,
 ) -> bool {
     let selected = matches!(&panel.selected,
@@ -396,7 +396,7 @@ fn change_row(
         ("+", "Stage")
     };
     let id = change_row_id(staged, &change.path);
-    let row = file_row(ui, id, change, selected, had_keys, 0.0, Some(button), idle);
+    let row = file_row(ui, id, change, selected, follow, 0.0, Some(button), idle);
     let one = || vec![change.path.clone()];
     let flip = || {
         if staged {
@@ -444,7 +444,7 @@ struct FileRow {
 }
 
 impl FileRow {
-    /// ↑ and ↓ while this row has the keyboard. Returns whether it has it.
+    /// ↑ and ↓ while this row has the keyboard. Returns whether one was pressed.
     fn keys(&self, ui: &Ui, actions: &mut Vec<GitAction>) -> bool {
         if !self.response.has_focus() {
             return false;
@@ -462,27 +462,40 @@ impl FileRow {
         if up {
             actions.push(GitAction::Step(-1));
         }
-        true
+        down || up
     }
 }
 
 /// A file row: the change's letter and path, and an optional small button on the right
 /// (+ or −). A click gives the row the keyboard; when ↑/↓ select another row, that row
-/// takes it.
+/// takes it the next frame (`follow`).
 #[allow(clippy::too_many_arguments)]
 fn file_row(
     ui: &mut Ui,
     id: Id,
     change: &FileChange,
     selected: bool,
-    had_keys: bool,
+    follow: bool,
     indent: f32,
     button: Option<(&str, &str)>,
     enabled: bool,
 ) -> FileRow {
     let t = colors(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+    // Every row is still a widget, so a row scrolled out of view keeps the keyboard.
     let response = ui.interact(rect, id, Sense::click());
+    if response.clicked() {
+        response.request_focus();
+    } else if selected && follow && !response.has_focus() {
+        response.request_focus();
+        response.scroll_to_me(None);
+    }
+    if !ui.is_rect_visible(rect) {
+        return FileRow {
+            response,
+            button: None,
+        };
+    }
     let painter = ui.painter().clone();
     row_background(&painter, rect, selected, response.hovered(), t);
     let y = rect.center().y;
@@ -521,12 +534,6 @@ fn file_row(
         .inner
         .on_hover_text(hover)
     });
-    if response.clicked() {
-        response.request_focus();
-    } else if selected && had_keys && !response.has_focus() {
-        response.request_focus();
-        response.scroll_to_me(None);
-    }
     FileRow { response, button }
 }
 
@@ -567,8 +574,8 @@ fn small_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
 
 // ----- History -----
 
-/// The branch's commits, newest first. Returns whether a file row has the keyboard.
-fn history(ui: &mut Ui, panel: &GitPanel, had_keys: bool, actions: &mut Vec<GitAction>) -> bool {
+/// The branch's commits, newest first. Returns whether ↑ or ↓ was pressed on a file row.
+fn history(ui: &mut Ui, panel: &GitPanel, follow: bool, actions: &mut Vec<GitAction>) -> bool {
     if panel.log.is_empty() {
         let text = if panel.status.head.is_none() {
             "No commits yet."
@@ -581,7 +588,7 @@ fn history(ui: &mut Ui, panel: &GitPanel, had_keys: bool, actions: &mut Vec<GitA
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let mut has_keys = false;
+    let mut stepped = false;
     ScrollArea::vertical()
         .id_salt("git_history")
         .auto_shrink(false)
@@ -592,7 +599,7 @@ fn history(ui: &mut Ui, panel: &GitPanel, had_keys: bool, actions: &mut Vec<GitA
                 let unpushed = panel.unpushed.contains(&commit.id);
                 commit_row(ui, commit, unpushed, open, now, actions);
                 if open {
-                    has_keys |= commit_details(ui, panel, commit, had_keys, actions);
+                    stepped |= commit_details(ui, panel, commit, follow, actions);
                 }
             }
             if !panel.log_done {
@@ -605,7 +612,7 @@ fn history(ui: &mut Ui, panel: &GitPanel, had_keys: bool, actions: &mut Vec<GitA
                 ui.add_space(8.0);
             }
         });
-    has_keys
+    stepped
 }
 
 /// The subject, then `short · author · ago`; `↑` when it isn't pushed yet.
@@ -620,6 +627,9 @@ fn commit_row(
     let t = colors(ui);
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), COMMIT_HEIGHT), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
     let painter = ui.painter().clone();
     row_background(&painter, rect, open, response.hovered(), t);
     let x = rect.left() + PAD;
@@ -659,7 +669,7 @@ fn commit_details(
     ui: &mut Ui,
     panel: &GitPanel,
     commit: &Commit,
-    had_keys: bool,
+    follow: bool,
     actions: &mut Vec<GitAction>,
 ) -> bool {
     let t = colors(ui);
@@ -687,7 +697,7 @@ fn commit_details(
             );
         });
     }
-    let mut has_keys = false;
+    let mut stepped = false;
     match panel.commit_files.get(&commit.id) {
         None => faint(ui, "Loading…"),
         Some(files) if files.is_empty() => faint(ui, "No file changes."),
@@ -696,7 +706,7 @@ fn commit_details(
                 let selected = matches!(&panel.selected,
                     Some(Pick::CommitFile { id, path }) if *id == commit.id && *path == file.path);
                 let id = commit_file_id(&commit.id, &file.path);
-                let row = file_row(ui, id, file, selected, had_keys, 12.0, None, true);
+                let row = file_row(ui, id, file, selected, follow, 12.0, None, true);
                 if row.response.clicked() {
                     actions.push(GitAction::ShowCommitFile {
                         id: commit.id.clone(),
@@ -709,12 +719,12 @@ fn commit_details(
                         ui.close();
                     }
                 });
-                has_keys |= row.keys(ui, actions);
+                stepped |= row.keys(ui, actions);
             }
         }
     }
     ui.add_space(6.0);
-    has_keys
+    stepped
 }
 
 // ----- Branches -----
@@ -973,31 +983,19 @@ mod tests {
     fn press(p: &mut GitPanel, focus: egui::Id, key: Key, modifiers: Modifiers) -> Vec<GitAction> {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
-        let mut actions = Vec::new();
-        let input = |events| egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
-            events,
-            ..Default::default()
-        };
-        let pressed = egui::Event::Key {
+        let mut actions = frame(&ctx, p, Some(focus), vec![]);
+        actions.extend(frame(&ctx, p, None, vec![key_down(key, modifiers)]));
+        actions
+    }
+
+    fn key_down(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
             key,
             physical_key: None,
             pressed: true,
             repeat: false,
             modifiers,
-        };
-        let mut first = true;
-        for events in [vec![], vec![pressed]] {
-            ctx.run_ui(input(events), |ui| {
-                if std::mem::take(&mut first) {
-                    ui.memory_mut(|m| m.request_focus(focus));
-                }
-                show(ui, p, &mut actions)
-            })
-            .textures_delta
-            .clear();
         }
-        actions
     }
 
     #[test]
@@ -1084,6 +1082,72 @@ mod tests {
         );
     }
 
+    /// One frame: `focus` (if any) is given the keyboard first, then `events` arrive.
+    fn frame(
+        ctx: &egui::Context,
+        p: &mut GitPanel,
+        focus: Option<egui::Id>,
+        events: Vec<egui::Event>,
+    ) -> Vec<GitAction> {
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            if let Some(focus) = focus {
+                ui.memory_mut(|m| m.request_focus(focus));
+            }
+            show(ui, p, &mut actions)
+        })
+        .textures_delta
+        .clear();
+        actions
+    }
+
+    fn two_rows() -> GitPanel {
+        let mut st = on_main();
+        st.staged = vec![change("a.rs", Kind::Modified)];
+        st.unstaged = vec![change("b.rs", Kind::Modified)];
+        let mut p = panel(st);
+        p.selected = Some(Pick::Change {
+            staged: true,
+            path: "a.rs".into(),
+        });
+        p
+    }
+
+    #[test]
+    fn the_commit_box_keeps_the_keyboard_after_a_row_had_it() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut p = two_rows();
+        frame(&ctx, &mut p, Some(change_row_id(true, "a.rs")), vec![]);
+        frame(&ctx, &mut p, Some(message_id()), vec![]);
+        frame(&ctx, &mut p, None, vec![egui::Event::Text("Fix it".into())]);
+        assert_eq!(p.message, "Fix it");
+        assert!(ctx.memory(|m| m.has_focus(message_id())));
+    }
+
+    #[test]
+    fn after_an_arrow_the_next_row_takes_the_keyboard() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut p = two_rows();
+        frame(&ctx, &mut p, Some(change_row_id(true, "a.rs")), vec![]);
+        let down = key_down(Key::ArrowDown, Modifiers::NONE);
+        let asked = frame(&ctx, &mut p, None, vec![down]);
+        assert_eq!(asked, vec![GitAction::Step(1)]);
+        // What the app does with Step(1).
+        p.selected = Some(Pick::Change {
+            staged: false,
+            path: "b.rs".into(),
+        });
+        frame(&ctx, &mut p, None, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(change_row_id(false, "b.rs"))));
+    }
+
     #[test]
     fn outside_a_repo_or_without_git_it_says_so() {
         for (why, text) in [
@@ -1121,6 +1185,47 @@ mod tests {
             "{painted:?}"
         );
         assert!(painted.iter().any(|(t, _)| t == "main"));
+    }
+
+    /// Thousands of changed files (an unignored build folder) or loaded commits: only the
+    /// rows in view are drawn.
+    #[test]
+    fn only_the_rows_in_view_are_drawn() {
+        let mut st = on_main();
+        st.unstaged = (0..2000)
+            .map(|i| change(&format!("build/f{i}.o"), Kind::Untracked))
+            .collect();
+        let mut p = panel(st);
+        let painted = draw(&mut p);
+        let rows = painted
+            .iter()
+            .filter(|(t, _)| t.starts_with("build/"))
+            .count();
+        assert!((5..100).contains(&rows), "{rows} rows drawn");
+
+        let commits = (0..2000)
+            .map(|i| crate::git::parse::Commit {
+                id: format!("{i:040x}"),
+                short: format!("{i:07x}"),
+                author: "Test".into(),
+                time: 0,
+                subject: format!("Commit {i}"),
+                body: String::new(),
+            })
+            .collect();
+        p.apply(Event::Log {
+            root: PathBuf::from("proj"),
+            skip: 0,
+            commits,
+            unpushed: Default::default(),
+        });
+        p.view = View::History;
+        let painted = draw(&mut p);
+        let rows = painted
+            .iter()
+            .filter(|(t, _)| t.starts_with("Commit "))
+            .count();
+        assert!((5..100).contains(&rows), "{rows} commits drawn");
     }
 
     #[test]

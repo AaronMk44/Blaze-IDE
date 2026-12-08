@@ -1,5 +1,8 @@
-//! Runs git for the Git tab, on background threads: one per project, so a slow push in one
-//! repo never holds up another. Each project's commands run in order.
+//! Runs git for the Git tab, on background threads: two per project, so a slow push in one
+//! repo never holds up another. Each project's network commands (fetch, pull, push) run in
+//! order on one thread, and everything else in order on the other: a fetch that waits on a
+//! slow remote doesn't hold up the file list or a diff. The panel never starts a local
+//! change while a pull or push runs.
 //!
 //! git waits as long as it needs: a login or signing window may be waiting for the owner.
 //! Blaze's log gets the git command's name and exit code only, never git's output (it can
@@ -16,7 +19,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::git::command::{
     DiffOf, Op, branches_args, commit_files_args, diff_args, git_command, log_args, op_args,
-    remotes_args, repo_args, status_args, unpushed_args,
+    op_stdin, remotes_args, repo_args, status_args, unpushed_args,
 };
 use crate::git::parse::{
     Branch, Commit, Diff, FileChange, Status, new_file_diff, parse_branches, parse_diff, parse_log,
@@ -48,6 +51,17 @@ pub enum Cmd {
 }
 
 impl Cmd {
+    /// Whether it talks to a remote, and so runs on the project's network thread.
+    fn is_network(&self) -> bool {
+        matches!(
+            self,
+            Cmd::Run {
+                op: Op::Fetch | Op::Pull | Op::Push { .. },
+                ..
+            }
+        )
+    }
+
     fn root(&self) -> &Path {
         match self {
             Cmd::Status(root) | Cmd::Branches(root) => root,
@@ -80,6 +94,12 @@ pub enum Event {
     NoRepo {
         root: PathBuf,
         why: NoRepo,
+    },
+    /// The repo was found: where git keeps its state for this project (its own folder, and
+    /// the folder it shares with other worktrees). Often just `<top>/.git`.
+    Found {
+        root: PathBuf,
+        git_dirs: Vec<PathBuf>,
     },
     Status {
         root: PathBuf,
@@ -121,6 +141,7 @@ impl Event {
     pub fn root(&self) -> &Path {
         match self {
             Event::NoRepo { root, .. }
+            | Event::Found { root, .. }
             | Event::Status { root, .. }
             | Event::Log { root, .. }
             | Event::Branches { root, .. }
@@ -149,10 +170,11 @@ pub(crate) fn spawn_with(ctx: egui::Context, extra_env: Vec<(OsString, OsString)
     std::thread::Builder::new()
         .name("blaze-git".into())
         .spawn(move || {
-            let mut repos: HashMap<PathBuf, Sender<Cmd>> = HashMap::new();
+            let mut repos: HashMap<(PathBuf, bool), Sender<Cmd>> = HashMap::new();
             for cmd in cmd_rx {
                 let root = cmd.root().to_path_buf();
-                let tx = repos.entry(root.clone()).or_insert_with(|| {
+                let key = (root.clone(), cmd.is_network());
+                let tx = repos.entry(key).or_insert_with(|| {
                     let (tx, rx) = crossbeam_channel::unbounded();
                     let repo = RepoThread {
                         root,
@@ -279,12 +301,19 @@ impl RepoThread {
             match self.git(&cwd, &repo_args(), None, &[]) {
                 Ok(out) => {
                     let out = String::from_utf8_lossy(&out).into_owned();
-                    let mut lines = out.lines();
-                    if let (Some(top), Some(git_dir)) = (lines.next(), lines.next()) {
-                        self.found = Some(Found {
-                            top: PathBuf::from(top.trim()),
-                            git_dir: PathBuf::from(git_dir.trim()),
+                    let mut lines = out.lines().map(|l| PathBuf::from(l.trim()));
+                    if let (Some(top), Some(git_dir), Some(common)) =
+                        (lines.next(), lines.next(), lines.next())
+                    {
+                        let mut git_dirs = vec![git_dir.clone()];
+                        if common != git_dir {
+                            git_dirs.push(common);
+                        }
+                        self.send(Event::Found {
+                            root: self.root.clone(),
+                            git_dirs,
                         });
+                        self.found = Some(Found { top, git_dir });
                     }
                 }
                 Err(fail) => {
@@ -420,6 +449,7 @@ impl RepoThread {
 
     fn run_op(&self, top: &Path, op: &Op) -> Result<(), String> {
         let args = op_args(op)?;
+        let stdin = op_stdin(op);
         match op {
             Op::Discard { tracked, untracked } => {
                 // Check every path first, so a bad one means nothing is touched.
@@ -427,7 +457,8 @@ impl RepoThread {
                     inside(path)?;
                 }
                 if !tracked.is_empty() {
-                    self.git(top, &args, None, &[]).map_err(Fail::message)?;
+                    self.git(top, &args, stdin.as_deref(), &[])
+                        .map_err(Fail::message)?;
                 }
                 for path in untracked {
                     std::fs::remove_file(top.join(path))
@@ -435,12 +466,8 @@ impl RepoThread {
                 }
                 Ok(())
             }
-            Op::Commit(message) => self
-                .git(top, &args, Some(message), &[])
-                .map(drop)
-                .map_err(Fail::message),
             _ => self
-                .git(top, &args, None, &[])
+                .git(top, &args, stdin.as_deref(), &[])
                 .map(drop)
                 .map_err(Fail::message),
         }
@@ -683,6 +710,29 @@ mod tests {
         assert_eq!(commits[0].author, "Test");
     }
 
+    /// More path text than fits on a Windows command line (about 32,000 characters).
+    #[test]
+    fn hundreds_of_files_stage_and_unstage_at_once() {
+        let sc = scratch!("git-many");
+        let repo = sc.repo("r");
+        sc.commit_file(&repo, "a.txt", "one\n", "First");
+        let names: Vec<String> = (0..400)
+            .map(|i| format!("{i:03}-{}.txt", "x".repeat(96)))
+            .collect();
+        for name in &names {
+            fs::write(repo.join(name), "x\n").unwrap();
+        }
+        let w = sc.worker();
+        run(&w, &repo, Op::Stage(names.clone())).unwrap();
+        assert_eq!(status(&w, &repo).0.staged.len(), 400);
+        let unstage = Op::Unstage {
+            paths: names,
+            unborn: false,
+        };
+        run(&w, &repo, unstage).unwrap();
+        assert_eq!(status(&w, &repo).0.staged.len(), 0);
+    }
+
     #[test]
     fn discard_restores_tracked_and_deletes_untracked() {
         let sc = scratch!("git-discard");
@@ -698,6 +748,24 @@ mod tests {
         run(&w, &repo, op).unwrap();
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "one\n");
         assert!(!repo.join("new.txt").exists());
+    }
+
+    #[test]
+    fn a_path_with_brackets_is_a_name_not_a_pattern() {
+        let sc = scratch!("git-literal");
+        let repo = sc.repo("r");
+        sc.commit_file(&repo, "a[1].txt", "one\n", "First");
+        sc.commit_file(&repo, "a1.txt", "one\n", "Second");
+        fs::write(repo.join("a[1].txt"), "two\n").unwrap();
+        fs::write(repo.join("a1.txt"), "two\n").unwrap();
+        let w = sc.worker();
+        let op = Op::Discard {
+            tracked: strings(&["a[1].txt"]),
+            untracked: Vec::new(),
+        };
+        run(&w, &repo, op).unwrap();
+        assert_eq!(fs::read_to_string(repo.join("a[1].txt")).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(repo.join("a1.txt")).unwrap(), "two\n");
     }
 
     #[test]
@@ -728,6 +796,33 @@ mod tests {
         run(&w, &root, Op::Stage(strings(&["sub/x.txt"]))).unwrap();
         let (s, ..) = status(&w, &root);
         assert_eq!(s.staged[0].path, "sub/x.txt");
+    }
+
+    #[test]
+    fn says_where_git_keeps_its_state() {
+        let sc = scratch!("git-found");
+        let repo = sc.repo("r");
+        sc.commit_file(&repo, "a.txt", "one\n", "First");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        sc.git(&repo, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
+        let canonical = |p: &Path| crate::project_info::canonical(p).unwrap();
+        let w = sc.worker();
+        let found = |root: &Path| -> Vec<PathBuf> {
+            w.tx.send(Cmd::Status(root.to_path_buf())).unwrap();
+            let dirs = wait(&w, |e| match e {
+                Event::Found { git_dirs, .. } => Some(git_dirs),
+                _ => None,
+            });
+            dirs.iter().map(|d| canonical(d)).collect()
+        };
+        let git = canonical(&repo.join(".git"));
+        assert_eq!(
+            found(&canonical(&repo.join("sub"))),
+            std::slice::from_ref(&git)
+        );
+        let worktree = found(&canonical(&sc.dir.path().join("wt")));
+        let own = canonical(&repo.join(".git").join("worktrees").join("wt"));
+        assert_eq!(worktree, [own, git]);
     }
 
     #[test]
@@ -807,6 +902,40 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_fetch_doesnt_hold_up_reads() {
+        let sc = scratch!("git-slow-fetch");
+        let repo = sc.repo("r");
+        sc.commit_file(&repo, "a.txt", "one\n", "First");
+        sc.git(
+            &repo,
+            &["remote", "add", "origin", "ssh://slow.invalid/x.git"],
+        );
+        // The "ssh" waits 5 s, then fails.
+        let mut env = sc.env.clone();
+        env.push(("GIT_SSH_COMMAND".into(), "sleep 5; false".into()));
+        let w = spawn_with(egui::Context::default(), env);
+        let start = Instant::now();
+        w.tx.send(Cmd::Run {
+            root: repo.clone(),
+            op: Op::Fetch,
+        })
+        .unwrap();
+        status(&w, &repo);
+        let waited = start.elapsed();
+        assert!(waited < Duration::from_secs(3), "status waited {waited:?}");
+        let fetched = wait(&w, |e| match e {
+            Event::Done {
+                op: Op::Fetch,
+                result,
+                ..
+            } => Some(result),
+            _ => None,
+        });
+        assert!(fetched.is_err());
+        assert!(start.elapsed() >= Duration::from_secs(5), "the fetch ran");
+    }
+
+    #[test]
     fn a_pull_with_conflicts_can_be_aborted() {
         let sc = scratch!("git-conflict");
         let (_, a) = remote_and_clone(&sc, "a");
@@ -834,6 +963,25 @@ mod tests {
     }
 
     #[test]
+    fn a_conflicted_files_diff_shows_the_markers() {
+        let sc = scratch!("git-conflict-diff");
+        let (_, a) = remote_and_clone(&sc, "a");
+        sc.commit_file(&a, "a.txt", "one\n", "First");
+        sc.git(&a, &["push", "-q", "-u", "origin", "main"]);
+        let (_, b) = remote_and_clone(&sc, "b");
+        sc.commit_file(&b, "a.txt", "two-b\n", "B's change");
+        sc.git(&b, &["push", "-q"]);
+        sc.commit_file(&a, "a.txt", "two-a\n", "A's change");
+        let w = sc.worker();
+        assert!(run(&w, &a, Op::Pull).is_err());
+
+        let d = diff(&w, &a, DiffOf::Conflict("a.txt".into()));
+        let added = texts(&d, LineKind::Added);
+        assert!(added.iter().any(|l| l.starts_with("<<<<<<<")), "{added:?}");
+        assert!(added.contains(&"two-b".to_owned()), "{added:?}");
+    }
+
+    #[test]
     fn diffs_of_each_kind() {
         let sc = scratch!("git-diffs");
         let repo = sc.repo("r");
@@ -844,7 +992,14 @@ mod tests {
         fs::write(repo.join("n.txt"), "new\n").unwrap();
         let w = sc.worker();
 
-        let staged = diff(&w, &repo, DiffOf::Staged("a.txt".into()));
+        let staged = diff(
+            &w,
+            &repo,
+            DiffOf::Staged {
+                path: "a.txt".into(),
+                old_path: None,
+            },
+        );
         assert_eq!(texts(&staged, LineKind::Removed), ["one"]);
         assert_eq!(texts(&staged, LineKind::Added), ["two"]);
         let unstaged = diff(&w, &repo, DiffOf::Unstaged("a.txt".into()));
@@ -864,6 +1019,33 @@ mod tests {
             },
         );
         assert_eq!(texts(&in_commit, LineKind::Added), ["one"]);
+    }
+
+    #[test]
+    fn a_staged_rename_diffs_against_the_old_name() {
+        let sc = scratch!("git-rename");
+        let repo = sc.repo("r");
+        sc.commit_file(&repo, "a.txt", "one\ntwo\nthree\nfour\nfive\n", "First");
+        sc.git(&repo, &["mv", "a.txt", "b.txt"]);
+        fs::write(repo.join("b.txt"), "one\ntwo\nTHREE\nfour\nfive\n").unwrap();
+        sc.git(&repo, &["add", "--", "b.txt"]);
+        let w = sc.worker();
+        let (s, ..) = status(&w, &repo);
+        assert_eq!(s.staged[0].old_path.as_deref(), Some("a.txt"));
+        let renamed = DiffOf::Staged {
+            path: "b.txt".into(),
+            old_path: Some("a.txt".into()),
+        };
+        let d = diff(&w, &repo, renamed);
+        assert_eq!(texts(&d, LineKind::Removed), ["three"]);
+        assert_eq!(texts(&d, LineKind::Added), ["THREE"]);
+
+        let both = Op::Unstage {
+            paths: strings(&["b.txt", "a.txt"]),
+            unborn: false,
+        };
+        run(&w, &repo, both).unwrap();
+        assert_eq!(status(&w, &repo).0.staged, []);
     }
 
     #[test]

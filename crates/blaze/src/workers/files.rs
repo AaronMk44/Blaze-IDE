@@ -23,6 +23,9 @@ pub enum Cmd {
     Load { path: PathBuf, version: u64 },
     /// Watch these project folders (replaces the previous set).
     Watch(Vec<PathBuf>),
+    /// Where git keeps its state for a project, when it may be outside `<root>/.git` (a
+    /// project inside a bigger repo, a worktree, a submodule). Watched with the project.
+    WatchGit { root: PathBuf, dirs: Vec<PathBuf> },
     /// List every file in a project, for quick-open.
     ListAll(PathBuf),
 }
@@ -103,6 +106,7 @@ pub fn spawn(ctx: egui::Context) -> FilesWorker {
         latest,
         fs_tx,
         watched: HashMap::new(),
+        git_dirs: HashMap::new(),
         pending: Vec::new(),
         git_changed: Vec::new(),
         first_change: None,
@@ -130,6 +134,10 @@ type Latest = Arc<Mutex<HashMap<PathBuf, u64>>>;
 struct Watched {
     _watcher: notify::RecommendedWatcher,
     rules: IgnoreRules,
+    /// git's folders for this project other than `<root>/.git` (see [`Cmd::WatchGit`]).
+    git_dirs: Vec<PathBuf>,
+    /// For those of them outside the project folder.
+    _git_watchers: Vec<notify::RecommendedWatcher>,
 }
 
 struct Worker {
@@ -139,6 +147,8 @@ struct Worker {
     latest: Latest,
     fs_tx: Sender<(PathBuf, notify::Event)>,
     watched: HashMap<PathBuf, Watched>,
+    /// git's folders per project, kept while the project isn't watched.
+    git_dirs: HashMap<PathBuf, Vec<PathBuf>>,
     pending: Vec<(PathBuf, Change)>,
     /// Projects whose git state changed since the last flush.
     git_changed: Vec<PathBuf>,
@@ -201,24 +211,57 @@ impl Worker {
                 let all = Arc::new(list_all(&root, ALL_FILES_CAP));
                 self.send(Event::AllFiles { root, all });
             }
+            Cmd::WatchGit { root, dirs } => {
+                // The same form as the paths the OS reports.
+                let dirs = dirs
+                    .iter()
+                    .filter_map(|d| crate::project_info::canonical(d).ok())
+                    .filter(|d| *d != root.join(".git"))
+                    .collect();
+                // Both of a project's git threads report them.
+                if self.git_dirs.get(&root) == Some(&dirs) {
+                    return;
+                }
+                self.git_dirs.insert(root.clone(), dirs);
+                self.watch_git(&root);
+            }
             Cmd::Watch(roots) => {
                 self.watched.retain(|root, _| roots.contains(root));
                 for root in roots {
                     if !self.watched.contains_key(&root)
-                        && let Some(watcher) = watch(&root, self.fs_tx.clone())
+                        && let Some(watcher) = watch(&root, &root, self.fs_tx.clone())
                     {
                         let rules = IgnoreRules::new(&root);
                         self.watched.insert(
-                            root,
+                            root.clone(),
                             Watched {
                                 _watcher: watcher,
                                 rules,
+                                git_dirs: Vec::new(),
+                                _git_watchers: Vec::new(),
                             },
                         );
+                        self.watch_git(&root);
                     }
                 }
             }
         }
+    }
+
+    /// Watch the project's git folders that lie outside it (one watcher covers a folder
+    /// inside another: a worktree's own folder sits inside the shared one).
+    fn watch_git(&mut self, root: &Path) {
+        let (Some(watched), Some(dirs)) = (self.watched.get_mut(root), self.git_dirs.get(root))
+        else {
+            return;
+        };
+        watched.git_dirs = dirs.clone();
+        watched._git_watchers = dirs
+            .iter()
+            .filter(|d| !d.starts_with(root))
+            .filter(|d| !dirs.iter().any(|o| o != *d && d.starts_with(o)))
+            .filter_map(|d| watch(d, root, self.fs_tx.clone()))
+            .collect();
     }
 
     fn on_fs(&mut self, root: PathBuf, event: notify::Event) {
@@ -232,12 +275,17 @@ impl Worker {
             {
                 watched.rules.forget(dir);
             }
-            if is_git_state(&root, &path) {
+            let git_state = is_git_state(&root.join(".git"), &path)
+                || watched.git_dirs.iter().any(|d| is_git_state(d, &path));
+            if git_state {
                 if !self.git_changed.contains(&root) {
                     self.git_changed.push(root.clone());
                 }
                 kept = true;
                 continue;
+            }
+            if !path.starts_with(&root) {
+                continue; // the rest of a git folder outside the project
             }
             let is_dir = kind != ChangeKind::Removed && path.is_dir();
             if watched.rules.is_ignored(&path, is_dir) {
@@ -280,10 +328,10 @@ impl Worker {
     }
 }
 
-/// A change to git's own state under `<root>/.git`: HEAD, the index, refs, or a merge or
-/// rebase in progress. Not lock files, objects or logs (they change along with these).
-pub(crate) fn is_git_state(root: &Path, path: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(root.join(".git")) else {
+/// A change to git's own state in `git_dir`: HEAD, the index, refs, or a merge or rebase in
+/// progress. Not lock files, objects or logs (they change along with these).
+pub(crate) fn is_git_state(git_dir: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(git_dir) else {
         return false;
     };
     if path
@@ -337,18 +385,23 @@ fn classify(event: &notify::Event) -> Vec<(PathBuf, ChangeKind)> {
     }
 }
 
-fn watch(root: &Path, tx: Sender<(PathBuf, notify::Event)>) -> Option<notify::RecommendedWatcher> {
-    let root_owned = root.to_path_buf();
+/// Watches `dir` and everything in it; its events are passed on as the project `root`'s.
+fn watch(
+    dir: &Path,
+    root: &Path,
+    tx: Sender<(PathBuf, notify::Event)>,
+) -> Option<notify::RecommendedWatcher> {
+    let root = root.to_path_buf();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
-            let _ = tx.send((root_owned.clone(), event));
+            let _ = tx.send((root.clone(), event));
         }
     })
-    .map_err(|e| log::warn!("can't watch {}: {e}", root.display()))
+    .map_err(|e| log::warn!("can't watch {}: {e}", dir.display()))
     .ok()?;
     watcher
-        .watch(root, RecursiveMode::Recursive)
-        .map_err(|e| log::warn!("can't watch {}: {e}", root.display()))
+        .watch(dir, RecursiveMode::Recursive)
+        .map_err(|e| log::warn!("can't watch {}: {e}", dir.display()))
         .ok()?;
     Some(watcher)
 }
@@ -561,7 +614,7 @@ mod tests {
             ".git/rebase-merge/done",
             ".git/packed-refs",
         ] {
-            assert!(is_git_state(root, &root.join(yes)), "{yes}");
+            assert!(is_git_state(&root.join(".git"), &root.join(yes)), "{yes}");
         }
         for no in [
             ".git/index.lock",
@@ -571,8 +624,43 @@ mod tests {
             "src/HEAD",
             ".gitignore",
         ] {
-            assert!(!is_git_state(root, &root.join(no)), "{no}");
+            assert!(!is_git_state(&root.join(".git"), &root.join(no)), "{no}");
         }
+    }
+
+    /// A project inside a bigger repo: git's folder is above the project folder.
+    #[test]
+    fn a_commit_in_a_git_folder_outside_the_project_is_passed_on() {
+        let t = TempDir::new("fw-git-out");
+        let top = crate::project_info::canonical(t.path()).unwrap();
+        let git = top.join(".git");
+        fs::create_dir_all(git.join("refs").join("heads")).unwrap();
+        let root = top.join("sub");
+        fs::create_dir_all(&root).unwrap();
+        let w = spawn(egui::Context::default());
+        watching(&w, &root);
+        w.tx.send(Cmd::WatchGit {
+            root: root.clone(),
+            dirs: vec![git.clone()],
+        })
+        .unwrap();
+        // Writes right after the watch starts can be missed: keep writing.
+        for i in 0..50 {
+            fs::write(git.join("FETCH_HEAD"), i.to_string()).unwrap();
+            fs::write(git.join("index"), i.to_string()).unwrap();
+            let until = Instant::now() + Duration::from_millis(300);
+            while let Ok(event) = w.rx.recv_deadline(until) {
+                match event {
+                    Event::GitChanged { root: got } => return assert_eq!(got, root),
+                    Event::Changed { changes, .. } => assert!(
+                        changes.iter().all(|c| c.path.starts_with(&root)),
+                        "{changes:?}"
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        panic!("the commit was never passed on");
     }
 
     #[test]

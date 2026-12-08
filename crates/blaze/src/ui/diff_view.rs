@@ -34,7 +34,7 @@ pub fn show(ui: &mut Ui, shown: Option<&ShownDiff>) {
                 );
                 if let Some(old) = renamed {
                     ui.label(
-                        RichText::new(format!("{old} → {}", path_of(&shown.of)))
+                        RichText::new(format!("{old} → {}", shown.of.path()))
                             .font(mono_font(MONO_SIZE))
                             .color(t.text_muted),
                     );
@@ -48,13 +48,6 @@ pub fn show(ui: &mut Ui, shown: Option<&ShownDiff>) {
         Some(Ok(diff)) if diff.binary => note(ui, "Binary file changed"),
         Some(Ok(diff)) if diff.lines.is_empty() => note(ui, "No changes left in this file."),
         Some(Ok(diff)) => lines(ui, diff, &shown.of),
-    }
-}
-
-fn path_of(of: &DiffOf) -> &str {
-    match of {
-        DiffOf::Unstaged(path) | DiffOf::Staged(path) | DiffOf::Untracked(path) => path,
-        DiffOf::InCommit { path, .. } => path,
     }
 }
 
@@ -208,7 +201,10 @@ mod tests {
 
     fn shown(diff: Diff) -> ShownDiff {
         ShownDiff {
-            of: DiffOf::Staged("src/login.rs".into()),
+            of: DiffOf::Staged {
+                path: "src/login.rs".into(),
+                old_path: None,
+            },
             heading: "Staged changes".into(),
             ticket: 1,
             diff: Some(Ok(diff)),

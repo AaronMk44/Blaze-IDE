@@ -548,6 +548,12 @@ impl App {
 
     fn drain_git_events(&mut self) {
         while let Ok(event) = self.git_worker.rx.try_recv() {
+            if let git_worker::Event::Found { root, git_dirs } = &event {
+                let _ = self.files_worker.tx.send(FilesCmd::WatchGit {
+                    root: root.clone(),
+                    dirs: git_dirs.clone(),
+                });
+            }
             let Some(pf) = self
                 .files
                 .values_mut()
@@ -654,10 +660,14 @@ impl App {
         let mut paths: Vec<PathBuf> = roots.into_iter().map(|(_, p)| p).collect();
         paths.sort();
         if paths != self.watching {
+            let now = Instant::now();
             for pf in self.files.values_mut() {
-                let root = &pf.tree.root;
-                if self.watching.contains(root) && !paths.contains(root) {
+                let was = self.watching.contains(&pf.tree.root);
+                let is = paths.contains(&pf.tree.root);
+                if was && !is {
                     pf.unwatched();
+                } else if is && !was {
+                    pf.watched(now);
                 }
             }
             let _ = self.files_worker.tx.send(FilesCmd::Watch(paths.clone()));
