@@ -60,6 +60,8 @@ pub struct Live {
     pub stopper: Option<Stopper>,
     /// Whether it waits on a choice from you (see [`status::needs_you`]).
     pub watch: status::Watch,
+    /// It finished its work while you weren't looking: a green check until it is shown.
+    pub finished_unseen: bool,
 }
 
 impl Live {
@@ -756,6 +758,7 @@ impl App {
                 // Stopped from Blaze, or ended: nothing to tell.
                 live.watch.waiting = false;
                 live.watch.working = false;
+                live.finished_unseen = false;
                 continue;
             }
             let term = &live.term;
@@ -766,7 +769,11 @@ impl App {
                 ctx.request_repaint_after(wait);
             }
             let in_view = focused && shown.as_deref() == Some(live.id());
+            if in_view {
+                live.finished_unseen = false;
+            }
             if let Some(alert) = status::alert(&tick, in_view) {
+                live.finished_unseen |= alert == status::Alert::Finished;
                 alerts.push((alert, live.project.clone(), live.id().to_owned()));
             }
         }
@@ -1424,6 +1431,7 @@ impl App {
                     term,
                     stopper: None,
                     watch: status::Watch::default(),
+                    finished_unseen: false,
                 });
                 self.select_session(project_id, &id);
                 self.focus_terminal = true;

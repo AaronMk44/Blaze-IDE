@@ -11,6 +11,8 @@ pub struct LiveRef<'a> {
     pub running: bool,
     /// Waiting on a choice from the user.
     pub needs_you: bool,
+    /// Finished its work while the user wasn't looking.
+    pub finished: bool,
     pub started: SystemTime,
     /// Shown until the session file has a title ("New session", "Fork of …").
     pub title: &'a str,
@@ -34,6 +36,8 @@ pub struct Row {
     pub when: When,
     pub running: bool,
     pub needs_you: bool,
+    /// Running, and finished its work while the user wasn't looking (a green check).
+    pub finished: bool,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +70,7 @@ pub fn session_rows(
                 when: When::Started(l.started),
                 running: true,
                 needs_you: l.needs_you,
+                finished: l.finished,
             },
             Some(_) => continue,
             None if q.is_empty() || l.title.to_lowercase().contains(&q) => Row {
@@ -76,6 +81,7 @@ pub fn session_rows(
                 when: When::Started(l.started),
                 running: true,
                 needs_you: l.needs_you,
+                finished: l.finished,
             },
             None => continue,
         };
@@ -94,6 +100,7 @@ pub fn session_rows(
             when: When::LastActive(s.last_activity),
             running: false,
             needs_you: false,
+            finished: false,
         })
         .collect();
 
@@ -169,6 +176,7 @@ mod tests {
             id: "a",
             running: true,
             needs_you: false,
+            finished: false,
             started,
             title: "ignored",
         }];
@@ -183,6 +191,33 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_running_session_is_marked() {
+        let s = [meta("a", "A", "a", 1), meta("b", "B", "b", 5)];
+        let live = [
+            LiveRef {
+                id: "a",
+                running: true,
+                needs_you: false,
+                finished: true,
+                started: ago(3),
+                title: "",
+            },
+            LiveRef {
+                id: "b",
+                running: false,
+                needs_you: false,
+                finished: true,
+                started: ago(9),
+                title: "",
+            },
+        ];
+        let rows = session_rows(&s, &live, "", None);
+        assert!(rows.running[0].finished);
+        assert_eq!(ids(&rows.earlier), ["b"]);
+        assert!(rows.earlier.iter().all(|r| !r.finished));
+    }
+
+    #[test]
     fn a_session_waiting_on_you_is_marked() {
         let s = [meta("a", "A", "a", 1)];
         let live = [
@@ -190,6 +225,7 @@ mod tests {
                 id: "a",
                 running: true,
                 needs_you: true,
+                finished: false,
                 started: ago(3),
                 title: "",
             },
@@ -197,6 +233,7 @@ mod tests {
                 id: "n",
                 running: true,
                 needs_you: true,
+                finished: false,
                 started: ago(0),
                 title: "New session",
             },
@@ -211,6 +248,7 @@ mod tests {
             id: "n",
             running: true,
             needs_you: false,
+            finished: false,
             started: ago(0),
             title: "New session",
         }];
@@ -228,6 +266,7 @@ mod tests {
                 id: "a",
                 running: false,
                 needs_you: false,
+                finished: false,
                 started: ago(5),
                 title: "x",
             },
@@ -235,6 +274,7 @@ mod tests {
                 id: "gone",
                 running: false,
                 needs_you: false,
+                finished: false,
                 started: ago(5),
                 title: "New session",
             },
@@ -252,6 +292,7 @@ mod tests {
                 id: "old",
                 running: true,
                 needs_you: false,
+                finished: false,
                 started: ago(30),
                 title: "Old",
             },
@@ -259,6 +300,7 @@ mod tests {
                 id: "new",
                 running: true,
                 needs_you: false,
+                finished: false,
                 started: ago(1),
                 title: "New",
             },
@@ -278,6 +320,7 @@ mod tests {
                 id: "a",
                 running: true,
                 needs_you: false,
+                finished: false,
                 started: ago(1),
                 title: "",
             },
@@ -285,6 +328,7 @@ mod tests {
                 id: "n",
                 running: true,
                 needs_you: false,
+                finished: false,
                 started: ago(0),
                 title: "New session",
             },

@@ -436,6 +436,7 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             id: l.id(),
             running: l.running(),
             needs_you: l.needs_you(),
+            finished: l.finished_unseen,
             started: l.started,
             title: &l.title,
         })
@@ -517,12 +518,14 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
     let width = rect.right() - 10.0 - x;
     let mut y = rect.top() + 8.0;
     if row.running {
-        let color = if row.needs_you {
-            t.needs_you
+        let center = pos2(rect.left() + 13.0, y + 8.0);
+        if row.needs_you {
+            dot(painter, center, t.needs_you);
+        } else if row.finished {
+            check(painter, center, t.running);
         } else {
-            t.running
-        };
-        dot(painter, pos2(rect.left() + 13.0, y + 8.0), color);
+            dot(painter, center, t.running);
+        }
     }
     let (font, color) = if row.running {
         (strong_font(UI_SIZE), t.text)
@@ -586,6 +589,18 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
 }
 
 /// The footer button's text for each setting.
+/// A small check mark centred on `center`, where a session's dot goes: it finished.
+fn check(painter: &Painter, center: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let (a, b, c) = (
+        center + vec2(-4.0, 0.0),
+        center + vec2(-1.0, 3.0),
+        center + vec2(4.0, -3.5),
+    );
+    painter.line_segment([a, b], stroke);
+    painter.line_segment([b, c], stroke);
+}
+
 fn theme_label(choice: ThemeChoice) -> &'static str {
     match choice {
         ThemeChoice::System => "◐ System",
@@ -632,6 +647,32 @@ mod tests {
                     "{pref:?} {shown:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_finished_session_shows_a_check_not_a_dot() {
+        use crate::testutil::{circle_count, line_count};
+        for (finished, want_dots, want_lines) in [(false, 1, 0), (true, 0, 2)] {
+            let row = Row {
+                id: "a".into(),
+                title: "Fix retries".into(),
+                preview: None,
+                branch: None,
+                when: When::Started(std::time::SystemTime::now()),
+                running: true,
+                needs_you: false,
+                finished,
+            };
+            let mut t = None;
+            let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
+                t = Some(colors(ui));
+                ui.set_width(276.0);
+                session_row(ui, &row, false, &mut Vec::new());
+            });
+            let t = t.unwrap();
+            assert_eq!(circle_count(&shapes, t.running), want_dots, "{finished}");
+            assert_eq!(line_count(&shapes, t.running), want_lines, "{finished}");
         }
     }
 

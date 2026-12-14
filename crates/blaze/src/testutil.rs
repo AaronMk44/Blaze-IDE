@@ -97,6 +97,14 @@ pub fn fill_count(shapes: &[egui::Shape], color: egui::Color32) -> usize {
         .count()
 }
 
+/// How many circles are filled with `color` (dots).
+pub fn circle_count(shapes: &[egui::Shape], color: egui::Color32) -> usize {
+    flat(shapes)
+        .into_iter()
+        .filter(|s| matches!(s, egui::Shape::Circle(c) if c.fill == color))
+        .count()
+}
+
 /// Some rectangle is filled with `color`.
 pub fn has_fill(shapes: &[egui::Shape], color: egui::Color32) -> bool {
     flat(shapes)
