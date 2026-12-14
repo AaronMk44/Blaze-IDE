@@ -1,0 +1,125 @@
+//! Plain terminals ("Terminal 1", "Terminal 2"…) in a panel under Claude's terminal, one
+//! set per project.
+
+/// The panel's smallest height, and the room it always leaves Claude's terminal.
+pub const MIN_HEIGHT: f32 = 100.0;
+pub const DEFAULT_HEIGHT: f32 = 260.0;
+const ROOM_FOR_CLAUDE: f32 = 160.0;
+
+/// One terminal tab: "Terminal {number}".
+pub struct Tab<T> {
+    pub number: usize,
+    pub term: T,
+}
+
+/// A project's terminal tabs, and whether its panel is shown.
+pub struct Tabs<T> {
+    pub tabs: Vec<Tab<T>>,
+    pub active: usize,
+    pub open: bool,
+}
+
+impl<T> Default for Tabs<T> {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            open: false,
+        }
+    }
+}
+
+impl<T> Tabs<T> {
+    /// Add a tab with the lowest free number, show it and open the panel. Returns the number.
+    pub fn add(&mut self, term: T) -> usize {
+        let number = (1..)
+            .find(|n| self.tabs.iter().all(|t| t.number != *n))
+            .unwrap_or(1);
+        self.tabs.push(Tab { number, term });
+        self.active = self.tabs.len() - 1;
+        self.open = true;
+        number
+    }
+
+    /// Remove a tab. The one on its left is shown next; closing the last hides the panel.
+    pub fn close(&mut self, index: usize) -> Option<T> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        let tab = self.tabs.remove(index);
+        if self.active >= index && self.active > 0 {
+            self.active -= 1;
+        }
+        if self.tabs.is_empty() {
+            self.open = false;
+        }
+        Some(tab.term)
+    }
+
+    /// Put a new terminal in a tab (Restart), keeping its number. Returns the old one.
+    pub fn replace(&mut self, index: usize, term: T) -> Option<T> {
+        let tab = self.tabs.get_mut(index)?;
+        Some(std::mem::replace(&mut tab.term, term))
+    }
+
+    pub fn label(&self, index: usize) -> String {
+        let number = self.tabs.get(index).map_or(0, |t| t.number);
+        format!("Terminal {number}")
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut Tab<T>> {
+        self.tabs.get_mut(self.active)
+    }
+}
+
+/// The panel's height: the saved one, but never more than leaves Claude's terminal room.
+pub fn panel_height(saved: f32, available: f32) -> f32 {
+    let most = (available - ROOM_FOR_CLAUDE).max(MIN_HEIGHT);
+    saved.clamp(MIN_HEIGHT, most)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_are_numbered_from_one_and_reuse_free_numbers() {
+        let mut tabs = Tabs::default();
+        assert_eq!((tabs.add('a'), tabs.add('b'), tabs.add('c')), (1, 2, 3));
+        assert_eq!(tabs.close(0), Some('a'));
+        assert_eq!(tabs.add('d'), 1);
+        assert_eq!(tabs.label(tabs.active), "Terminal 1");
+    }
+
+    #[test]
+    fn closing_moves_left_and_the_last_close_hides_the_panel() {
+        let mut tabs = Tabs::default();
+        tabs.add('a');
+        tabs.add('b');
+        assert!(tabs.open);
+        assert_eq!(tabs.active, 1);
+        tabs.close(1);
+        assert_eq!(tabs.active, 0);
+        assert!(tabs.open);
+        tabs.close(0);
+        assert!(!tabs.open);
+        assert!(tabs.tabs.is_empty());
+    }
+
+    #[test]
+    fn restart_keeps_the_tab_number() {
+        let mut tabs = Tabs::default();
+        tabs.add('a');
+        tabs.add('b');
+        assert_eq!(tabs.replace(1, 'c'), Some('b'));
+        assert_eq!(tabs.label(1), "Terminal 2");
+    }
+
+    #[test]
+    fn the_panel_leaves_room_for_claude() {
+        assert_eq!(panel_height(260.0, 900.0), 260.0);
+        assert_eq!(panel_height(800.0, 600.0), 440.0);
+        assert_eq!(panel_height(260.0, 200.0), MIN_HEIGHT);
+        assert_eq!(panel_height(20.0, 900.0), MIN_HEIGHT);
+    }
+}

@@ -15,6 +15,8 @@ pub enum Shortcut {
     Project(usize),
     PrevRunning,
     NextRunning,
+    /// Show or hide the terminal panel (Ctrl+`).
+    ToggleShells,
 }
 
 /// Take this frame's shortcuts out of the input, so the terminal doesn't also get them.
@@ -32,6 +34,7 @@ pub fn take(ctx: &Context, terminal_has_keys: bool) -> Vec<Shortcut> {
             (Key::P, Shortcut::QuickOpen),
             (Key::B, Shortcut::ToggleFiles),
             (Key::W, Shortcut::CloseTab),
+            (Key::Backtick, Shortcut::ToggleShells),
         ] {
             if take(ctrl_shift, key) || (!terminal_keeps_ctrl && take(ctrl, key)) {
                 found.push(shortcut);
@@ -114,6 +117,25 @@ mod tests {
         shift: true,
         ..Modifiers::COMMAND
     };
+
+    #[test]
+    fn ctrl_backtick_toggles_the_terminal_panel_outside_a_terminal() {
+        let (taken, _) = press(&[(CTRL, Key::Backtick)], false);
+        assert_eq!(taken, [Shortcut::ToggleShells]);
+    }
+
+    #[test]
+    fn ctrl_backtick_stays_in_a_focused_terminal() {
+        let (taken, left) = press(&[(CTRL, Key::Backtick)], true);
+        if cfg!(target_os = "macos") {
+            assert_eq!(taken, [Shortcut::ToggleShells]);
+        } else {
+            assert!(taken.is_empty());
+            assert_eq!(left, 1);
+        }
+        let (taken, _) = press(&[(CTRL_SHIFT, Key::Backtick)], true);
+        assert_eq!(taken, [Shortcut::ToggleShells]);
+    }
 
     #[test]
     fn ctrl_letters_work_when_the_terminal_is_not_focused() {

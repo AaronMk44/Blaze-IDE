@@ -1288,6 +1288,7 @@ impl App {
                 }
                 Shortcut::PrevRunning => self.step_running(false),
                 Shortcut::NextRunning => self.step_running(true),
+                Shortcut::ToggleShells => {} // the panel comes in the next task
             }
         }
     }

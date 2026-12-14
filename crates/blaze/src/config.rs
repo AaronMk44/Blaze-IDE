@@ -95,6 +95,8 @@ pub struct UiState {
     pub right_open: bool,
     /// Height of the file tree above the code tabs.
     pub files_tree_height: f32,
+    /// Height of the terminal panel under Claude's terminal.
+    pub shell_height: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_project: Option<String>,
     /// Last selected session, per project id.
@@ -189,6 +191,7 @@ impl Default for UiState {
             right_width: 500.0,
             right_open: true,
             files_tree_height: 250.0,
+            shell_height: crate::shells::DEFAULT_HEIGHT,
             active_project: None,
             active_session: HashMap::new(),
             open_tabs: HashMap::new(),
@@ -385,6 +388,12 @@ impl Config {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+
+    #[test]
+    fn the_shell_height_defaults_to_260() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.ui.shell_height, 260.0);
+    }
 
     #[test]
     fn notifications_are_on_unless_turned_off() {
