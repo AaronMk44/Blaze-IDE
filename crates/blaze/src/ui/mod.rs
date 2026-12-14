@@ -12,6 +12,7 @@ pub mod quick_open;
 pub mod server_form;
 pub mod servers;
 pub mod session_view;
+pub mod shell_panel;
 pub mod sidebar;
 pub mod snippet_form;
 pub mod snippets;

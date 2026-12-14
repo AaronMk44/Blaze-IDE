@@ -37,6 +37,11 @@ prints a made-up conversation, not Claude Code itself.
 - Left: your projects, then the sessions of the selected project (running ones first).
 - Center: the selected session's terminal. `+ New` starts `claude`; click an old session to resume it.
   Right-click a session to fork it, copy its ID or stop it.
+- Terminal panel: Ctrl+Shift+` (or Ctrl+` when no terminal has the keyboard, or the `>_` button in
+  the session header) opens plain terminals under Claude's, in the project folder: PowerShell on
+  Windows, your login shell on macOS and Linux. `+` adds a tab, `×` closes one. They keep running
+  while the panel is hidden or you look at another project; each project has its own. Code mode
+  only.
 - Ctrl+click a link in a session to open it: web links in your browser, project files (with
   `:line`) in a code tab. Hold Ctrl to see what is a link.
 - Right: the project's files. Click a folder to open it, click a file to show it in a tab.

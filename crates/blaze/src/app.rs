@@ -18,6 +18,7 @@ use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
 use crate::notify::{self, Notifier};
 use crate::project_info;
+use crate::shells::Tabs;
 use crate::shortcuts::{self, Shortcut};
 use crate::ssh::command::{Helper, ssh_options, ssh_program};
 use crate::ssh::form::{ServerForm, SnippetForm};
@@ -197,6 +198,15 @@ pub enum Action {
     OpenInEditor(PathBuf, Option<u32>),
     /// Type this into the Claude session on screen (if it is running), without Enter.
     AddToClaude(String),
+    /// Show or hide the terminal panel; the first time, start a shell.
+    ToggleShells,
+    /// Start another shell in the terminal panel.
+    NewShell,
+    SelectShell(usize),
+    /// End a shell and close its tab.
+    CloseShell(usize),
+    /// Start a new shell in an ended one's tab.
+    RestartShell(usize),
     /// A notification was clicked: bring Blaze up showing this session.
     ShowSession {
         project: String,
@@ -251,6 +261,10 @@ pub struct App {
     pub notice: Option<String>,
     /// Give the visible terminal keyboard focus on the next frame.
     pub focus_terminal: bool,
+    /// Plain shells in the terminal panel, by project id.
+    pub shells: HashMap<String, Tabs<Terminal>>,
+    /// Give the terminal panel's shown shell the keyboard on the next frame.
+    pub focus_shell: bool,
     /// Files panel state, per project id (created when a project is shown or watched).
     pub files: HashMap<String, ProjectFiles>,
     /// The Ctrl+P file finder, when open.
@@ -324,6 +338,8 @@ impl App {
             renaming: None,
             notice: loaded.warning,
             focus_terminal: false,
+            shells: HashMap::new(),
+            focus_shell: false,
             files: HashMap::new(),
             quick_open: None,
             ssh: Vec::new(),
@@ -962,6 +978,68 @@ impl App {
                 self.quick_open = None;
                 self.focus_terminal = true;
             }
+            Action::ToggleShells => {
+                let Some(id) = self.active_project().map(|p| p.id.clone()) else {
+                    return;
+                };
+                if self.cfg.ui.mode != Mode::Code || self.is_missing(&id) {
+                    return;
+                }
+                let tabs = self.shells.entry(id).or_default();
+                if tabs.open {
+                    tabs.open = false;
+                    self.focus_shell = false;
+                    self.focus_terminal = true;
+                } else if !tabs.tabs.is_empty() {
+                    tabs.open = true;
+                    self.focus_terminal = false;
+                    self.focus_shell = true;
+                } else {
+                    self.apply(ctx, Action::NewShell);
+                }
+            }
+            Action::NewShell => {
+                let Some(id) = self.active_project().map(|p| p.id.clone()) else {
+                    return;
+                };
+                if let Some(term) = self.spawn_shell(ctx) {
+                    self.shells.entry(id).or_default().add(term);
+                    self.focus_terminal = false;
+                    self.focus_shell = true;
+                }
+            }
+            Action::SelectShell(i) => {
+                if let Some(tabs) = self.active_shells()
+                    && i < tabs.tabs.len()
+                {
+                    tabs.active = i;
+                }
+                self.focus_shell = true;
+            }
+            Action::CloseShell(i) => {
+                let Some(tabs) = self.active_shells() else {
+                    return;
+                };
+                if let Some(mut term) = tabs.close(i) {
+                    term.shutdown();
+                }
+                if tabs.open {
+                    self.focus_shell = true;
+                } else {
+                    self.focus_terminal = true;
+                }
+            }
+            Action::RestartShell(i) => {
+                if let Some(term) = self.spawn_shell(ctx)
+                    && let Some(tabs) = self.active_shells()
+                {
+                    if let Some(mut old) = tabs.replace(i, term) {
+                        old.shutdown();
+                    }
+                    tabs.active = i.min(tabs.tabs.len().saturating_sub(1));
+                    self.focus_shell = true;
+                }
+            }
             Action::ShowSession { project, session } => {
                 // The project may have been removed since the notification.
                 if self.cfg.project(&project).is_none() {
@@ -1288,7 +1366,7 @@ impl App {
                 }
                 Shortcut::PrevRunning => self.step_running(false),
                 Shortcut::NextRunning => self.step_running(true),
-                Shortcut::ToggleShells => {} // the panel comes in the next task
+                Shortcut::ToggleShells => self.apply(ctx, Action::ToggleShells),
             }
         }
     }
@@ -1301,12 +1379,47 @@ impl App {
             };
             &self.ssh[i].term
         } else {
+            if let Some(shell) = self.shown_shell()
+                && ctx.memory(|m| m.has_focus(TerminalView::id(shell)))
+            {
+                return true;
+            }
             let Some(i) = self.shown_session().and_then(|id| self.live_index(id)) else {
                 return false;
             };
             &self.live[i].term
         };
         ctx.memory(|m| m.has_focus(TerminalView::id(term)))
+    }
+
+    /// The active project's terminal panel, if it has one.
+    fn active_shells(&mut self) -> Option<&mut Tabs<Terminal>> {
+        let id = self.cfg.ui.active_project.as_deref()?;
+        self.shells.get_mut(id)
+    }
+
+    /// The shell on screen in the terminal panel, if the panel is open.
+    fn shown_shell(&self) -> Option<&Terminal> {
+        let tabs = self.shells.get(self.cfg.ui.active_project.as_deref()?)?;
+        let tab = tabs.tabs.get(tabs.active)?;
+        tabs.open.then_some(&tab.term)
+    }
+
+    /// Start the default shell in the active project's folder.
+    fn spawn_shell(&mut self, ctx: &egui::Context) -> Option<Terminal> {
+        let cwd = self.active_project()?.path.clone();
+        let options = TerminalOptions {
+            program: None,
+            cwd: Some(cwd),
+            ..Default::default()
+        };
+        match Terminal::spawn(ctx, options) {
+            Ok(term) => Some(term),
+            Err(e) => {
+                self.notice = Some(format!("Couldn't start a terminal: {e}"));
+                None
+            }
+        }
     }
 
     fn toggle_quick_open(&mut self) {
@@ -1478,6 +1591,8 @@ impl App {
             return; // the menu item is disabled too
         }
         self.live.retain(|l| l.project != id);
+        // Dropping a terminal ends its shell.
+        self.shells.remove(id);
         self.sessions.remove(id);
         self.files.remove(id);
         self.cfg.remove_project(id);
@@ -1574,6 +1689,9 @@ impl eframe::App for App {
         }
         for live in &mut self.ssh {
             live.term.shutdown();
+        }
+        for tab in self.shells.values_mut().flat_map(|tabs| &mut tabs.tabs) {
+            tab.term.shutdown();
         }
         // The sessions end with their terminals. Anything else they started (a browser
         // opened for a login) should stay open after a normal exit.

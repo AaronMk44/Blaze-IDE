@@ -1,13 +1,15 @@
 //! Center: the selected session's header and terminal, or an empty state
 //! (BLAZE_SPEC.md §4.2).
 
-use blaze_term::{FileLinks, LinkTarget, TerminalView};
-use egui::{Align, CentralPanel, Frame, Layout, Margin, Panel, RichText, Sense, Ui, pos2, vec2};
+use blaze_term::{FileLinks, LinkTarget, TermFont, Terminal, TerminalView};
+use egui::{
+    Align, CentralPanel, Frame, Layout, Margin, Panel, Response, RichText, Sense, Ui, pos2, vec2,
+};
 
 use crate::app::{Action, App};
 use crate::config::Project;
 use crate::files::listing::from_relative;
-use crate::files::project::root_text;
+use crate::files::project::{ProjectFiles, root_text};
 use crate::theme::*;
 use crate::ui::widgets::*;
 
@@ -30,6 +32,11 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     if app.is_missing(&project.id) && !live {
         missing_folder(app, ui, &project, actions);
         return;
+    }
+    // The terminal panel goes first: it takes the bottom of what the header and terminal
+    // share.
+    if app.shells.get(&project.id).is_some_and(|tabs| tabs.open) {
+        crate::ui::shell_panel::show(app, ui, &project.id, actions);
     }
     match selected {
         None => no_session(app, ui, &project, actions),
@@ -114,6 +121,12 @@ fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec
                 {
                     actions.push(Action::Fork(id.to_owned()));
                 }
+                if outlined_button(ui, ">_")
+                    .on_hover_text("Terminal (Ctrl+Shift+`)")
+                    .clicked()
+                {
+                    actions.push(Action::ToggleShells);
+                }
 
                 let rest = ui.available_rect_before_wrap();
                 let painter = ui.painter();
@@ -157,36 +170,50 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
                     .memory_mut(|m| m.request_focus(TerminalView::id(term)));
                 app.focus_terminal = false;
             }
-            // Paths count as links only once the project's file list is known.
             let files = app.files.get(&project.id);
-            let root = files.map(|pf| pf.tree.root.clone());
-            let index = files.and_then(|pf| pf.index.clone());
-            let root_text = root.as_deref().map(root_text);
-            let find = |path: &str| index.as_ref().and_then(|all| all.find(path));
-            let mut view = TerminalView::new(term, &app.font);
-            if let Some(root) = root_text.as_deref()
-                && index.is_some()
-            {
-                view = view.file_links(FileLinks { root, find: &find });
-            }
-            let response = view.show(ui);
-
-            match term.take_link_click() {
-                Some(LinkTarget::Web(url)) => actions.push(Action::OpenWeb(url)),
-                Some(LinkTarget::File(file)) => {
-                    if let Some(root) = &root {
-                        let path = from_relative(root, &file.path);
-                        actions.push(Action::OpenFileAt(path, file.line));
-                    }
-                }
-                None => {}
-            }
-            // Holding Ctrl over the terminal: make sure the file list is there and fresh.
-            if ui.input(|i| i.modifiers.command) && response.contains_pointer() {
-                actions.push(Action::WantFileIndex(project.id.clone()));
-            }
+            show_terminal(ui, term, &app.font, files, &project.id, actions);
         });
     });
+}
+
+/// A terminal whose links work: Ctrl+click opens web links in the browser and project
+/// files in a code tab. Used for Claude's terminal and the plain ones under it.
+pub(crate) fn show_terminal(
+    ui: &mut Ui,
+    term: &mut Terminal,
+    font: &TermFont,
+    files: Option<&ProjectFiles>,
+    project_id: &str,
+    actions: &mut Vec<Action>,
+) -> Response {
+    // Paths count as links only once the project's file list is known.
+    let root = files.map(|pf| pf.tree.root.clone());
+    let index = files.and_then(|pf| pf.index.clone());
+    let root_text = root.as_deref().map(root_text);
+    let find = |path: &str| index.as_ref().and_then(|all| all.find(path));
+    let mut view = TerminalView::new(term, font);
+    if let Some(root) = root_text.as_deref()
+        && index.is_some()
+    {
+        view = view.file_links(FileLinks { root, find: &find });
+    }
+    let response = view.show(ui);
+
+    match term.take_link_click() {
+        Some(LinkTarget::Web(url)) => actions.push(Action::OpenWeb(url)),
+        Some(LinkTarget::File(file)) => {
+            if let Some(root) = &root {
+                let path = from_relative(root, &file.path);
+                actions.push(Action::OpenFileAt(path, file.line));
+            }
+        }
+        None => {}
+    }
+    // Holding Ctrl over the terminal: make sure the file list is there and fresh.
+    if ui.input(|i| i.modifiers.command) && response.contains_pointer() {
+        actions.push(Action::WantFileIndex(project_id.to_owned()));
+    }
+    response
 }
 
 /// "Session ended — Resume", above the kept terminal contents.
@@ -298,6 +325,7 @@ fn shortcut_hints(ui: &mut Ui) {
         (format!("{ctrl}1…9"), "switch project"),
         (format!("{ctrl}B"), "show or hide files"),
         (format!("{ctrl}W"), "close the code tab"),
+        (format!("{ctrl}`"), "show or hide the terminal panel"),
         (
             format!("{ctrl}Shift+[ ]"),
             "previous / next running session",
@@ -314,7 +342,7 @@ fn shortcut_hints(ui: &mut Ui) {
     if !cfg!(target_os = "macos") {
         ui.add_space(6.0);
         ui.label(
-            RichText::new("Inside a session add Shift (Ctrl+Shift+N, P, B, W): Claude Code uses the Ctrl ones.")
+            RichText::new("Inside a terminal add Shift (Ctrl+Shift+N, P, B, W, `): the terminal uses the Ctrl ones.")
                 .size(SMALL_SIZE)
                 .color(t.text_faint),
         );

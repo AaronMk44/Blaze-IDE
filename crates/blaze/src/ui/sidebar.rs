@@ -522,7 +522,7 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
         if row.needs_you {
             dot(painter, center, t.needs_you);
         } else if row.finished {
-            check(painter, center, t.running);
+            check_mark(painter, center, t.running);
         } else {
             dot(painter, center, t.running);
         }
@@ -589,18 +589,6 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
 }
 
 /// The footer button's text for each setting.
-/// A small check mark centred on `center`, where a session's dot goes: it finished.
-fn check(painter: &Painter, center: egui::Pos2, color: Color32) {
-    let stroke = Stroke::new(1.5, color);
-    let (a, b, c) = (
-        center + vec2(-4.0, 0.0),
-        center + vec2(-1.0, 3.0),
-        center + vec2(4.0, -3.5),
-    );
-    painter.line_segment([a, b], stroke);
-    painter.line_segment([b, c], stroke);
-}
-
 fn theme_label(choice: ThemeChoice) -> &'static str {
     match choice {
         ThemeChoice::System => "◐ System",
