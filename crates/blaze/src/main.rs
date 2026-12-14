@@ -13,6 +13,7 @@ mod launch;
 mod logo;
 mod memory;
 mod model;
+mod notify;
 mod preview;
 mod project_info;
 mod running;
@@ -50,6 +51,7 @@ fn main() -> eframe::Result {
         log::warn!("couldn't mark Blaze as running; setup won't know to ask you to close it");
     }
     forget_parent_claude();
+    notify::use_app_id();
     // Killing Blaze must not leave `claude` processes behind.
     if let Err(e) = blaze_term::end_children_with_this_process() {
         log::warn!("programs started by Blaze may outlive it: {e}");

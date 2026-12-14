@@ -17,9 +17,10 @@ of program for that. Blaze is built for just this way of working.
 - **All your sessions in one place.** Every Claude session for every project is in one list,
   with running ones first. Resume, fork or start a session in one click. No hunting for
   session IDs.
-- **Know when Claude needs you.** When a session stops on a permission prompt or a question,
-  it gets a **needs you** badge. The window title counts them, and the taskbar flashes if you
-  are looking at something else.
+- **Know when Claude needs you, or is done.** When a session stops on a permission prompt or a
+  question, it gets a **needs you** badge. The window title counts them. When a session you
+  aren't looking at needs you or finishes its work, the taskbar flashes and a desktop
+  notification says which one; click it to go there.
 - **Review, don't edit.** Claude does the editing. Blaze shows the project's files, marks what
   changed, and previews images, PDFs, CSV, Word and PowerPoint files. The viewer is
   read-only on purpose.
@@ -51,8 +52,11 @@ prints a made-up conversation, not Claude Code itself.
 - Add a project with the `+` next to PROJECTS. It finds the Claude sessions you already ran there,
   and lists other folders that have Claude history so you can add them in one click.
 - An orange dot and **needs you** mean a session is waiting on a choice from you (a permission
-  prompt or a question). The window title counts them, and the taskbar flashes when a session
-  you aren't looking at starts waiting.
+  prompt or a question). The window title counts them.
+- When a session you aren't looking at (or any session, while Blaze is in the background) starts
+  waiting or finishes its work, the taskbar flashes and a desktop notification names the project
+  and the session. Click it to show that session. A finished session keeps a green check until
+  you look at it.
 - The footer shows how many sessions run, how many need you, and Blaze's own memory use.
 - Light and dark: the button at the right of the footer switches System → Light → Dark.
   System follows your Windows setting. The choice is saved as `theme` under `[ui]` in
@@ -148,6 +152,7 @@ to use another file. If `claude` isn't on your PATH, set `claude_path = "..."` i
 To choose the editor for "Open in…", set `editor = ["program", "args…"]` (`{file}` and `{line}`
 are filled in). Otherwise Blaze uses VS Code, Cursor, Zed or Sublime Text if one is on your PATH,
 then Notepad (TextEdit on macOS).
+`notifications = false` turns off the desktop notifications (the taskbar still flashes).
 Blaze writes only this file. It reads `~/.claude/projects` but never writes there.
 
 ## Install on Windows

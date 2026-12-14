@@ -21,6 +21,9 @@ pub struct Config {
     /// in. Unset: a known editor on PATH (see `editor::find_editor`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor: Option<Vec<String>>,
+    /// `false` turns off desktop notifications (the taskbar flash stays). Unset: on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<bool>,
     pub projects: Vec<Project>,
     /// SSH mode's saved servers. Passwords are never here (Windows Credential Manager).
     pub servers: Vec<Server>,
@@ -260,6 +263,11 @@ pub fn save(path: &Path, config: &Config) -> io::Result<()> {
 }
 
 impl Config {
+    /// Whether to show desktop notifications: unless `notifications = false`.
+    pub fn notifications_on(&self) -> bool {
+        self.notifications != Some(false)
+    }
+
     pub fn project(&self, id: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.id == id)
     }
@@ -377,6 +385,15 @@ impl Config {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+
+    #[test]
+    fn notifications_are_on_unless_turned_off() {
+        let on: Config = toml::from_str("").unwrap();
+        assert!(on.notifications_on());
+        assert!(!toml::to_string(&on).unwrap().contains("notifications"));
+        let off: Config = toml::from_str("notifications = false").unwrap();
+        assert!(!off.notifications_on());
+    }
 
     fn sample() -> Config {
         let mut c = Config {

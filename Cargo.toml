@@ -44,6 +44,8 @@ windows-sys = "0.61"
 # Builds the icon into blaze.exe (crates/blaze/build.rs).
 winresource = "0.1"
 libc = "0.2"
+# Desktop notifications on Windows (WinRT toasts, with clicks reported back).
+tauri-winrt-notification = "0.8"
 
 # File previews
 csv = "1.4"

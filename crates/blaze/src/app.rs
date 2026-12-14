@@ -16,6 +16,7 @@ use crate::files::project::{ProjectFiles, Refresh};
 use crate::git::state::{GitAction, RepoState};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
+use crate::notify::{self, Notifier};
 use crate::project_info;
 use crate::shortcuts::{self, Shortcut};
 use crate::ssh::command::{Helper, ssh_options, ssh_program};
@@ -194,6 +195,11 @@ pub enum Action {
     OpenInEditor(PathBuf, Option<u32>),
     /// Type this into the Claude session on screen (if it is running), without Enter.
     AddToClaude(String),
+    /// A notification was clicked: bring Blaze up showing this session.
+    ShowSession {
+        project: String,
+        session: String,
+    },
     CloseQuickOpen,
     /// Footer button: System → Light → Dark → System.
     CycleTheme,
@@ -261,6 +267,8 @@ pub struct App {
     watching: Vec<PathBuf>,
     /// The "needs you" count in the window title.
     titled_waiting: usize,
+    /// Desktop notifications, and clicks on them.
+    notifier: Notifier,
     pub memory: MemoryMeter,
     writer: ConfigWriter,
     worker: SessionWorker,
@@ -324,6 +332,7 @@ impl App {
             allow_close: false,
             watching: Vec::new(),
             titled_waiting: 0,
+            notifier: Notifier::new(ctx.clone()),
             memory: MemoryMeter::spawn(ctx.clone(), preview.helper_pid()),
             writer: ConfigWriter::spawn(cfg_path),
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
@@ -353,6 +362,17 @@ impl App {
             .active_session
             .get(project_id)
             .map(String::as_str)
+    }
+
+    /// A session's title, as the session list shows it.
+    pub fn session_title(&self, project_id: &str, session_id: &str) -> String {
+        self.meta(project_id, session_id)
+            .map(|m| m.title.clone())
+            .or_else(|| {
+                self.live_index(session_id)
+                    .map(|i| self.live[i].title.clone())
+            })
+            .unwrap_or_default()
     }
 
     pub fn meta(&self, project_id: &str, session_id: &str) -> Option<&SessionMeta> {
@@ -724,16 +744,18 @@ impl App {
         }
     }
 
-    /// Check quiet terminals for a choice Claude is waiting on. Flash the taskbar when a
-    /// session you aren't looking at starts waiting.
-    fn tick_needs_you(&mut self, ctx: &egui::Context) {
+    /// Check the terminals for a choice Claude is waiting on, or work it just finished.
+    /// For a session you aren't looking at, flash the taskbar and show a notification.
+    fn tick_alerts(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         let shown = self.shown_session().map(str::to_owned);
-        let mut alert = false;
+        let mut alerts = Vec::new();
         for live in &mut self.live {
             if !live.running() || live.stopping() {
+                // Stopped from Blaze, or ended: nothing to tell.
                 live.watch.waiting = false;
+                live.watch.working = false;
                 continue;
             }
             let term = &live.term;
@@ -744,12 +766,22 @@ impl App {
                 ctx.request_repaint_after(wait);
             }
             let in_view = focused && shown.as_deref() == Some(live.id());
-            alert |= tick.started && !in_view;
+            if let Some(alert) = status::alert(&tick, in_view) {
+                alerts.push((alert, live.project.clone(), live.id().to_owned()));
+            }
         }
-        if alert {
+        if !alerts.is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                 egui::UserAttentionType::Informational,
             ));
+        }
+        if self.cfg.notifications_on() {
+            for (alert, project, session) in alerts {
+                let name = self.cfg.project(&project).map(|p| p.name.as_str());
+                let title = self.session_title(&project, &session);
+                let note = notify::note(alert, name.unwrap_or_default(), &title);
+                self.notifier.show(note, &project, &session);
+            }
         }
         let waiting = self.total_needs_you();
         if waiting != self.titled_waiting {
@@ -922,6 +954,24 @@ impl App {
             Action::CloseQuickOpen => {
                 self.quick_open = None;
                 self.focus_terminal = true;
+            }
+            Action::ShowSession { project, session } => {
+                // The project may have been removed since the notification.
+                if self.cfg.project(&project).is_none() {
+                    return;
+                }
+                if self.cfg.set_mode(Mode::Code) {
+                    self.quick_open = None;
+                }
+                if self.cfg.ui.active_project.as_deref() != Some(project.as_str()) {
+                    self.search.clear();
+                    self.quick_open = None;
+                    self.cfg.ui.active_project = Some(project.clone());
+                }
+                self.select_session(&project, &session);
+                self.focus_terminal = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             Action::SetMode(mode) => {
                 if self.cfg.set_mode(mode) {
@@ -1448,7 +1498,11 @@ impl eframe::App for App {
         self.poll_picker();
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);
-        self.tick_needs_you(&ctx);
+        self.tick_alerts(&ctx);
+        while let Some(clicked) = self.notifier.clicked() {
+            let (project, session) = (clicked.project, clicked.session);
+            self.apply(&ctx, Action::ShowSession { project, session });
+        }
         self.hold_close(&ctx);
         self.handle_shortcuts(&ctx);
         let (system, focused) = (ctx.system_theme(), ctx.input(|i| i.focused));

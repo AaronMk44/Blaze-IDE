@@ -41,7 +41,9 @@ SolidCompression=yes
 Source: "{#BlazeExe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Blaze"; Filename: "{app}\blaze.exe"
+; The app ID lets Blaze's notifications show under its own name; crates/blaze/src/notify.rs
+; (APP_ID) uses the same one. Change both together.
+Name: "{autoprograms}\Blaze"; Filename: "{app}\blaze.exe"; AppUserModelID: "Blaze.IDE"
 
 [Run]
 Filename: "{app}\blaze.exe"; Description: "Launch Blaze"; Flags: nowait postinstall skipifsilent
