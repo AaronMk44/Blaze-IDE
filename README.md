@@ -142,6 +142,9 @@ GitHub release.
 Settings live in `config.toml` in your config folder (`%APPDATA%\blaze\` on Windows,
 `~/.config/blaze/` on Linux, `~/Library/Application Support/blaze/` on macOS). Set `BLAZE_CONFIG`
 to use another file. If `claude` isn't on your PATH, set `claude_path = "..."` in that file.
+To choose the editor for "Open in…", set `editor = ["program", "args…"]` (`{file}` and `{line}`
+are filled in). Otherwise Blaze uses VS Code, Cursor, Zed or Sublime Text if one is on your PATH,
+then Notepad (TextEdit on macOS).
 Blaze writes only this file. It reads `~/.claude/projects` but never writes there.
 
 ## Install on Windows

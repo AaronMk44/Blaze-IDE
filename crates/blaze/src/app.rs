@@ -10,6 +10,8 @@ use blaze_sessions::{HistoryFolder, SessionMeta};
 use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
 use crate::config::{self, Config, Mode, Project, Server};
+use crate::editor::{Editor, find_editor};
+use crate::external;
 use crate::files::project::{ProjectFiles, Refresh};
 use crate::git::state::{GitAction, RepoState};
 use crate::launch::{Launch, LaunchMode, find_claude};
@@ -220,6 +222,8 @@ pub struct App {
     pub cfg_dirty: bool,
     pub home: Option<PathBuf>,
     pub claude: Result<PathBuf, String>,
+    /// For "Open in…" (None: no editor found; the item is greyed).
+    pub editor: Option<Editor>,
     pub font: TermFont,
     /// Per project id.
     pub sessions: HashMap<String, ProjectSessions>,
@@ -291,6 +295,7 @@ impl App {
         let preview = PreviewWorker::spawn(ctx.clone(), this_program(), Timing::default());
         let app = Self {
             claude: find_claude(cfg.claude_path.as_deref()),
+            editor: find_editor(cfg.editor.as_deref(), &blaze_term::command::find_program),
             cfg,
             cfg_dirty: false,
             home: dirs::home_dir(),
@@ -808,7 +813,7 @@ impl App {
             Action::CancelRename => self.renaming = None,
             Action::RevealProject(id) => {
                 if let Some(p) = self.cfg.project(&id) {
-                    reveal(&p.path);
+                    external::reveal_folder(&p.path);
                 }
             }
             Action::RemoveProject(id) => self.remove_project(&id),
@@ -1505,22 +1510,6 @@ fn send_refresh(tx: &crossbeam_channel::Sender<FilesCmd>, root: PathBuf, refresh
     }
 }
 
-/// Open a folder in Explorer / Finder / the file manager.
-fn reveal(path: &Path) {
-    #[cfg(windows)]
-    let program = "explorer";
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let program = "xdg-open";
-    let mut command = std::process::Command::new(program);
-    command.arg(path);
-    detach(&mut command);
-    if let Err(e) = command.spawn() {
-        log::warn!("couldn't open {}: {e}", path.display());
-    }
-}
-
 /// The command that opens `url` in the default browser. Only `http://` and `https://`
 /// addresses: terminal text must never start anything else.
 fn browser_command(url: &str) -> Option<std::process::Command> {
@@ -1549,20 +1538,8 @@ fn browser_command(url: &str) -> Option<std::process::Command> {
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut command = std::process::Command::new("xdg-open");
     command.arg(url);
-    detach(&mut command);
+    external::detach(&mut command);
     Some(command)
-}
-
-/// Let a program Blaze starts outlive Blaze (see `blaze_term::end_children_with_this_process`).
-fn detach(command: &mut std::process::Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
-    }
-    #[cfg(not(windows))]
-    let _ = command;
 }
 
 #[cfg(test)]

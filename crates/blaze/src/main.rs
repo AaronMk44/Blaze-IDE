@@ -5,6 +5,8 @@
 
 mod app;
 mod config;
+mod editor;
+mod external;
 mod files;
 mod git;
 mod launch;

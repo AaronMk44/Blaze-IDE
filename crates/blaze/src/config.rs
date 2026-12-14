@@ -17,6 +17,10 @@ pub struct Config {
     /// Full path to the `claude` program, for when it isn't on PATH.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_path: Option<PathBuf>,
+    /// The editor for "Open in…": program, then arguments; `{file}` and `{line}` are filled
+    /// in. Unset: a known editor on PATH (see `editor::find_editor`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor: Option<Vec<String>>,
     pub projects: Vec<Project>,
     /// SSH mode's saved servers. Passwords are never here (Windows Credential Manager).
     pub servers: Vec<Server>,
@@ -466,6 +470,18 @@ mod tests {
         let p = c.find_by_path(Path::new("/code/blog/")).unwrap();
         assert_eq!(p.name, "blog");
         assert!(c.find_by_path(Path::new("/code/other")).is_none());
+    }
+
+    #[test]
+    fn the_editor_list_is_read_from_the_config() {
+        let c: Config = toml::from_str("editor = [\"subl\", \"{file}:{line}\"]\n").unwrap();
+        assert_eq!(
+            c.editor.as_deref(),
+            Some(&["subl".to_string(), "{file}:{line}".to_string()][..])
+        );
+        let unset = Config::default();
+        assert_eq!(unset.editor, None);
+        assert!(!toml::to_string(&unset).unwrap().contains("editor"));
     }
 
     #[test]
