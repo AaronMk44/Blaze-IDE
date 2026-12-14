@@ -142,6 +142,16 @@ pub fn folder_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// `file` spelled the way the tree spells paths: under `root` as `root` is written.
+pub fn in_tree_form(root: &Path, file: &Path) -> PathBuf {
+    let (Ok(canon_root), Ok(canon_file)) = (fs::canonicalize(root), fs::canonicalize(file)) else {
+        return file.to_path_buf();
+    };
+    canon_file
+        .strip_prefix(&canon_root)
+        .map_or_else(|_| file.to_path_buf(), |rel| root.join(rel))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +273,24 @@ mod tests {
         // 8.3 names like "LONGNA~1" in the temp path.
         let std_canon = fs::canonicalize(t.path()).unwrap();
         assert!(blaze_sessions::paths::same_path(&c, &std_canon));
+    }
+
+    #[test]
+    fn a_file_is_spelled_the_way_the_tree_spells_it() {
+        let t = TempDir::new("tree-form");
+        let root = t.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src").join("main.rs"), "").unwrap();
+        // The Git tab finds files from git's top folder, in std's canonical spelling
+        // (`\\?\` and long names on Windows); the tree spells them under the project folder
+        // as it is stored.
+        let from_git = fs::canonicalize(root.join("src").join("main.rs")).unwrap();
+        assert_eq!(
+            in_tree_form(root, &from_git),
+            root.join("src").join("main.rs")
+        );
+        let outside = fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert_eq!(in_tree_form(root, &outside), outside);
     }
 
     #[test]

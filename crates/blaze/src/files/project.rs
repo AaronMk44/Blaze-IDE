@@ -343,7 +343,9 @@ impl ProjectFiles {
             }
         }
         for (path, file) in &mut self.open {
-            if path.parent().is_some_and(|p| dirs.iter().any(|d| d == p)) {
+            // Files git tracks there get their own change event: don't read them again.
+            let tracked = self.tree.listed_ignored(path) == Some(false);
+            if !tracked && path.parent().is_some_and(|p| dirs.iter().any(|d| d == p)) {
                 file.version += 1;
                 refresh.load.push((path.clone(), file.version));
             }
@@ -431,6 +433,21 @@ mod tests {
             "{:?}",
             refresh.load
         );
+    }
+
+    #[test]
+    fn an_ignored_change_doesnt_reload_open_files_git_tracks() {
+        // A database or log written at the root on every request mustn't reload a.rs.
+        let mut p = sample();
+        let mut env = entry("/p/.env", false);
+        env.ignored = true;
+        p.tree.listed(
+            "/p".into(),
+            Ok(vec![entry("/p/src", true), entry("/p/a.rs", false), env]),
+        );
+        assert_eq!(p.open_file("/p/.env".into()), Some(1));
+        let refresh = p.ignored_changed(vec!["/p".into()]);
+        assert_eq!(refresh.load, [(PathBuf::from("/p/.env"), 2)]);
     }
 
     #[test]

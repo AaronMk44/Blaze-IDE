@@ -30,7 +30,7 @@ Blaze is a lightweight, native desktop workspace for developing with Claude Code
 | Code highlighting | `egui_extras` 0.38 with `syntect` feature | Or `syntect` directly if more control is needed. |
 | Terminal emulation | `alacritty_terminal` 0.26 | Grid, parser, selection, scrollback. |
 | PTY | `portable-pty` 0.9 | Or alacritty's own `tty` module — pick one, don't mix. Must support Windows ConPTY. |
-| File listing | `ignore` 0.4 | Respects `.gitignore`. |
+| File listing | `ignore` 0.4 | `.gitignore` rules: greyed in the tree, skipped by quick-open. |
 | File watching | `notify` 9 (+ debouncer) | Watch project roots and `~/.claude/projects`. |
 | Folder picker | `rfd` | Native dialog. |
 | Config / data | `serde`, `serde_json`, `toml`, `dirs`, `uuid` (v4) | |
@@ -106,7 +106,7 @@ Running sessions keep running when you switch sessions or projects. Only the vis
 
 ### 4.3 Right column (500 px, resizable 320–900, collapsible with Ctrl+B)
 1. **Header (52 px):** "FILES" label; right side shows "{n} changed by Claude" in green when files changed since the session started (from file watcher events).
-2. **File tree (default 250 px tall, resizable split):** lazy-loaded directories, chevrons, mono 12.5 px, 24 px rows. Files modified since app start show a green **M** at the right. Selected file highlighted. Respect `.gitignore`; always hide `.git`.
+2. **File tree (default 250 px tall, resizable split):** lazy-loaded directories, chevrons, mono 12.5 px, 24 px rows. Files modified since app start show a green **M** at the right. Selected file highlighted. Files git ignores are shown greyed (batch A, 2026-12-14); always hide `.git`.
 3. **Code tabs** (`egui_dock`): click a file in the tree to open/focus a tab; middle-click or × closes. Active tab has a 2 px accent top border.
 4. **Code viewer:** read-only, syntax highlighted, line-number gutter, virtualized rows (`ScrollArea::show_rows`). Auto-reload when the file changes on disk (keep scroll position). Files > 2 MB: show without highlighting; binary files: "Binary file — {size}"; images (png/jpg/gif/webp/svg-as-text): optional, low priority.
 

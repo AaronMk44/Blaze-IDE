@@ -600,12 +600,15 @@ impl App {
         match action {
             GitAction::Copy(text) => return ctx.copy_text(text),
             GitAction::OpenFile(path) => {
-                let top = match self.files.get(&id).map(|pf| &pf.git.repo) {
-                    Some(RepoState::Ready { top }) => top.join(path),
-                    _ => return,
+                let Some(pf) = self.files.get(&id) else {
+                    return;
                 };
-                // The same form as the tree's paths, so the file isn't opened twice.
-                let path = std::fs::canonicalize(&top).unwrap_or(top);
+                let RepoState::Ready { top } = &pf.git.repo else {
+                    return;
+                };
+                // Spelled like the tree's paths, so the file isn't opened twice and its menu
+                // (Add to Claude, Reveal, Copy relative path) sees it inside the project.
+                let path = project_info::in_tree_form(&pf.tree.root, &top.join(path));
                 return self.open_file_at(path, None);
             }
             GitAction::Open if !self.cfg.ui.right_open => {
@@ -907,8 +910,11 @@ impl App {
                 }
             }
             Action::AddToClaude(text) => {
-                // Checked now: the session may have ended since the menu opened.
-                if let Some(i) = self.shown_live_running() {
+                // Checked now: the session may have ended since the menu opened. Never type
+                // control characters (an Enter in a file name).
+                if !text.chars().any(char::is_control)
+                    && let Some(i) = self.shown_live_running()
+                {
                     self.live[i].term.write(text.into_bytes());
                     self.focus_terminal = true;
                 }

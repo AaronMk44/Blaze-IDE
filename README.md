@@ -40,7 +40,10 @@ prints a made-up conversation, not Claude Code itself.
   `:line`) in a code tab. Hold Ctrl to see what is a link.
 - Right: the project's files. Click a folder to open it, click a file to show it in a tab.
   Middle-click or × closes a tab. Files changed on disk since Blaze started get a green **M**;
-  the header counts files changed since the selected session started.
+  the header counts files changed since the selected session started. Files git ignores are
+  shown greyed. Right-click a file or folder (or a tab) to add it to the Claude session on screen
+  (`@path`), open it in your editor, reveal it in Explorer / Finder, or copy its path. In a file,
+  click line numbers (Shift+click for a range) to add just those lines to Claude.
 - Previews: images (PNG, JPEG, GIF, WebP, BMP, ICO) and SVG show as pictures you can zoom
   (Fit, 1:1, −/+, Ctrl+wheel). PDFs show their pages. CSV and TSV files show as a table.
   Word (.docx) and PowerPoint (.pptx) files show as a readable outline. SVG, CSV and TSV can
@@ -237,8 +240,9 @@ It only reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`). It never 
   - Stop sends Ctrl+C, then Ctrl+C again after 250 ms, and kills the process if it is still
     running after 3 s.
   - Files panel:
-    - The tree follows `.gitignore` (and `.ignore`, `.git/info/exclude`, the global gitignore)
-      and always hides `.git`. Folders are listed when you open them.
+    - The tree shows every file and greys what git ignores (`.gitignore`, `.git/info/exclude`,
+      the global gitignore); it always hides `.git`. Ctrl+P and terminal links skip ignored
+      files. Folders are listed when you open them.
     - Blaze watches the shown project, and any project with a running session (Claude only
       edits while it runs). Changes settle for 200 ms before the tree and open tabs refresh.
       Changes under ignored paths (`target/`, `node_modules/`) are not counted.

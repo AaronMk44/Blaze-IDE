@@ -139,6 +139,14 @@ impl FileTree {
             .collect()
     }
 
+    /// Whether git ignores `path`, as its folder's listing says; None if not listed there.
+    pub fn listed_ignored(&self, path: &Path) -> Option<bool> {
+        let Some(DirListing::Ready(entries)) = path.parent().and_then(|p| self.dirs.get(p)) else {
+            return None;
+        };
+        entries.iter().find(|e| e.path == path).map(|e| e.ignored)
+    }
+
     /// True if `path` is a folder the tree has seen (listed, or shown as a folder).
     pub fn knows_dir(&self, path: &Path) -> bool {
         if self.dirs.contains_key(path) {

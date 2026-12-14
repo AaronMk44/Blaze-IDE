@@ -633,9 +633,13 @@ pub(crate) fn text_view(
     area.show_rows(ui, row_h, file.lines.len(), |ui, range| {
         let width = (gutter + code_w).max(ui.available_width());
         ui.set_min_width(width);
+        // Esc clears picked lines when the pointer is over the code, and is used up: the
+        // terminal (drawn after this panel) would pass it on and stop Claude.
+        let visible = ui.max_rect().intersect(ui.clip_rect());
         if let Some(p) = picking.as_mut()
-            && ui.ui_contains_pointer()
-            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+            && p.pick.range().is_some()
+            && ui.rect_contains_pointer(visible)
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             p.pick.clear();
         }
@@ -839,6 +843,71 @@ mod tests {
             assert!(faint(&ignored), "ignored, selected: {selected}");
             assert!(!faint(&plain), "not ignored, selected: {selected}");
         }
+    }
+
+    /// Draw a five-line file with `pick`, the pointer over it and Esc pressed. Returns
+    /// whether Esc is still there for what's drawn after (the terminal).
+    fn press_esc_over_code(pick: &mut LinePick) -> bool {
+        use crate::testutil::TempDir;
+        use crate::ui::file_menu::MenuContext;
+
+        let dir = TempDir::new("code-esc");
+        let path = dir.path().join("five.txt");
+        std::fs::write(&path, "a\nb\nc\nd\ne\n").unwrap();
+        let Content::Text(file) = crate::files::load::load(&path) else {
+            panic!("not text");
+        };
+        let ctx = egui::Context::default();
+        let font = install_fonts(&ctx);
+        apply_style(&ctx, egui::ThemePreference::Dark);
+        let input = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input(Vec::new()), |_| {}).textures_delta.clear();
+        let esc = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![egui::Event::PointerMoved(pos2(200.0, 20.0)), esc];
+        let menu = MenuContext {
+            root: dir.path(),
+            editor: None,
+            claude_ready: true,
+        };
+        let mut esc_left = false;
+        let mut out = ctx.run_ui(input(events), |ui| {
+            let mut actions = Vec::new();
+            let picking = Picking {
+                pick: &mut *pick,
+                menu: &menu,
+                actions: &mut actions,
+            };
+            text_view(ui, &path, &file, None, &font, None, None, Some(picking));
+            esc_left = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        out.textures_delta.clear();
+        esc_left
+    }
+
+    #[test]
+    fn esc_clears_picked_lines_and_is_used_up() {
+        // Esc also stops Claude: clearing a pick mustn't send it on to the terminal.
+        let mut pick = LinePick::default();
+        pick.click(2, false);
+        let esc_left = press_esc_over_code(&mut pick);
+        assert_eq!(pick.range(), None, "the pick is cleared");
+        assert!(!esc_left, "Esc went on to the terminal");
+    }
+
+    #[test]
+    fn esc_with_no_picked_lines_is_left_for_the_terminal() {
+        let mut pick = LinePick::default();
+        assert!(press_esc_over_code(&mut pick));
     }
 
     #[test]

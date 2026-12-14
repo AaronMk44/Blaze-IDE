@@ -79,11 +79,12 @@ pub fn find_editor(
     lookup: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Option<Editor> {
     if let Some([program, args @ ..]) = custom {
-        let program = PathBuf::from(program);
-        let name = program.file_stem().map_or_else(
-            || program.display().to_string(),
+        let name = Path::new(program).file_stem().map_or_else(
+            || program.clone(),
             |stem| stem.to_string_lossy().into_owned(),
         );
+        // A bare name like `code` is `code.cmd` on Windows, which starting "code" won't find.
+        let program = lookup(program).unwrap_or_else(|| PathBuf::from(program));
         return Some(Editor {
             name,
             program,
@@ -143,6 +144,18 @@ mod tests {
         let e = find_editor(Some(&parts), &path_with(&["code"])).unwrap();
         assert_eq!(e.name, "notepad++");
         assert_eq!(e.args_for(file(), Some(12)), ["-n12", "/p/a.rs"]);
+    }
+
+    #[test]
+    fn a_custom_program_name_is_found_on_path() {
+        // On Windows `code` is `code.cmd`, which starting "code" as is wouldn't find.
+        let parts = custom(&["code", "-g", "{file}:{line}"]);
+        let e = find_editor(Some(&parts), &path_with(&["code"])).unwrap();
+        assert_eq!(e.program, PathBuf::from("/bin/code"));
+        assert_eq!(e.name, "code");
+        let parts = custom(&["/opt/np/notepad++"]);
+        let e = find_editor(Some(&parts), &path_with(&[])).unwrap();
+        assert_eq!(e.program, PathBuf::from("/opt/np/notepad++"));
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub enum Item {
 
 const NO_CLAUDE: &str = "Open a running Claude session first";
 const NO_EDITOR: &str = "Set editor in Blaze's config.toml";
+const UNTYPABLE: &str = "This name can't be typed into Claude";
 
 fn button(label: impl Into<String>, action: Action) -> Item {
     Item::Button {
@@ -43,10 +44,18 @@ fn button(label: impl Into<String>, action: Action) -> Item {
 
 fn add_to_claude(label: String, path: &Path, lines: Option<(u32, u32)>, cx: &MenuContext) -> Item {
     let relative = to_relative(cx.root, path).unwrap_or_else(|| path.display().to_string());
+    // A name holding Enter (possible outside Windows) would send Claude text nobody wrote.
+    let hint = if relative.chars().any(char::is_control) {
+        Some(UNTYPABLE)
+    } else if !cx.claude_ready {
+        Some(NO_CLAUDE)
+    } else {
+        None
+    };
     Item::Button {
         label,
-        enabled: cx.claude_ready,
-        hint: (!cx.claude_ready).then_some(NO_CLAUDE),
+        enabled: hint.is_none(),
+        hint,
         action: Action::AddToClaude(mention(&relative, lines)),
     }
 }
@@ -235,6 +244,24 @@ mod tests {
         assert_eq!(label, "Add to Claude");
         assert!(!enabled);
         assert_eq!(*hint, Some("Open a running Claude session first"));
+    }
+
+    #[test]
+    fn add_to_claude_is_greyed_for_a_name_with_control_characters() {
+        // A name holding Enter would send Claude text the user never wrote.
+        for name in ["a\rb.rs", "a\nb.rs", "a\u{1b}[2Jb.rs"] {
+            let path = Path::new("/p").join(name);
+            for items in [
+                tree_items(&path, false, &cx(Some("VS Code"), true)),
+                code_items(&path, (1, 1), &cx(Some("VS Code"), true)),
+            ] {
+                let Item::Button { enabled, hint, .. } = &items[0] else {
+                    panic!("not a button");
+                };
+                assert!(!enabled, "{name:?}");
+                assert_eq!(*hint, Some("This name can't be typed into Claude"));
+            }
+        }
     }
 
     #[test]
