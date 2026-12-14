@@ -536,7 +536,8 @@ impl App {
                     let refresh = pf.changed(changes, SystemTime::now());
                     pf.git.mark_stale(Instant::now());
                     for dir in refresh.list {
-                        let _ = self.files_worker.tx.send(FilesCmd::List(dir));
+                        let root = pf.tree.root.clone();
+                        let _ = self.files_worker.tx.send(FilesCmd::List { root, dir });
                     }
                     for (path, version) in refresh.load {
                         let _ = self.files_worker.tx.send(FilesCmd::Load { path, version });
@@ -678,10 +679,10 @@ impl App {
             && let Some(pf) = self.files.get_mut(&id)
             && pf.tree.start_root()
         {
-            let _ = self
-                .files_worker
-                .tx
-                .send(FilesCmd::List(pf.tree.root.clone()));
+            let _ = self.files_worker.tx.send(FilesCmd::List {
+                root: pf.tree.root.clone(),
+                dir: pf.tree.root.clone(),
+            });
         }
     }
 
@@ -874,7 +875,8 @@ impl App {
                 if let Some(pf) = self.active_files()
                     && let Some(dir) = pf.tree.toggle(&dir)
                 {
-                    let _ = self.files_worker.tx.send(FilesCmd::List(dir));
+                    let root = pf.tree.root.clone();
+                    let _ = self.files_worker.tx.send(FilesCmd::List { root, dir });
                 }
             }
             Action::OpenFile(path) => self.open_file_at(path, None),

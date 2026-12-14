@@ -245,7 +245,10 @@ fn tree_row(
     }
     let changed = !entry.is_dir && changes.is_changed(&entry.path);
     let right = rect.right() - if changed { 34.0 } else { 12.0 };
-    let color = if is_selected {
+    // Ignored files stay greyed when selected, so they're always told apart.
+    let color = if entry.ignored {
+        t.text_faint
+    } else if is_selected {
         t.text
     } else {
         t.text_secondary
@@ -713,6 +716,48 @@ mod tests {
             })
             .expect("the line was painted");
         assert!((text.left() - rect.left()).abs() < 1.0, "text at {text:?}");
+    }
+
+    #[test]
+    fn ignored_entries_are_drawn_in_the_faint_color() {
+        use crate::files::listing::Entry;
+        use crate::testutil::{has_text_color, shapes};
+        use egui::ThemePreference;
+
+        let root = Path::new("/p");
+        let entry = |ignored| Entry {
+            name: "app.log".into(),
+            path: root.join("app.log"),
+            is_dir: false,
+            ignored,
+        };
+        let drawn = |entry: &Entry, selected: bool| {
+            let row = Row {
+                depth: 0,
+                kind: RowKind::Entry {
+                    entry,
+                    expanded: false,
+                },
+            };
+            let selected = selected.then_some(entry.path.as_path());
+            shapes(ThemePreference::Dark, |ui| {
+                let mut actions = Vec::new();
+                tree_row(
+                    ui,
+                    &row,
+                    &ChangeLog::default(),
+                    root,
+                    selected,
+                    &mut actions,
+                );
+            })
+        };
+        let (ignored, plain) = (entry(true), entry(false));
+        for selected in [false, true] {
+            let faint = |e| has_text_color(&drawn(e, selected), DARK.text_faint);
+            assert!(faint(&ignored), "ignored, selected: {selected}");
+            assert!(!faint(&plain), "not ignored, selected: {selected}");
+        }
     }
 
     #[test]

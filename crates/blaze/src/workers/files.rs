@@ -17,8 +17,8 @@ use crate::files::listing::{AllFiles, Entry, list_all, list_dir};
 use crate::files::load::{Content, load};
 
 pub enum Cmd {
-    /// List one folder.
-    List(PathBuf),
+    /// List one folder of the project at `root` (whose ignore rules mark the entries).
+    List { root: PathBuf, dir: PathBuf },
     /// Read a file (again). `version` grows each time the same file is asked for.
     Load { path: PathBuf, version: u64 },
     /// Watch these project folders (replaces the previous set).
@@ -106,6 +106,7 @@ pub fn spawn(ctx: egui::Context) -> FilesWorker {
         latest,
         fs_tx,
         watched: HashMap::new(),
+        rules: HashMap::new(),
         git_dirs: HashMap::new(),
         pending: Vec::new(),
         git_changed: Vec::new(),
@@ -133,7 +134,6 @@ type Latest = Arc<Mutex<HashMap<PathBuf, u64>>>;
 
 struct Watched {
     _watcher: notify::RecommendedWatcher,
-    rules: IgnoreRules,
     /// git's folders for this project other than `<root>/.git` (see [`Cmd::WatchGit`]).
     git_dirs: Vec<PathBuf>,
     /// For those of them outside the project folder.
@@ -147,6 +147,8 @@ struct Worker {
     latest: Latest,
     fs_tx: Sender<(PathBuf, notify::Event)>,
     watched: HashMap<PathBuf, Watched>,
+    /// Each project's ignore rules, for listing and for the watcher.
+    rules: HashMap<PathBuf, IgnoreRules>,
     /// git's folders per project, kept while the project isn't watched.
     git_dirs: HashMap<PathBuf, Vec<PathBuf>>,
     pending: Vec<(PathBuf, Change)>,
@@ -187,8 +189,12 @@ impl Worker {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::List(dir) => {
-                let result = list_dir(&dir).map_err(|e| e.to_string());
+            Cmd::List { root, dir } => {
+                let rules = self
+                    .rules
+                    .entry(root)
+                    .or_insert_with_key(|root| IgnoreRules::new(root));
+                let result = list_dir(&dir, rules).map_err(|e| e.to_string());
                 self.send(Event::Listed { dir, result });
             }
             Cmd::Load { path, version } => {
@@ -231,12 +237,12 @@ impl Worker {
                     if !self.watched.contains_key(&root)
                         && let Some(watcher) = watch(&root, &root, self.fs_tx.clone())
                     {
-                        let rules = IgnoreRules::new(&root);
+                        // Fresh rules: a .gitignore may have changed while unwatched.
+                        self.rules.insert(root.clone(), IgnoreRules::new(&root));
                         self.watched.insert(
                             root.clone(),
                             Watched {
                                 _watcher: watcher,
-                                rules,
                                 git_dirs: Vec::new(),
                                 _git_watchers: Vec::new(),
                             },
@@ -265,15 +271,19 @@ impl Worker {
     }
 
     fn on_fs(&mut self, root: PathBuf, event: notify::Event) {
-        let Some(watched) = self.watched.get_mut(&root) else {
+        let Some(watched) = self.watched.get(&root) else {
             return; // no longer watched
         };
+        let rules = self
+            .rules
+            .entry(root.clone())
+            .or_insert_with_key(|root| IgnoreRules::new(root));
         let mut kept = false;
         for (path, kind) in classify(&event) {
             if path.file_name().is_some_and(|n| n == ".gitignore")
                 && let Some(dir) = path.parent()
             {
-                watched.rules.forget(dir);
+                rules.forget(dir);
             }
             let git_state = is_git_state(&root.join(".git"), &path)
                 || watched.git_dirs.iter().any(|d| is_git_state(d, &path));
@@ -288,7 +298,7 @@ impl Worker {
                 continue; // the rest of a git folder outside the project
             }
             let is_dir = kind != ChangeKind::Removed && path.is_dir();
-            if watched.rules.is_ignored(&path, is_dir) {
+            if rules.is_ignored(&path, is_dir) {
                 continue;
             }
             let change = Change { path, kind, is_dir };
@@ -466,7 +476,11 @@ mod tests {
         let t = TempDir::new("fw-list");
         fs::write(t.path().join("a.rs"), "").unwrap();
         let w = spawn(egui::Context::default());
-        w.tx.send(Cmd::List(t.path().to_path_buf())).unwrap();
+        w.tx.send(Cmd::List {
+            root: t.path().to_path_buf(),
+            dir: t.path().to_path_buf(),
+        })
+        .unwrap();
         let (dir, result) = next(&w, |e| match e {
             Event::Listed { dir, result } => Some((dir, result)),
             _ => None,
@@ -684,5 +698,40 @@ mod tests {
             }
         };
         assert_eq!(got, root);
+    }
+
+    /// The listing of `root` itself.
+    fn listing(w: &FilesWorker, root: &Path) -> Vec<Entry> {
+        w.tx.send(Cmd::List {
+            root: root.to_path_buf(),
+            dir: root.to_path_buf(),
+        })
+        .unwrap();
+        next(w, |e| match e {
+            Event::Listed { result, .. } => Some(result.unwrap()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn an_edited_gitignore_changes_the_next_listing() {
+        let t = TempDir::new("fw-list-ignore");
+        let root = crate::project_info::canonical(t.path()).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("notes.md"), "").unwrap();
+        let w = spawn(egui::Context::default());
+        watching(&w, &root);
+        let is_ignored = |entries: &[Entry]| {
+            entries
+                .iter()
+                .find(|e| e.name == "notes.md")
+                .expect("notes.md is listed")
+                .ignored
+        };
+        assert!(!is_ignored(&listing(&w, &root)));
+        let gitignore = root.join(".gitignore");
+        fs::write(&gitignore, "notes.md\n").unwrap();
+        changes_until(&w, &gitignore);
+        assert!(is_ignored(&listing(&w, &root)));
     }
 }

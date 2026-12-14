@@ -3,38 +3,40 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::ignore_rules::IgnoreRules;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
+    /// git ignores it (`.gitignore`, `.git/info/exclude`, the global gitignore); drawn greyed.
+    pub ignored: bool,
 }
 
 /// What is directly inside `dir`: folders first, then by name ignoring case.
 ///
-/// Hides what `.gitignore` hides (also `.ignore`, `.git/info/exclude` and the global
-/// gitignore, the same rules as ripgrep) and always hides `.git`. Other dotfiles are shown.
-pub fn list_dir(dir: &Path) -> io::Result<Vec<Entry>> {
-    // The walker skips unreadable folders silently; we want the error.
-    std::fs::read_dir(dir)?;
-    let walker = ignore::WalkBuilder::new(dir)
-        .max_depth(Some(1))
-        .hidden(false)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-    let mut entries: Vec<Entry> = walker
-        .filter_map(Result::ok)
-        .filter(|e| e.depth() == 1)
-        .map(|e| {
-            // Follow symlinks for the folder check (the walker doesn't).
-            let is_dir = e.file_type().is_some_and(|t| t.is_dir()) || e.path().is_dir();
-            Entry {
-                name: e.file_name().to_string_lossy().into_owned(),
-                path: e.into_path(),
-                is_dir,
-            }
-        })
-        .collect();
+/// Everything is listed except `.git`. Entries git ignores are marked, using the project's
+/// `rules` (the same ones the watcher uses, so the tree and "changed by Claude" agree).
+pub fn list_dir(dir: &Path, rules: &mut IgnoreRules) -> io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for item in std::fs::read_dir(dir)? {
+        let Ok(item) = item else { continue };
+        let name = item.file_name().to_string_lossy().into_owned();
+        if name == ".git" {
+            continue;
+        }
+        let path = item.path();
+        // Follow symlinks for the folder check.
+        let is_dir = item.file_type().is_ok_and(|t| t.is_dir()) || path.is_dir();
+        let ignored = rules.is_ignored(&path, is_dir);
+        entries.push(Entry {
+            name,
+            path,
+            is_dir,
+            ignored,
+        });
+    }
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
@@ -92,7 +94,9 @@ impl AllFiles {
     }
 }
 
-/// Every file under `root` (same hiding rules as [`list_dir`]), up to `cap` files.
+/// Every file under `root`, up to `cap` files, for quick-open. Hides what `.gitignore` hides
+/// (also `.ignore`, `.git/info/exclude` and the global gitignore, the same rules as ripgrep)
+/// and always hides `.git`. Other dotfiles are listed.
 pub fn list_all(root: &Path, cap: usize) -> AllFiles {
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
@@ -129,6 +133,19 @@ mod tests {
         entries.iter().map(|e| e.name.as_str()).collect()
     }
 
+    fn ignored(entries: &[Entry]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter(|e| e.ignored)
+            .map(|e| e.name.as_str())
+            .collect()
+    }
+
+    /// List `dir` of the project at `root`.
+    fn list(root: &Path, dir: &Path) -> io::Result<Vec<Entry>> {
+        list_dir(dir, &mut IgnoreRules::new(root))
+    }
+
     #[test]
     fn folders_come_first_then_names_ignoring_case() {
         let t = TempDir::new("list-sort");
@@ -138,7 +155,7 @@ mod tests {
         for d in ["zeta", "Alpha"] {
             fs::create_dir(t.path().join(d)).unwrap();
         }
-        let entries = list_dir(t.path()).unwrap();
+        let entries = list(t.path(), t.path()).unwrap();
         assert_eq!(names(&entries), ["Alpha", "zeta", "A.rs", "b.rs", "c.rs"]);
         assert!(entries[0].is_dir && !entries[2].is_dir);
         assert_eq!(entries[0].path, t.path().join("Alpha"));
@@ -149,15 +166,15 @@ mod tests {
         let t = TempDir::new("list-depth");
         fs::create_dir_all(t.path().join("src").join("deep")).unwrap();
         fs::write(t.path().join("src").join("main.rs"), "").unwrap();
-        assert_eq!(names(&list_dir(t.path()).unwrap()), ["src"]);
+        assert_eq!(names(&list(t.path(), t.path()).unwrap()), ["src"]);
         assert_eq!(
-            names(&list_dir(&t.path().join("src")).unwrap()),
+            names(&list(t.path(), &t.path().join("src")).unwrap()),
             ["deep", "main.rs"]
         );
     }
 
     #[test]
-    fn gitignored_files_and_dot_git_are_hidden_but_dotfiles_are_shown() {
+    fn ignored_entries_are_listed_and_marked_but_dot_git_is_hidden() {
         let t = TempDir::new("list-ignore");
         let root = t.path();
         fs::create_dir_all(root.join(".git")).unwrap();
@@ -168,12 +185,40 @@ mod tests {
         fs::write(root.join(".env.example"), "").unwrap();
         fs::write(root.join("src").join("debug.log"), "").unwrap();
         fs::write(root.join("src").join("lib.rs"), "").unwrap();
+        let mut rules = IgnoreRules::new(root);
+        let top = list_dir(root, &mut rules).unwrap();
         assert_eq!(
-            names(&list_dir(root).unwrap()),
-            ["src", ".env.example", ".gitignore"]
+            names(&top),
+            ["src", "target", ".env.example", ".gitignore", "app.log"]
         );
+        assert_eq!(ignored(&top), ["target", "app.log"]);
         // Rules from the parent folder's .gitignore apply when listing a subfolder too.
-        assert_eq!(names(&list_dir(&root.join("src")).unwrap()), ["lib.rs"]);
+        let src = list_dir(&root.join("src"), &mut rules).unwrap();
+        assert_eq!(names(&src), ["debug.log", "lib.rs"]);
+        assert_eq!(ignored(&src), ["debug.log"]);
+    }
+
+    #[test]
+    fn everything_inside_an_ignored_folder_is_marked() {
+        let t = TempDir::new("list-ignore-inside");
+        let root = t.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("target").join("debug")).unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        let inside = list(root, &root.join("target")).unwrap();
+        assert_eq!(names(&inside), ["debug"]);
+        assert_eq!(ignored(&inside), ["debug"]);
+    }
+
+    #[test]
+    fn nothing_is_marked_outside_a_git_repo() {
+        let t = TempDir::new("list-ignore-no-repo");
+        let root = t.path();
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(root.join("a.log"), "").unwrap();
+        let entries = list(root, root).unwrap();
+        assert_eq!(names(&entries), [".gitignore", "a.log"]);
+        assert!(ignored(&entries).is_empty());
     }
 
     #[test]
@@ -211,7 +256,7 @@ mod tests {
     #[test]
     fn a_missing_folder_is_an_error() {
         let t = TempDir::new("list-missing");
-        assert!(list_dir(&t.path().join("nope")).is_err());
+        assert!(list(t.path(), &t.path().join("nope")).is_err());
     }
 
     fn all(files: &[&str]) -> AllFiles {

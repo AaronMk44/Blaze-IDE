@@ -361,6 +361,7 @@ mod tests {
                 .into(),
             path: path.into(),
             is_dir,
+            ignored: false,
         }
     }
 

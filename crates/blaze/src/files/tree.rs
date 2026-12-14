@@ -156,6 +156,7 @@ mod tests {
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             path,
             is_dir,
+            ignored: false,
         }
     }
 
