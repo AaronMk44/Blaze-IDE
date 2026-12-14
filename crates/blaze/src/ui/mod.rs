@@ -4,6 +4,7 @@ pub mod add_project;
 pub mod close_prompt;
 pub mod confirm;
 pub mod diff_view;
+pub mod file_menu;
 pub mod files_panel;
 pub mod git_tab;
 pub mod preview;

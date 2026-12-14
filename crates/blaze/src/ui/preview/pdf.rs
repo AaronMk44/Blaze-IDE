@@ -332,6 +332,7 @@ mod tests {
             preview: PreviewState::default(),
             goto_line: None,
             mark: None,
+            pick: Default::default(),
         };
         file.preview.info = Some((1, Info::Pdf { pages }));
         file

@@ -10,6 +10,7 @@ use egui_dock::{DockState, NodeIndex};
 
 use super::changes::{ChangeKind, ChangeLog};
 use super::highlight::Span;
+use super::line_pick::LinePick;
 use super::listing::{AllFiles, from_relative, to_relative};
 use super::load::Content;
 use super::tree::FileTree;
@@ -45,6 +46,8 @@ pub struct OpenFile {
     pub goto_line: Option<u32>,
     /// Line marked for a moment after a jump, and since when.
     pub mark: Option<(u32, Instant)>,
+    /// Lines picked by clicking line numbers.
+    pub pick: LinePick,
 }
 
 /// The project folder as text for spotting full paths in a terminal: no `\\?\` prefix,
@@ -105,6 +108,7 @@ impl ProjectFiles {
                     preview: PreviewState::default(),
                     goto_line: None,
                     mark: None,
+                    pick: LinePick::default(),
                 },
             );
         }

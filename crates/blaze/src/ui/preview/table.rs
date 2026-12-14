@@ -141,7 +141,7 @@ pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
     });
     view.show_source = tab == 1;
     if view.show_source {
-        return text_view(ui, path, text, spans, font, None, None);
+        return text_view(ui, path, text, spans, font, None, None, None);
     }
     if table.rows() == 0 {
         return note(ui, "This file is empty.");
@@ -349,6 +349,7 @@ mod tests {
             preview: Default::default(),
             goto_line: None,
             mark: None,
+            pick: Default::default(),
         };
 
         let ctx = egui::Context::default();

@@ -16,11 +16,13 @@ use crate::app::{Action, App};
 use crate::config::{Mode, Snippet};
 use crate::files::changes::ChangeLog;
 use crate::files::highlight::{Span, Token};
+use crate::files::line_pick::LinePick;
 use crate::files::load::{Content, TextFile, format_size};
 use crate::files::project::{OpenFile, ProjectFiles, Tab as CodeTab};
 use crate::files::tree::{DirListing, Row, RowKind};
 use crate::git::state::{GitAction, GitPanel};
 use crate::theme::*;
+use crate::ui::file_menu::{self, MenuContext};
 use crate::ui::widgets::{branch_icon, note, one_line, section_label};
 use crate::workers::preview::Want;
 
@@ -50,9 +52,15 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
     } else {
         Default::default()
     };
+    let claude_ready = app.shown_live_running().is_some();
     let App {
-        cfg, files, font, ..
+        cfg,
+        files,
+        font,
+        editor,
+        ..
     } = app;
+    let editor = editor.as_ref().map(|e| e.name.as_str());
     let files = project.as_deref().and_then(|id| files.get_mut(id));
     let branch = files.as_ref().and_then(|pf| pf.git.branch_label());
     let tree_height = &mut cfg.ui.files_tree_height;
@@ -73,7 +81,15 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
             }
             header(ui, changed, branch.as_deref(), actions);
             match files {
-                Some(pf) => tree_resized = body(ui, pf, font, tree_height, actions, &mut wants),
+                Some(pf) => {
+                    let root = pf.tree.root.clone();
+                    let menu = MenuContext {
+                        root: &root,
+                        editor,
+                        claude_ready,
+                    };
+                    tree_resized = body(ui, pf, font, tree_height, &menu, actions, &mut wants);
+                }
                 None => {
                     CentralPanel::default()
                         .frame(Frame::new().inner_margin(24))
@@ -159,6 +175,7 @@ fn body(
     pf: &mut ProjectFiles,
     font: &TermFont,
     tree_height: &mut f32,
+    menu: &MenuContext,
     actions: &mut Vec<Action>,
     wants: &mut Vec<Want>,
 ) -> bool {
@@ -172,7 +189,7 @@ fn body(
         .show(ui, |ui| {
             // A top panel takes its content's height; fill it so "Loading…" doesn't shrink it.
             ui.set_min_height(ui.max_rect().height());
-            tree(ui, pf, selected.as_deref(), actions);
+            tree(ui, pf, selected.as_deref(), menu, actions);
         });
     let height = tree.response.rect.height();
     let resized = (height - *tree_height).abs() > 0.5;
@@ -181,13 +198,19 @@ fn body(
     }
     CentralPanel::default()
         .frame(Frame::new())
-        .show(ui, |ui| tabs(ui, pf, font, actions, wants));
+        .show(ui, |ui| tabs(ui, pf, font, menu, actions, wants));
     resized
 }
 
 // ----- Tree -----
 
-fn tree(ui: &mut Ui, pf: &ProjectFiles, selected: Option<&Path>, actions: &mut Vec<Action>) {
+fn tree(
+    ui: &mut Ui,
+    pf: &ProjectFiles,
+    selected: Option<&Path>,
+    menu: &MenuContext,
+    actions: &mut Vec<Action>,
+) {
     match pf.tree.root_listing() {
         None | Some(DirListing::Loading) => return note(ui, "Loading files…"),
         Some(DirListing::Failed(e)) => return note(ui, &format!("Couldn't read this folder: {e}")),
@@ -204,7 +227,7 @@ fn tree(ui: &mut Ui, pf: &ProjectFiles, selected: Option<&Path>, actions: &mut V
         .auto_shrink(false)
         .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
             for row in &rows[range] {
-                tree_row(ui, row, &pf.changes, &pf.tree.root, selected, actions);
+                tree_row(ui, row, &pf.changes, menu, selected, actions);
             }
         });
 }
@@ -213,7 +236,7 @@ fn tree_row(
     ui: &mut Ui,
     row: &Row,
     changes: &ChangeLog,
-    root: &Path,
+    menu: &MenuContext,
     selected: Option<&Path>,
     actions: &mut Vec<Action>,
 ) {
@@ -283,16 +306,8 @@ fn tree_row(
         });
     }
     response.context_menu(|ui| {
-        if ui.button("Copy path").clicked() {
-            actions.push(Action::CopyText(entry.path.display().to_string()));
-            ui.close();
-        }
-        if let Ok(rel) = entry.path.strip_prefix(root)
-            && ui.button("Copy relative path").clicked()
-        {
-            actions.push(Action::CopyText(rel.display().to_string()));
-            ui.close();
-        }
+        let items = file_menu::tree_items(&entry.path, entry.is_dir, menu);
+        file_menu::show(ui, items, actions);
     });
 }
 
@@ -322,6 +337,7 @@ fn tabs(
     ui: &mut Ui,
     pf: &mut ProjectFiles,
     font: &TermFont,
+    menu: &MenuContext,
     actions: &mut Vec<Action>,
     wants: &mut Vec<Want>,
 ) {
@@ -334,6 +350,7 @@ fn tabs(
         open: &mut pf.open,
         git: &mut pf.git,
         root: &pf.tree.root,
+        menu,
         font,
         active: active.as_ref(),
         active_rect: None,
@@ -367,6 +384,7 @@ struct CodeTabs<'a> {
     open: &'a mut HashMap<PathBuf, OpenFile>,
     git: &'a mut GitPanel,
     root: &'a Path,
+    menu: &'a MenuContext<'a>,
     font: &'a TermFont,
     /// The tab in front of the focused part.
     active: Option<&'a CodeTab>,
@@ -405,6 +423,8 @@ impl TabViewer for CodeTabs<'_> {
                 self.open.get_mut(path.as_path()),
                 self.wants,
                 self.font,
+                self.menu,
+                self.actions,
             ),
             CodeTab::Git => {
                 let mut git = Vec::new();
@@ -431,21 +451,11 @@ impl TabViewer for CodeTabs<'_> {
     }
 
     fn context_menu(&mut self, ui: &mut Ui, tab: &mut CodeTab, _path: egui_dock::NodePath) {
-        let CodeTab::File(tab) = tab else {
+        let CodeTab::File(path) = tab else {
             return;
         };
-        if ui.button("Copy path").clicked() {
-            self.actions
-                .push(Action::CopyText(tab.display().to_string()));
-            ui.close();
-        }
-        if let Ok(rel) = tab.strip_prefix(self.root)
-            && ui.button("Copy relative path").clicked()
-        {
-            self.actions
-                .push(Action::CopyText(rel.display().to_string()));
-            ui.close();
-        }
+        let items = file_menu::tree_items(path, false, self.menu);
+        file_menu::show(ui, items, self.actions);
     }
 
     fn allowed_in_windows(&self, _tab: &mut CodeTab) -> bool {
@@ -507,6 +517,8 @@ fn code_view(
     file: Option<&mut OpenFile>,
     wants: &mut Vec<Want>,
     font: &TermFont,
+    menu: &MenuContext,
+    actions: &mut Vec<Action>,
 ) {
     let Some(file) = file else {
         return note(ui, "Loading…");
@@ -547,7 +559,21 @@ fn code_view(
             } else {
                 file.mark = None;
             }
-            text_view(ui, path, text, file.spans.as_deref(), font, jump, mark);
+            let picking = Picking {
+                pick: &mut file.pick,
+                menu,
+                actions,
+            };
+            text_view(
+                ui,
+                path,
+                text,
+                file.spans.as_deref(),
+                font,
+                jump,
+                mark,
+                Some(picking),
+            );
         }
     }
 }
@@ -559,8 +585,18 @@ fn jump_offset(line: u32, lines: usize, row_h: f32, view_h: f32) -> f32 {
     ((line - 1) as f32 * row_h - view_h / 3.0).max(0.0)
 }
 
+/// Picking lines by their numbers, and the right-click menu on lines (see [`text_view`]).
+pub(crate) struct Picking<'a> {
+    pub pick: &'a mut LinePick,
+    pub menu: &'a MenuContext<'a>,
+    pub actions: &'a mut Vec<Action>,
+}
+
 /// A file's text with line numbers. `jump`: scroll to this line now. `mark`: (line, strength
-/// from 1 to 0) to highlight a line that was just jumped to.
+/// from 1 to 0) to highlight a line that was just jumped to. `picking`: click line numbers
+/// to pick lines (Shift+click for a range; Esc or a click on the code clears), and
+/// right-click a line for its menu. Text selection works either way.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn text_view(
     ui: &mut Ui,
     path: &Path,
@@ -569,6 +605,7 @@ pub(crate) fn text_view(
     font: &TermFont,
     jump: Option<u32>,
     mark: Option<(u32, f32)>,
+    mut picking: Option<Picking<'_>>,
 ) {
     let t = colors(ui);
     let mono = mono_font(MONO_SIZE);
@@ -596,13 +633,28 @@ pub(crate) fn text_view(
     area.show_rows(ui, row_h, file.lines.len(), |ui, range| {
         let width = (gutter + code_w).max(ui.available_width());
         ui.set_min_width(width);
+        if let Some(p) = picking.as_mut()
+            && ui.ui_contains_pointer()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            p.pick.clear();
+        }
         for i in range {
-            let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-            if let Some((line, strength)) = mark
-                && i + 1 == line as usize
+            let line = i as u32 + 1;
+            let sense = if picking.is_some() {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let (rect, row) = ui.allocate_exact_size(vec2(width, row_h), sense);
+            if let Some((marked, strength)) = mark
+                && line == marked
             {
                 let fill = t.accent.gamma_multiply(0.3 * strength);
                 ui.painter().rect_filled(rect, 0.0, fill);
+            }
+            if picking.as_ref().is_some_and(|p| p.pick.contains(line)) {
+                ui.painter().rect_filled(rect, 0.0, t.bg_selected);
             }
             ui.painter().text(
                 pos2(rect.left() + gutter - 16.0, rect.center().y),
@@ -614,7 +666,31 @@ pub(crate) fn text_view(
             let line_spans = spans.and_then(|s| s.get(i)).map(Vec::as_slice);
             let job = line_job(file.line(i), line_spans, &fonts, t);
             let code = Rect::from_min_max(pos2(rect.left() + gutter, rect.top()), rect.max);
-            code_line(ui, code, job);
+            let text = code_line(ui, code, job);
+            let Some(p) = picking.as_mut() else {
+                continue;
+            };
+            // On top of the row, so it gets the line numbers' clicks.
+            let numbers = Rect::from_min_size(rect.min, vec2(gutter, row_h));
+            let number = ui
+                .interact(
+                    numbers,
+                    ui.scope_id().with(("line_number", i)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if number.clicked() {
+                p.pick.click(line, ui.input(|i| i.modifiers.shift));
+            } else if row.clicked() || text.clicked() {
+                p.pick.clear();
+            }
+            let lines = p.pick.lines_for(line);
+            for response in [&number, &row, &text] {
+                response.context_menu(|ui| {
+                    let items = file_menu::code_items(path, lines, p.menu);
+                    file_menu::show(ui, items, p.actions);
+                });
+            }
         }
     });
 }
@@ -740,13 +816,18 @@ mod tests {
                 },
             };
             let selected = selected.then_some(entry.path.as_path());
+            let menu = MenuContext {
+                root,
+                editor: None,
+                claude_ready: false,
+            };
             shapes(ThemePreference::Dark, |ui| {
                 let mut actions = Vec::new();
                 tree_row(
                     ui,
                     &row,
                     &ChangeLog::default(),
-                    root,
+                    &menu,
                     selected,
                     &mut actions,
                 );
@@ -758,6 +839,44 @@ mod tests {
             assert!(faint(&ignored), "ignored, selected: {selected}");
             assert!(!faint(&plain), "not ignored, selected: {selected}");
         }
+    }
+
+    #[test]
+    fn picked_lines_are_highlighted() {
+        use crate::files::line_pick::LinePick;
+        use crate::testutil::{TempDir, fill_count, shapes};
+        use crate::ui::file_menu::MenuContext;
+        use egui::ThemePreference;
+
+        let dir = TempDir::new("code-pick");
+        let path = dir.path().join("five.txt");
+        std::fs::write(&path, "a\nb\nc\nd\ne\n").unwrap();
+        let Content::Text(file) = crate::files::load::load(&path) else {
+            panic!("not text");
+        };
+        let font = install_fonts(&egui::Context::default());
+        let menu = MenuContext {
+            root: dir.path(),
+            editor: None,
+            claude_ready: false,
+        };
+        let drawn = |pick: &mut LinePick| {
+            shapes(ThemePreference::Dark, |ui| {
+                let mut actions = Vec::new();
+                let picking = Picking {
+                    pick: &mut *pick,
+                    menu: &menu,
+                    actions: &mut actions,
+                };
+                text_view(ui, &path, &file, None, &font, None, None, Some(picking));
+            })
+        };
+        let mut none = LinePick::default();
+        assert_eq!(fill_count(&drawn(&mut none), DARK.bg_selected), 0);
+        let mut two = LinePick::default();
+        two.click(2, false);
+        two.click(3, true);
+        assert_eq!(fill_count(&drawn(&mut two), DARK.bg_selected), 2);
     }
 
     #[test]
@@ -782,7 +901,7 @@ mod tests {
             (ThemePreference::Dark, &DARK),
         ] {
             let s = shapes(pref, |ui| {
-                text_view(ui, &path, &file, Some(&spans), &font, None, None)
+                text_view(ui, &path, &file, Some(&spans), &font, None, None, None)
             });
             assert!(has_text_color(&s, set.code_gutter), "{pref:?} gutter");
             assert!(has_text_color(&s, set.code_string), "{pref:?} string");
@@ -812,7 +931,7 @@ mod tests {
         let font = install_fonts(&egui::Context::default());
         let drawn = |jump, mark| {
             shapes(ThemePreference::Dark, |ui| {
-                text_view(ui, &path, &file, None, &font, jump, mark)
+                text_view(ui, &path, &file, None, &font, jump, mark, None)
             })
         };
 

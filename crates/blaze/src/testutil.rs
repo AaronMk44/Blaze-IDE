@@ -89,6 +89,14 @@ fn flat(shapes: &[egui::Shape]) -> Vec<&egui::Shape> {
     out
 }
 
+/// How many rectangles are filled with `color`.
+pub fn fill_count(shapes: &[egui::Shape], color: egui::Color32) -> usize {
+    flat(shapes)
+        .into_iter()
+        .filter(|s| matches!(s, egui::Shape::Rect(r) if r.fill == color))
+        .count()
+}
+
 /// Some rectangle is filled with `color`.
 pub fn has_fill(shapes: &[egui::Shape], color: egui::Color32) -> bool {
     flat(shapes)

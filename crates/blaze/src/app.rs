@@ -188,6 +188,12 @@ pub enum Action {
     /// so paths to files can be links.
     WantFileIndex(String),
     CopyText(String),
+    /// Show a file or folder in Explorer / Finder, selected.
+    RevealItem(PathBuf),
+    /// Open a file in the editor, at a line if given.
+    OpenInEditor(PathBuf, Option<u32>),
+    /// Type this into the Claude session on screen (if it is running), without Enter.
+    AddToClaude(String),
     CloseQuickOpen,
     /// Footer button: System → Light → Dark → System.
     CycleTheme,
@@ -408,6 +414,12 @@ impl App {
     /// The session whose terminal is on screen.
     fn shown_session(&self) -> Option<&str> {
         self.selected_session(&self.active_project()?.id)
+    }
+
+    /// The live session on screen, if its `claude` is running.
+    pub(crate) fn shown_live_running(&self) -> Option<usize> {
+        let i = self.live_index(self.shown_session()?)?;
+        self.live[i].running().then_some(i)
     }
 
     pub fn last_activity(&self, project_id: &str) -> Option<SystemTime> {
@@ -888,6 +900,19 @@ impl App {
             }
             Action::WantFileIndex(id) => self.request_file_index(&id),
             Action::CopyText(text) => ctx.copy_text(text),
+            Action::RevealItem(path) => external::reveal_item(&path),
+            Action::OpenInEditor(path, line) => {
+                if let Some(editor) = &self.editor {
+                    editor.open(&path, line);
+                }
+            }
+            Action::AddToClaude(text) => {
+                // Checked now: the session may have ended since the menu opened.
+                if let Some(i) = self.shown_live_running() {
+                    self.live[i].term.write(text.into_bytes());
+                    self.focus_terminal = true;
+                }
+            }
             Action::CloseQuickOpen => {
                 self.quick_open = None;
                 self.focus_terminal = true;
