@@ -125,6 +125,20 @@ impl FileTree {
         dirs
     }
 
+    /// True if `dir` has a listing (or one is on its way).
+    pub fn is_listed(&self, dir: &Path) -> bool {
+        self.dirs.contains_key(dir)
+    }
+
+    /// `dir`, if listed, and every listed folder below it.
+    pub fn listed_under(&self, dir: &Path) -> Vec<PathBuf> {
+        self.dirs
+            .keys()
+            .filter(|d| d.starts_with(dir))
+            .cloned()
+            .collect()
+    }
+
     /// True if `path` is a folder the tree has seen (listed, or shown as a folder).
     pub fn knows_dir(&self, path: &Path) -> bool {
         if self.dirs.contains_key(path) {
@@ -254,5 +268,27 @@ mod tests {
         t.forget(Path::new("/p/src"));
         assert!(!t.is_expanded(Path::new("/p/src")));
         assert!(t.dirs_to_refresh([Path::new("/p/src/x.rs")]).is_empty());
+    }
+
+    #[test]
+    fn listed_under_finds_the_folder_and_those_below() {
+        let mut t = FileTree::new("/p".into());
+        t.start_root();
+        t.listed(
+            "/p".into(),
+            Ok(vec![entry("/p/src", true), entry("/p/docs", true)]),
+        );
+        t.toggle(Path::new("/p/src"));
+        t.listed("/p/src".into(), Ok(vec![]));
+        assert!(t.is_listed(Path::new("/p/src")));
+        assert!(!t.is_listed(Path::new("/p/docs")));
+        let mut under = t.listed_under(Path::new("/p"));
+        under.sort();
+        assert_eq!(under, [PathBuf::from("/p"), PathBuf::from("/p/src")]);
+        assert_eq!(
+            t.listed_under(Path::new("/p/src")),
+            [PathBuf::from("/p/src")]
+        );
+        assert!(t.listed_under(Path::new("/p/docs")).is_empty());
     }
 }

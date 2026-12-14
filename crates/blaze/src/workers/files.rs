@@ -1,7 +1,7 @@
 //! Lists folders, reads files and watches project folders for the files panel.
 //! Coloring runs on a second thread, so a big file doesn't hold up the tree.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,7 +54,8 @@ pub enum Event {
         version: u64,
         spans: Arc<Vec<Vec<Span>>>,
     },
-    /// Things changed under a watched project folder (ignored paths left out).
+    /// Things changed under a watched project folder (ignored paths left out: see
+    /// `IgnoredChanged`).
     Changed {
         root: PathBuf,
         changes: Vec<Change>,
@@ -62,6 +63,12 @@ pub enum Event {
     AllFiles {
         root: PathBuf,
         all: Arc<AllFiles>,
+    },
+    /// Files git ignores changed in these folders (each once), e.g. a build writing to
+    /// `target/`. Sent at most once per project per batch; never for `.git`.
+    IgnoredChanged {
+        root: PathBuf,
+        dirs: Vec<PathBuf>,
     },
     /// git's own state changed under a watched project (a commit, a branch switch, staging),
     /// e.g. from git run in a terminal. Sent at most once per project per batch.
@@ -109,6 +116,7 @@ pub fn spawn(ctx: egui::Context) -> FilesWorker {
         rules: HashMap::new(),
         git_dirs: HashMap::new(),
         pending: Vec::new(),
+        ignored_dirs: BTreeSet::new(),
         git_changed: Vec::new(),
         first_change: None,
         last_change: None,
@@ -152,6 +160,8 @@ struct Worker {
     /// git's folders per project, kept while the project isn't watched.
     git_dirs: HashMap<PathBuf, Vec<PathBuf>>,
     pending: Vec<(PathBuf, Change)>,
+    /// (project, folder) where ignored files changed since the last flush.
+    ignored_dirs: BTreeSet<(PathBuf, PathBuf)>,
     /// Projects whose git state changed since the last flush.
     git_changed: Vec<PathBuf>,
     first_change: Option<Instant>,
@@ -299,6 +309,13 @@ impl Worker {
             }
             let is_dir = kind != ChangeKind::Removed && path.is_dir();
             if rules.is_ignored(&path, is_dir) {
+                let in_git = path
+                    .strip_prefix(&root)
+                    .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == ".git"));
+                if !in_git && let Some(dir) = path.parent() {
+                    self.ignored_dirs.insert((root.clone(), dir.to_path_buf()));
+                    kept = true;
+                }
                 continue;
             }
             let change = Change { path, kind, is_dir };
@@ -331,6 +348,16 @@ impl Worker {
         }
         for (root, changes) in by_root {
             self.send(Event::Changed { root, changes });
+        }
+        let mut ignored: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        for (root, dir) in std::mem::take(&mut self.ignored_dirs) {
+            match ignored.last_mut() {
+                Some((r, dirs)) if *r == root => dirs.push(dir),
+                _ => ignored.push((root, vec![dir])),
+            }
+        }
+        for (root, dirs) in ignored {
+            self.send(Event::IgnoredChanged { root, dirs });
         }
         for root in std::mem::take(&mut self.git_changed) {
             self.send(Event::GitChanged { root });
@@ -733,5 +760,50 @@ mod tests {
         fs::write(&gitignore, "notes.md\n").unwrap();
         changes_until(&w, &gitignore);
         assert!(is_ignored(&listing(&w, &root)));
+    }
+
+    #[test]
+    fn a_build_in_an_ignored_folder_is_a_few_folder_events() {
+        let t = TempDir::new("fw-ignored-build");
+        let root = crate::project_info::canonical(t.path()).unwrap();
+        let git = root.join(".git");
+        let target = root.join("target");
+        fs::create_dir_all(&git).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        let w = spawn(egui::Context::default());
+        watching(&w, &root);
+
+        for i in 0..500 {
+            fs::write(target.join(format!("out{i}.o")), "x").unwrap();
+        }
+        fs::write(git.join("index"), "noise").unwrap();
+        let file = root.join("lib.rs");
+        fs::write(&file, "pub fn x() {}").unwrap();
+
+        let (mut saw_file, mut saw_target, mut folder_events) = (false, false, 0);
+        while !(saw_file && saw_target) {
+            match w.rx.recv_timeout(WAIT).expect("an event in time") {
+                Event::Changed { changes, .. } => {
+                    assert!(
+                        changes
+                            .iter()
+                            .all(|c| !c.path.starts_with(&target) && !c.path.starts_with(&git)),
+                        "{changes:?}"
+                    );
+                    saw_file |= has(&changes, &file);
+                }
+                Event::IgnoredChanged { root: got, dirs } => {
+                    assert_eq!(got, root);
+                    let target_times = dirs.iter().filter(|d| **d == target).count();
+                    assert!(target_times <= 1, "{dirs:?}");
+                    assert!(dirs.iter().all(|d| !d.starts_with(&git)), "{dirs:?}");
+                    saw_target |= target_times == 1;
+                    folder_events += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(folder_events <= 10, "{folder_events} folder events");
     }
 }

@@ -10,7 +10,7 @@ use blaze_sessions::{HistoryFolder, SessionMeta};
 use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
 use crate::config::{self, Config, Mode, Project, Server};
-use crate::files::project::ProjectFiles;
+use crate::files::project::{ProjectFiles, Refresh};
 use crate::git::state::{GitAction, RepoState};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
@@ -521,27 +521,20 @@ impl App {
                     }
                 }
                 FilesEvent::Changed { root, changes } => {
-                    let Some(id) = self
-                        .cfg
-                        .projects
-                        .iter()
-                        .find(|p| p.path == root)
-                        .map(|p| p.id.clone())
-                    else {
-                        continue;
-                    };
-                    let Some(pf) = self.files.get_mut(&id) else {
+                    let Some(pf) = files_for_root(&self.cfg, &mut self.files, &root) else {
                         continue;
                     };
                     let refresh = pf.changed(changes, SystemTime::now());
                     pf.git.mark_stale(Instant::now());
-                    for dir in refresh.list {
-                        let root = pf.tree.root.clone();
-                        let _ = self.files_worker.tx.send(FilesCmd::List { root, dir });
-                    }
-                    for (path, version) in refresh.load {
-                        let _ = self.files_worker.tx.send(FilesCmd::Load { path, version });
-                    }
+                    send_refresh(&self.files_worker.tx, root, refresh);
+                }
+                FilesEvent::IgnoredChanged { root, dirs } => {
+                    // git's status leaves ignored files out: the Git tab needn't look again.
+                    let Some(pf) = files_for_root(&self.cfg, &mut self.files, &root) else {
+                        continue;
+                    };
+                    let refresh = pf.ignored_changed(dirs);
+                    send_refresh(&self.files_worker.tx, root, refresh);
                 }
             }
         }
@@ -1486,6 +1479,29 @@ impl eframe::App for App {
         // The sessions end with their terminals. Anything else they started (a browser
         // opened for a login) should stay open after a normal exit.
         blaze_term::keep_other_programs_on_exit();
+    }
+}
+
+/// The files panel state of the project in folder `root`, if it has one.
+fn files_for_root<'a>(
+    cfg: &Config,
+    files: &'a mut HashMap<String, ProjectFiles>,
+    root: &Path,
+) -> Option<&'a mut ProjectFiles> {
+    let project = cfg.projects.iter().find(|p| p.path == root)?;
+    files.get_mut(&project.id)
+}
+
+/// Ask the files worker for what a change on disk needs: folders to list, files to read.
+fn send_refresh(tx: &crossbeam_channel::Sender<FilesCmd>, root: PathBuf, refresh: Refresh) {
+    for dir in refresh.list {
+        let _ = tx.send(FilesCmd::List {
+            root: root.clone(),
+            dir,
+        });
+    }
+    for (path, version) in refresh.load {
+        let _ = tx.send(FilesCmd::Load { path, version });
     }
 }
 

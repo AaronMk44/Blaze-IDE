@@ -292,6 +292,16 @@ impl ProjectFiles {
     pub fn changed(&mut self, changes: Vec<Change>, now: SystemTime) -> Refresh {
         let mut refresh = Refresh::default();
         for change in changes {
+            // Different ignore rules: what's greyed below it may change.
+            if change.path.file_name().is_some_and(|n| n == ".gitignore")
+                && let Some(dir) = change.path.parent()
+            {
+                for dir in self.tree.listed_under(dir) {
+                    if !refresh.list.contains(&dir) {
+                        refresh.list.push(dir);
+                    }
+                }
+            }
             let known_dir = change.is_dir || self.tree.knows_dir(&change.path);
             if change.kind != ChangeKind::Modified {
                 self.index_fresh = false;
@@ -314,6 +324,25 @@ impl ProjectFiles {
                 refresh.load.push(entry);
             }
             self.changes.record(change.path, change.kind, now);
+        }
+        refresh
+    }
+
+    /// Files git ignores changed in `dirs` (each folder once): list again the folders the
+    /// tree has listed, and read again the open files in them. Not marked or counted as
+    /// changed, and the quick-open list (which leaves ignored files out) stays as it is.
+    pub fn ignored_changed(&mut self, dirs: Vec<PathBuf>) -> Refresh {
+        let mut refresh = Refresh::default();
+        for dir in &dirs {
+            if self.tree.is_listed(dir) && !refresh.list.contains(dir) {
+                refresh.list.push(dir.clone());
+            }
+        }
+        for (path, file) in &mut self.open {
+            if path.parent().is_some_and(|p| dirs.iter().any(|d| d == p)) {
+                file.version += 1;
+                refresh.load.push((path.clone(), file.version));
+            }
         }
         refresh
     }
@@ -377,6 +406,64 @@ mod tests {
         p.tree.listed("/p/src".into(), Ok(vec![]));
         assert_eq!(p.open_file("/p/a.rs".into()), Some(1));
         p
+    }
+
+    #[test]
+    fn an_ignored_change_relists_only_open_folders() {
+        let mut p = sample();
+        let refresh = p.ignored_changed(vec!["/p/src".into(), "/p/dist".into()]);
+        assert_eq!(refresh.list, [PathBuf::from("/p/src")]);
+        assert!(refresh.load.is_empty(), "{:?}", refresh.load);
+    }
+
+    #[test]
+    fn an_ignored_change_reloads_open_tabs_in_that_folder() {
+        let mut p = sample();
+        assert_eq!(p.open_file("/p/.env".into()), Some(1));
+        let refresh = p.ignored_changed(vec!["/p".into()]);
+        assert_eq!(refresh.list, [PathBuf::from("/p")]);
+        assert!(
+            refresh.load.contains(&("/p/.env".into(), 2)),
+            "{:?}",
+            refresh.load
+        );
+    }
+
+    #[test]
+    fn an_ignored_change_is_not_counted() {
+        let mut p = sample();
+        p.open_file("/p/.env".into());
+        assert!(p.wants_index());
+        p.indexed(Arc::new(AllFiles::default()));
+        p.ignored_changed(vec!["/p".into()]);
+        assert_eq!(p.changes.count_since(SystemTime::UNIX_EPOCH), 0);
+        assert!(!p.changes.is_changed(Path::new("/p/.env")));
+        assert!(
+            !p.wants_index(),
+            "ignored files aren't in the quick-open list"
+        );
+    }
+
+    #[test]
+    fn editing_a_gitignore_relists_the_folders_below_it() {
+        let mut p = sample();
+        p.tree
+            .listed("/p/src".into(), Ok(vec![entry("/p/src/ui", true)]));
+        p.tree.toggle(Path::new("/p/src/ui"));
+        p.tree.listed("/p/src/ui".into(), Ok(vec![]));
+        let mut relisted = |path: &str| {
+            let mut list = p
+                .changed(
+                    vec![change(path, ChangeKind::Modified, false)],
+                    SystemTime::now(),
+                )
+                .list;
+            list.sort();
+            list
+        };
+        let all: Vec<PathBuf> = ["/p", "/p/src", "/p/src/ui"].map(PathBuf::from).into();
+        assert_eq!(relisted("/p/.gitignore"), all);
+        assert_eq!(relisted("/p/src/.gitignore"), all[1..]);
     }
 
     #[test]
