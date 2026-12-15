@@ -3,6 +3,7 @@
 //! one replacing it arrives, so nothing flickers.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::preview::protocol::{Info, Job};
@@ -20,6 +21,8 @@ pub enum Shot {
     Page(usize),
     /// A picture inside a Word or PowerPoint file, by its entry name.
     Embedded(String),
+    /// A picture file a Markdown file shows.
+    Linked(PathBuf),
 }
 
 /// Which picture a job draws. `Inspect` draws none.
@@ -29,6 +32,7 @@ pub fn shot_of(job: &Job) -> Option<Shot> {
         Job::Draw { .. } => Some(Shot::Whole),
         Job::Page { index, .. } => Some(Shot::Page(*index)),
         Job::Embedded { entry, .. } => Some(Shot::Embedded(entry.clone())),
+        Job::Linked { file, .. } => Some(Shot::Linked(file.clone())),
     }
 }
 
@@ -168,6 +172,15 @@ mod tests {
     use super::*;
     use crate::preview::PreviewKind;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_linked_picture_is_its_own_shot() {
+        let job = Job::Linked {
+            file: "a.png".into(),
+            long_side: 512,
+        };
+        assert_eq!(shot_of(&job), Some(Shot::Linked("a.png".into())));
+    }
 
     fn want(version: u64, job: Job) -> Want {
         Want {

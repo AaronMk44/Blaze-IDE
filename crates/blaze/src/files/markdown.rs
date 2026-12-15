@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{CodeBlockKind, Event, MetadataBlockKind, Options, Parser, Tag, TagEnd};
 
@@ -79,6 +79,102 @@ pub struct Inline {
 pub struct CodeLine {
     pub line: usize,
     pub col: usize,
+}
+
+/// Where a link or picture address points.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// `http:`, `https:` or `mailto:`, as written.
+    Web(String),
+    /// A file or folder inside the project; `line` from a `#L12` ending.
+    File { path: PathBuf, line: Option<u32> },
+    /// `#anchor` in the same file, lowercased.
+    Heading(String),
+    /// Not followed: another scheme, or a path outside the project.
+    Nowhere,
+}
+
+/// Where `href`, written in the Markdown file `md`, points. Paths are relative to the
+/// file's folder, or to `root` with a leading `/`, and must stay inside `root`.
+pub fn target(md: &Path, root: &Path, href: &str) -> Target {
+    let href = href.trim();
+    if let Some((scheme, _)) = href.split_once(':')
+        && !scheme.is_empty()
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+    {
+        return match scheme.to_ascii_lowercase().as_str() {
+            "http" | "https" | "mailto" => Target::Web(href.to_string()),
+            // Everything else (javascript:, file:, data:, editor links, C:) isn't followed.
+            _ => Target::Nowhere,
+        };
+    }
+    if href.starts_with("//") {
+        return Target::Nowhere;
+    }
+    let (rest, fragment) = match href.split_once('#') {
+        Some((rest, fragment)) => (rest, Some(percent_decode(fragment))),
+        None => (href, None),
+    };
+    let rest = rest.split_once('?').map_or(rest, |(path, _)| path);
+    let path = percent_decode(rest);
+    if path.is_empty() {
+        return match fragment {
+            Some(f) if !f.is_empty() => Target::Heading(f.to_lowercase()),
+            _ => Target::Nowhere,
+        };
+    }
+    let mut out = if path.starts_with('/') {
+        root.to_path_buf()
+    } else {
+        match md.parent() {
+            Some(folder) => folder.to_path_buf(),
+            None => return Target::Nowhere,
+        }
+    };
+    // One segment at a time: Windows `\\?\` paths don't treat `/` as a separator.
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            segment => out.push(segment),
+        }
+    }
+    if !out.starts_with(root) {
+        return Target::Nowhere;
+    }
+    let line = fragment
+        .as_deref()
+        .and_then(|f| f.strip_prefix('L'))
+        .and_then(|n| n.parse().ok());
+    Target::File { path: out, line }
+}
+
+/// `%20` and the like decoded (as UTF-8); anything else kept as written.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).and_then(|&b| hex(b)),
+                bytes.get(i + 2).and_then(|&b| hex(b)),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `.md` and `.markdown`, not case-sensitive.
@@ -704,6 +800,94 @@ mod tests {
             "# Two words\n\nthree more words\n\n```\nnot counted\n```\n",
         ));
         assert_eq!(doc.words, 5);
+    }
+
+    fn root() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\proj")
+        } else {
+            PathBuf::from("/proj")
+        }
+    }
+
+    /// `target` from `root/docs/guide.md`.
+    fn from_guide(href: &str) -> Target {
+        let root = root();
+        target(&root.join("docs").join("guide.md"), &root, href)
+    }
+
+    fn file(parts: &[&str], line: Option<u32>) -> Target {
+        let mut path = root();
+        for p in parts {
+            path.push(p);
+        }
+        Target::File { path, line }
+    }
+
+    #[test]
+    fn web_and_heading_targets() {
+        assert_eq!(
+            from_guide("https://x.io/a"),
+            Target::Web("https://x.io/a".into())
+        );
+        assert_eq!(
+            from_guide("mailto:a@example.com"),
+            Target::Web("mailto:a@example.com".into())
+        );
+        assert_eq!(from_guide("#Setup"), Target::Heading("setup".into()));
+        for nowhere in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:image/png;base64,AA",
+            "vscode://x",
+        ] {
+            assert_eq!(from_guide(nowhere), Target::Nowhere, "{nowhere}");
+        }
+    }
+
+    #[test]
+    fn file_targets_resolve_inside_the_project() {
+        assert_eq!(from_guide("setup.md"), file(&["docs", "setup.md"], None));
+        assert_eq!(from_guide("../README.md"), file(&["README.md"], None));
+        assert_eq!(from_guide("/src/main.rs"), file(&["src", "main.rs"], None));
+        assert_eq!(from_guide("../../outside.md"), Target::Nowhere);
+    }
+
+    #[test]
+    fn odd_links_resolve_like_a_browser() {
+        assert_eq!(
+            from_guide("my%20notes.md"),
+            file(&["docs", "my notes.md"], None)
+        );
+        assert_eq!(
+            from_guide("guide.md#install"),
+            file(&["docs", "guide.md"], None)
+        );
+        assert_eq!(
+            from_guide("../src/main.rs#L12"),
+            file(&["src", "main.rs"], Some(12))
+        );
+        assert_eq!(
+            from_guide("page.md?raw=1"),
+            file(&["docs", "page.md"], None)
+        );
+        assert_eq!(
+            from_guide("./a/./b/../c.md"),
+            file(&["docs", "a", "c.md"], None)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_resolve_under_a_verbatim_windows_folder() {
+        let root = PathBuf::from(r"\\?\C:\proj");
+        assert_eq!(
+            target(&root.join("README.md"), &root, "docs/a b.md"),
+            Target::File {
+                path: PathBuf::from(r"\\?\C:\proj\docs\a b.md"),
+                line: None,
+            }
+        );
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub enum Job {
     Page { index: usize, width: u32 },
     /// Draw a picture inside a Word or PowerPoint file.
     Embedded { entry: String, long_side: u32 },
+    /// Draw the picture file `file`, which a Markdown file (the request's path) shows.
+    /// The request's kind is the picture's: Image or Svg.
+    Linked { file: PathBuf, long_side: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

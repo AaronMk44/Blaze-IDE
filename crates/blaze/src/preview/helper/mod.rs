@@ -72,7 +72,11 @@ enum Answer {
 fn answer(pdfs: &mut Pdfs, request: &Request) -> Result<Answer, String> {
     use PreviewKind::*;
     let path = &request.path;
-    check_size(path)?;
+    // A Markdown file's picture: its own size counts, not the Markdown file's.
+    check_size(match &request.job {
+        Job::Linked { file, .. } => file,
+        _ => path,
+    })?;
     // Never draw past the biggest step, whatever was asked.
     let most = STEPS[STEPS.len() - 1];
     Ok(match (&request.job, request.kind) {
@@ -91,6 +95,12 @@ fn answer(pdfs: &mut Pdfs, request: &Request) -> Result<Answer, String> {
         }
         (Job::Embedded { entry, long_side }, Word | Slides) => {
             Answer::Pixels(office::draw_embedded(path, entry, (*long_side).min(most))?)
+        }
+        (Job::Linked { file, long_side }, Image) => {
+            Answer::Pixels(raster::draw(&read(file)?, (*long_side).min(most))?)
+        }
+        (Job::Linked { file, long_side }, Svg) => {
+            Answer::Pixels(svg::draw(&read(file)?, (*long_side).min(most))?)
         }
         _ => return Err("Blaze asked the previewer for something it can't do.".into()),
     })
@@ -195,6 +205,53 @@ mod tests {
         png(&path);
         let replies = exchange(&[request(&path, Job::Inspect)]);
         assert!(matches!(replies[0].0, Reply::Info(_)), "{:?}", replies[0].0);
+    }
+
+    #[test]
+    fn a_linked_picture_is_drawn_from_its_own_file() {
+        let t = TempDir::new("helper-linked");
+        let md = t.path().join("notes.md");
+        std::fs::write(&md, "![a](a.png)\n").unwrap();
+        let picture = t.path().join("a.png");
+        png(&picture);
+        let replies = exchange(&[request(
+            &md,
+            Job::Linked {
+                file: picture,
+                long_side: 512,
+            },
+        )]);
+        assert_eq!(
+            replies[0].0,
+            Reply::Pixels {
+                width: 8,
+                height: 4
+            }
+        );
+    }
+
+    #[test]
+    fn a_linked_picture_too_large_is_refused() {
+        let t = TempDir::new("helper-linked-big");
+        let md = t.path().join("notes.md");
+        std::fs::write(&md, "![a](big.png)\n").unwrap();
+        let big = t.path().join("big.png");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(PREVIEW_LIMIT + 1)
+            .unwrap();
+        let replies = exchange(&[request(
+            &md,
+            Job::Linked {
+                file: big,
+                long_side: 512,
+            },
+        )]);
+        assert!(
+            matches!(&replies[0].0, Reply::Failed(m) if m.starts_with("Too large")),
+            "{:?}",
+            replies[0].0
+        );
     }
 
     #[test]
