@@ -128,6 +128,8 @@ pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
         content,
         spans,
         preview,
+        find,
+        found,
         ..
     } = file;
     let Some(Content::Table { table, text }) = content.as_deref() else {
@@ -141,7 +143,8 @@ pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
     });
     view.show_source = tab == 1;
     if view.show_source {
-        return text_view(ui, path, text, spans, font, None, None, None);
+        let find = Some((find, found));
+        return text_view(ui, path, text, spans, font, None, None, None, find);
     }
     if table.rows() == 0 {
         return note(ui, "This file is empty.");
@@ -350,6 +353,7 @@ mod tests {
             goto_line: None,
             mark: None,
             pick: Default::default(),
+            ..Default::default()
         };
 
         let ctx = egui::Context::default();

@@ -6,6 +6,7 @@ pub mod confirm;
 pub mod diff_view;
 pub mod file_menu;
 pub mod files_panel;
+pub mod find_bar;
 pub mod git_tab;
 pub mod preview;
 pub mod quick_open;

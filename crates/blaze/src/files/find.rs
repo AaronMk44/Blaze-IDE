@@ -127,6 +127,92 @@ pub fn excerpt(
     (text, moved)
 }
 
+/// A find bar's state: open or not, its text and its Aa toggle.
+#[derive(Default)]
+pub struct FindBar {
+    pub open: bool,
+    pub query: String,
+    pub match_case: bool,
+    /// Give the box the keyboard, with its text selected, when next drawn.
+    focus: bool,
+    /// The box had the keyboard at the end of the last frame.
+    pub had_keys: bool,
+}
+
+impl FindBar {
+    /// Show the bar (or keep it shown) and put the keyboard in its box, text selected.
+    pub fn open_now(&mut self) {
+        self.open = true;
+        self.focus = true;
+    }
+
+    /// Plain text, by the bar's Aa toggle.
+    pub fn options(&self) -> FindOptions {
+        FindOptions {
+            match_case: self.match_case,
+            ..Default::default()
+        }
+    }
+
+    /// True once after [`Self::open_now`]: the box should take the keyboard.
+    pub fn take_focus(&mut self) -> bool {
+        std::mem::take(&mut self.focus)
+    }
+}
+
+/// What a code tab's find bar found in the file shown.
+#[derive(Default)]
+pub struct Found {
+    /// (line, byte range in that line), in order.
+    pub hits: Vec<(usize, Range<usize>)>,
+    /// Index into `hits` of the match the bar is on.
+    pub current: Option<usize>,
+    /// Stopped at [`FIND_CAP`].
+    pub capped: bool,
+    /// The first line in view (written by the code view each frame).
+    pub top: usize,
+    /// What `hits` were found for: the text's address and line count, the query and Aa.
+    key: Option<(usize, usize, String, bool)>,
+}
+
+impl Found {
+    /// Find again if the text, the query or Aa changed. The current match is then the first
+    /// at or below the top line in view. True if it found again.
+    pub fn refresh(&mut self, text: &TextFile, bar: &FindBar) -> bool {
+        let key = (
+            text as *const TextFile as usize,
+            text.lines.len(),
+            bar.query.clone(),
+            bar.match_case,
+        );
+        if self.key.as_ref() == Some(&key) {
+            return false;
+        }
+        self.key = Some(key);
+        (self.hits, self.capped) = match compile(&bar.query, bar.options()) {
+            Ok(regex) if !bar.query.is_empty() => find_in_text(text, &regex, FIND_CAP),
+            _ => (Vec::new(), false),
+        };
+        self.current = self
+            .hits
+            .iter()
+            .position(|(line, _)| *line >= self.top)
+            .or((!self.hits.is_empty()).then_some(0));
+        true
+    }
+
+    /// The next (or previous) match, wrapping around.
+    pub fn step(&mut self, forward: bool) {
+        self.current = crate::shortcuts::cycle(self.hits.len(), self.current, forward);
+    }
+
+    /// The current match's line, 1-based.
+    pub fn current_line(&self) -> Option<u32> {
+        let (line, _) = self.hits.get(self.current?)?;
+        Some(*line as u32 + 1)
+    }
+}
+
 /// A count with commas: 5000 → "5,000".
 pub fn thousands(n: usize) -> String {
     let digits = n.to_string();
@@ -250,6 +336,36 @@ mod tests {
         let line = format!("{}x{}", "é".repeat(100), "é".repeat(100));
         let (text, ranges) = excerpt(&line, &[200..201], 50);
         assert_eq!(&text[ranges[0].clone()], "x");
+    }
+
+    #[test]
+    fn typing_picks_the_first_match_at_or_below_the_top_line() {
+        let file = crate::files::load::text_file("needle\nx\nneedle");
+        let mut bar = FindBar::default();
+        bar.query = "needle".into();
+        let mut found = Found {
+            top: 1,
+            ..Default::default()
+        };
+        assert!(found.refresh(&file, &bar));
+        assert_eq!(found.hits.len(), 2);
+        assert_eq!(found.current, Some(1));
+        assert_eq!(found.current_line(), Some(3));
+        assert!(!found.refresh(&file, &bar), "nothing changed");
+    }
+
+    #[test]
+    fn next_after_the_last_match_wraps_to_the_first() {
+        let file = crate::files::load::text_file("a\na\na");
+        let mut bar = FindBar::default();
+        bar.query = "a".into();
+        let mut found = Found::default();
+        found.refresh(&file, &bar);
+        found.current = Some(2);
+        found.step(true);
+        assert_eq!(found.current, Some(0));
+        found.step(false);
+        assert_eq!(found.current, Some(2));
     }
 
     #[test]

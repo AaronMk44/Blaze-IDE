@@ -42,6 +42,8 @@ pub fn show(
         content,
         spans,
         preview: state,
+        find,
+        found,
         ..
     } = file;
     state.seen(Instant::now());
@@ -62,7 +64,18 @@ pub fn show(
         {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             bar(ui, message, |_| {});
-            return text_view(ui, path, text, spans.as_deref(), font, None, None, None);
+            let find = Some((find, found));
+            return text_view(
+                ui,
+                path,
+                text,
+                spans.as_deref(),
+                font,
+                None,
+                None,
+                None,
+                find,
+            );
         }
         return note(ui, message);
     }
@@ -143,7 +156,18 @@ pub fn show(
     if state.view.show_source
         && let Some(text) = source
     {
-        return text_view(ui, path, text, spans.as_deref(), font, None, None, None);
+        let find = Some((find, found));
+        return text_view(
+            ui,
+            path,
+            text,
+            spans.as_deref(),
+            font,
+            None,
+            None,
+            None,
+            find,
+        );
     }
 
     let Some(shown) = state.pictures.get(&Shot::Whole) else {
@@ -246,6 +270,7 @@ mod tests {
             goto_line: None,
             mark: None,
             pick: Default::default(),
+            ..Default::default()
         };
         file.preview.info = Some((
             1,
@@ -305,6 +330,7 @@ mod tests {
             goto_line: None,
             mark: None,
             pick: Default::default(),
+            ..Default::default()
         };
         let inspect = Want {
             path: path.clone(),

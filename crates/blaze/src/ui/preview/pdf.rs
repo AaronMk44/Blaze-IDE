@@ -333,6 +333,7 @@ mod tests {
             goto_line: None,
             mark: None,
             pick: Default::default(),
+            ..Default::default()
         };
         file.preview.info = Some((1, Info::Pdf { pages }));
         file

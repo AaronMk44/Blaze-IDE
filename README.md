@@ -139,6 +139,7 @@ Ctrl is Cmd on macOS.
 | Ctrl+B | Show or hide the files panel (the snippets panel in SSH mode) |
 | Ctrl+W | Close the code tab in front |
 | Ctrl+Shift+F | Find in files, or in the terminal that has the keyboard |
+| Ctrl+F | Find in the code tab in front, or the one under the mouse (Enter / Shift+Enter, Esc) |
 | Ctrl+Shift+[ / ] | Previous / next running session, across projects |
 | Ctrl+click | Open the web link or project file under the mouse in a session (Cmd+click on macOS) |
 

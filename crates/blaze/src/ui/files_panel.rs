@@ -15,6 +15,7 @@ use egui_dock::{DockArea, TabViewer};
 use crate::app::{Action, App};
 use crate::config::{Mode, Snippet};
 use crate::files::changes::ChangeLog;
+use crate::files::find::{FindBar, Found};
 use crate::files::highlight::{Span, Token};
 use crate::files::line_pick::LinePick;
 use crate::files::load::{Content, TextFile, format_size};
@@ -24,6 +25,7 @@ use crate::files::tree::{DirListing, Row, RowKind};
 use crate::git::state::{GitAction, GitPanel};
 use crate::theme::*;
 use crate::ui::file_menu::{self, MenuContext};
+use crate::ui::find_bar::{self, BarEvent, count_text};
 use crate::ui::widgets::{branch_icon, magnifier, note, one_line, section_label};
 use crate::workers::preview::Want;
 
@@ -547,6 +549,13 @@ fn code_view(
     let Some(file) = file else {
         return note(ui, "Loading…");
     };
+    // Ctrl+F over this tab finds in it, even while a terminal has the keyboard; it is used
+    // up so the terminal (drawn after this panel) doesn't also get it.
+    if ui.rect_contains_pointer(ui.max_rect())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+    {
+        file.open_find();
+    }
     // Only text has lines to go to; previews ignore the line.
     if !matches!(
         file.content.as_deref(),
@@ -622,6 +631,7 @@ pub(crate) fn text_tab(
         jump,
         mark,
         Some(picking),
+        Some((&mut file.find, &mut file.found)),
     );
 }
 
@@ -630,6 +640,122 @@ pub(crate) fn text_tab(
 fn jump_offset(line: u32, lines: usize, row_h: f32, view_h: f32) -> f32 {
     let line = (line as usize).clamp(1, lines.max(1));
     ((line - 1) as f32 * row_h - view_h / 3.0).max(0.0)
+}
+
+/// Scroll offset that brings `line` (1-based) into a view `view_h` tall now scrolled to
+/// `offset`: None when the whole line is already in view, else as [`jump_offset`].
+pub(crate) fn reveal_offset(
+    line: u32,
+    lines: usize,
+    row_h: f32,
+    view_h: f32,
+    offset: f32,
+) -> Option<f32> {
+    let top = (line.max(1) - 1) as f32 * row_h;
+    let shown = top >= offset && top + row_h <= offset + view_h;
+    (!shown).then(|| jump_offset(line, lines, row_h, view_h))
+}
+
+/// Give parts of `job` (byte ranges in its text) a background color, splitting its
+/// sections where needed. Ranges off the text or off a character boundary are skipped.
+pub(crate) fn highlight(job: &mut LayoutJob, marks: &[(std::ops::Range<usize>, Color32)]) {
+    let text = &job.text;
+    let fits = |r: &std::ops::Range<usize>| {
+        r.start < r.end
+            && r.end <= text.len()
+            && text.is_char_boundary(r.start)
+            && text.is_char_boundary(r.end)
+    };
+    let marks: Vec<_> = marks.iter().filter(|(r, _)| fits(r)).cloned().collect();
+    if marks.is_empty() {
+        return;
+    }
+    let mut cuts: Vec<usize> = job
+        .sections
+        .iter()
+        .flat_map(|s| [s.byte_range.start.0, s.byte_range.end.0])
+        .chain(marks.iter().flat_map(|(r, _)| [r.start, r.end]))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut sections = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let Some(section) = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= a && a < s.byte_range.end.0)
+        else {
+            continue;
+        };
+        let mut piece = section.clone();
+        if a != section.byte_range.start.0 {
+            piece.leading_space = 0.0;
+        }
+        piece.byte_range = egui::text::ByteIndex(a)..egui::text::ByteIndex(b);
+        if let Some((_, color)) = marks.iter().find(|(r, _)| r.start <= a && a < r.end) {
+            piece.format.background = *color;
+        }
+        sections.push(piece);
+    }
+    job.sections = sections;
+}
+
+/// The marks for line `line` (0-based): every hit on it, the current one stronger.
+fn line_marks(found: &Found, line: usize, t: &Colors) -> Vec<(std::ops::Range<usize>, Color32)> {
+    let first = found.hits.partition_point(|(l, _)| *l < line);
+    found.hits[first..]
+        .iter()
+        .take_while(|(l, _)| *l == line)
+        .enumerate()
+        .map(|(k, (_, range))| {
+            let color = if found.current == Some(first + k) {
+                t.find_current
+            } else {
+                t.find_match
+            };
+            (range.clone(), color)
+        })
+        .collect()
+}
+
+/// The find bar over a file's text: finds again when the text or the query changed, and
+/// moves between matches. Returns the line (1-based) to bring into view.
+fn find_strip(ui: &mut Ui, file: &TextFile, bar: &mut FindBar, found: &mut Found) -> Option<u32> {
+    let t = colors(ui);
+    let mut moved = found.refresh(file, bar);
+    let count = if bar.query.is_empty() {
+        String::new()
+    } else {
+        count_text(found.current, found.hits.len(), found.capped)
+    };
+    let event = Frame::new()
+        .fill(t.bg_panel)
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            find_bar::show(ui, bar, &count)
+        })
+        .inner;
+    match event {
+        Some(BarEvent::Edited) => moved |= found.refresh(file, bar),
+        Some(BarEvent::Next) => {
+            found.step(true);
+            moved = true;
+        }
+        Some(BarEvent::Prev) => {
+            found.step(false);
+            moved = true;
+        }
+        Some(BarEvent::Close) | None => {}
+    }
+    if moved {
+        // The count above is a frame behind.
+        ui.ctx().request_repaint();
+        found.current_line()
+    } else {
+        None
+    }
 }
 
 /// Picking lines by their numbers, and the right-click menu on lines (see [`text_view`]).
@@ -642,7 +768,8 @@ pub(crate) struct Picking<'a> {
 /// A file's text with line numbers. `jump`: scroll to this line now. `mark`: (line, strength
 /// from 1 to 0) to highlight a line that was just jumped to. `picking`: click line numbers
 /// to pick lines (Shift+click for a range; Esc or a click on the code clears), and
-/// right-click a line for its menu. Text selection works either way.
+/// right-click a line for its menu. Text selection works either way. `find`: the file's
+/// find bar (drawn on top while open) and what it found (highlighted).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn text_view(
     ui: &mut Ui,
@@ -653,8 +780,18 @@ pub(crate) fn text_view(
     jump: Option<u32>,
     mark: Option<(u32, f32)>,
     mut picking: Option<Picking<'_>>,
+    find: Option<(&mut FindBar, &mut Found)>,
 ) {
     let t = colors(ui);
+    let mut reveal = None;
+    let mut found = match find {
+        Some((bar, found)) if bar.open => {
+            reveal = find_strip(ui, file, bar, found);
+            // Closed this frame (Esc): no highlights.
+            bar.open.then_some(found)
+        }
+        _ => None,
+    };
     let mono = mono_font(MONO_SIZE);
     let (char_w, line_h) = ui
         .ctx()
@@ -673,7 +810,15 @@ pub(crate) fn text_view(
         let y = jump_offset(line, file.lines.len(), row_h, ui.available_height());
         area = area.scroll_offset(vec2(0.0, y));
     }
-    area.show_rows(ui, row_h, file.lines.len(), |ui, range| {
+    // A match the find bar moved to, out of view last frame.
+    let reveal_id = Id::unique(("code-reveal", path));
+    if let Some(y) = ui.data_mut(|d| d.remove_temp::<f32>(reveal_id)) {
+        area = area.vertical_scroll_offset(y);
+    }
+    let output = area.show_rows(ui, row_h, file.lines.len(), |ui, range| {
+        if let Some(found) = found.as_deref_mut() {
+            found.top = range.start;
+        }
         let width = (gutter + code_w).max(ui.available_width());
         ui.set_min_width(width);
         // Esc clears picked lines when the pointer is over the code, and is used up: the
@@ -711,7 +856,10 @@ pub(crate) fn text_view(
                 t.code_gutter,
             );
             let line_spans = spans.and_then(|s| s.get(i)).map(Vec::as_slice);
-            let job = line_job(file.line(i), line_spans, &fonts, t);
+            let mut job = line_job(file.line(i), line_spans, &fonts, t);
+            if let Some(found) = found.as_deref() {
+                highlight(&mut job, &line_marks(found, i, t));
+            }
             let code = Rect::from_min_max(pos2(rect.left() + gutter, rect.top()), rect.max);
             let text = code_line(ui, code, job);
             let Some(p) = picking.as_mut() else {
@@ -740,6 +888,18 @@ pub(crate) fn text_view(
             }
         }
     });
+    if let Some(line) = reveal
+        && let Some(y) = reveal_offset(
+            line,
+            file.lines.len(),
+            row_h,
+            output.inner_rect.height(),
+            output.state.clamped_offset().y,
+        )
+    {
+        ui.data_mut(|d| d.insert_temp(reveal_id, y));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// One line of code, selectable, at the left of `rect`.
@@ -831,6 +991,7 @@ fn format(token: Token, fonts: &CodeFonts, t: &Colors) -> TextFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::load::text_file;
 
     #[test]
     fn code_lines_start_at_the_left_edge() {
@@ -945,7 +1106,17 @@ mod tests {
                 menu: &menu,
                 actions: &mut actions,
             };
-            text_view(ui, &path, &file, None, &font, None, None, Some(picking));
+            text_view(
+                ui,
+                &path,
+                &file,
+                None,
+                &font,
+                None,
+                None,
+                Some(picking),
+                None,
+            );
             esc_left = ui.input(|i| i.key_pressed(egui::Key::Escape));
         });
         out.textures_delta.clear();
@@ -995,7 +1166,17 @@ mod tests {
                     menu: &menu,
                     actions: &mut actions,
                 };
-                text_view(ui, &path, &file, None, &font, None, None, Some(picking));
+                text_view(
+                    ui,
+                    &path,
+                    &file,
+                    None,
+                    &font,
+                    None,
+                    None,
+                    Some(picking),
+                    None,
+                );
             })
         };
         let mut none = LinePick::default();
@@ -1028,7 +1209,17 @@ mod tests {
             (ThemePreference::Dark, &DARK),
         ] {
             let s = shapes(pref, |ui| {
-                text_view(ui, &path, &file, Some(&spans), &font, None, None, None)
+                text_view(
+                    ui,
+                    &path,
+                    &file,
+                    Some(&spans),
+                    &font,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             });
             assert!(has_text_color(&s, set.code_gutter), "{pref:?} gutter");
             assert!(has_text_color(&s, set.code_string), "{pref:?} string");
@@ -1058,7 +1249,7 @@ mod tests {
         let font = install_fonts(&egui::Context::default());
         let drawn = |jump, mark| {
             shapes(ThemePreference::Dark, |ui| {
-                text_view(ui, &path, &file, None, &font, jump, mark, None)
+                text_view(ui, &path, &file, None, &font, jump, mark, None, None)
             })
         };
 
@@ -1080,6 +1271,128 @@ mod tests {
         assert_eq!(jump_offset(500, 200, 20.0, 300.0), 3880.0);
         assert_eq!(jump_offset(5, 0, 20.0, 300.0), 0.0);
         assert_eq!(jump_offset(0, 10, 20.0, 300.0), 0.0);
+    }
+
+    fn sections(job: &LayoutJob) -> Vec<(&str, Color32)> {
+        job.sections
+            .iter()
+            .map(|s| {
+                let range = s.byte_range.start.0..s.byte_range.end.0;
+                (&job.text[range], s.format.background)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn highlight_splits_sections_and_sets_backgrounds() {
+        let mut job = LayoutJob::single_section("let needle = 1;".into(), TextFormat::default());
+        highlight(&mut job, &[(4..10, Color32::RED)]);
+        assert_eq!(
+            sections(&job),
+            [
+                ("let ", Color32::TRANSPARENT),
+                ("needle", Color32::RED),
+                (" = 1;", Color32::TRANSPARENT)
+            ]
+        );
+    }
+
+    #[test]
+    fn highlight_ignores_ranges_past_the_text() {
+        let mut job = LayoutJob::single_section("é x".into(), TextFormat::default());
+        highlight(&mut job, &[(1..2, Color32::RED), (3..9, Color32::RED)]);
+        assert_eq!(sections(&job), [("é x", Color32::TRANSPARENT)]);
+    }
+
+    #[test]
+    fn reveal_only_scrolls_when_the_line_is_out_of_view() {
+        assert_eq!(reveal_offset(5, 100, 20.0, 400.0, 0.0), None);
+        assert_eq!(
+            reveal_offset(50, 100, 20.0, 400.0, 0.0),
+            Some(jump_offset(50, 100, 20.0, 400.0))
+        );
+        assert_eq!(reveal_offset(50, 100, 20.0, 400.0, 900.0), None);
+    }
+
+    #[test]
+    fn an_open_bar_highlights_matches_and_the_current_one() {
+        let file = text_file("a needle\nneedle b");
+        let (ctx, font) = crate::testutil::ready_ctx();
+        crate::theme::apply_style(&ctx, egui::ThemePreference::Dark);
+        let path = PathBuf::from("/p/a.txt");
+        let mut bar = crate::files::find::FindBar::default();
+        bar.query = "needle".into();
+        bar.open_now();
+        let mut found = crate::files::find::Found::default();
+        let shapes = crate::testutil::frame_at(&ctx, 1.0, vec![], |ui| {
+            text_view(
+                ui,
+                &path,
+                &file,
+                None,
+                &font,
+                None,
+                None,
+                None,
+                Some((&mut bar, &mut found)),
+            )
+        });
+        let backgrounds: Vec<Color32> = crate::testutil::flat_shapes(&shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => {
+                    Some(t.galley.job.sections.iter().map(|s| s.format.background))
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(backgrounds.contains(&DARK.find_match), "no match colour");
+        assert!(
+            backgrounds.contains(&DARK.find_current),
+            "no current colour"
+        );
+    }
+
+    #[test]
+    fn ctrl_f_over_a_code_tab_opens_its_bar_and_is_used_up() {
+        let (ctx, font) = crate::testutil::ready_ctx();
+        crate::theme::apply_style(&ctx, egui::ThemePreference::Dark);
+        let root = PathBuf::from("/p");
+        let path = root.join("a.txt");
+        let mut file = OpenFile {
+            content: Some(std::sync::Arc::new(Content::Text(text_file("a needle")))),
+            ..Default::default()
+        };
+        let menu = MenuContext {
+            root: &root,
+            editor: None,
+            claude_ready: false,
+        };
+        let (mut wants, mut actions) = (Vec::new(), Vec::new());
+        let ctrl_f = egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let mut left = true;
+        let events = vec![egui::Event::PointerMoved(pos2(400.0, 400.0)), ctrl_f];
+        crate::testutil::frame_at(&ctx, 1.0, events, |ui| {
+            code_view(
+                ui,
+                &path,
+                Some(&mut file),
+                &mut wants,
+                &font,
+                &menu,
+                &mut actions,
+            );
+            left = ui.input(|i| i.key_pressed(egui::Key::F));
+        });
+        assert!(file.find.open);
+        assert!(!left, "Ctrl+F went on to the terminal");
     }
 
     fn header_texts(branch: Option<&str>) -> Vec<String> {

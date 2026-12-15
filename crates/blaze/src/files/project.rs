@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime};
 use egui_dock::{DockState, NodeIndex};
 
 use super::changes::{ChangeKind, ChangeLog};
+use super::find::{FindBar, Found};
 use super::highlight::Span;
 use super::line_pick::LinePick;
 use super::listing::{AllFiles, from_relative, to_relative};
@@ -17,6 +18,7 @@ use super::search::SearchPanel;
 use super::tree::FileTree;
 use crate::config::OpenTabs;
 use crate::git::state::GitPanel;
+use crate::preview::PreviewKind;
 use crate::preview::state::PreviewState;
 use crate::workers::files::Change;
 
@@ -36,6 +38,7 @@ pub enum Tab {
 const DIFF_SPLIT: f32 = 0.4;
 
 /// A file shown in a tab.
+#[derive(Default)]
 pub struct OpenFile {
     /// Grows each time the file is read again; older results are dropped.
     pub version: u64,
@@ -51,6 +54,36 @@ pub struct OpenFile {
     pub mark: Option<(u32, Instant)>,
     /// Lines picked by clicking line numbers.
     pub pick: LinePick,
+    /// The find bar (Ctrl+F) over the file's text, and what it found.
+    pub find: FindBar,
+    pub found: Found,
+}
+
+impl OpenFile {
+    /// Ctrl+F: open the find bar, switching a Markdown, CSV or SVG tab to its text first.
+    /// False for a file without text to search (a picture, a PDF, a binary file).
+    pub fn open_find(&mut self) -> bool {
+        let has_text = match self.content.as_deref() {
+            Some(Content::Text(_)) => true,
+            Some(
+                Content::Markdown { .. }
+                | Content::Table { .. }
+                | Content::Preview {
+                    kind: PreviewKind::Svg,
+                    source: Some(_),
+                    ..
+                },
+            ) => {
+                self.preview.view.show_source = true;
+                true
+            }
+            _ => false,
+        };
+        if has_text {
+            self.find.open_now();
+        }
+        has_text
+    }
 }
 
 /// The project folder as text for spotting full paths in a terminal: no `\\?\` prefix,
@@ -115,6 +148,7 @@ impl ProjectFiles {
                     goto_line: None,
                     mark: None,
                     pick: LinePick::default(),
+                    ..Default::default()
                 },
             );
         }
@@ -740,6 +774,48 @@ mod tests {
         assert_eq!(leaves(&pf), 1);
         pf.show_diff();
         assert_eq!(leaves(&pf), 2);
+    }
+
+    #[test]
+    fn open_find_switches_previews_to_their_text() {
+        use crate::files::load::text_file;
+        use crate::files::table::Table;
+        let text = || text_file("a,b");
+        let contents = [
+            Content::Markdown {
+                doc: crate::files::markdown::parse(&text()),
+                text: text(),
+            },
+            Content::Table {
+                table: Table::parse("a,b", b','),
+                text: text(),
+            },
+            Content::Preview {
+                kind: crate::preview::PreviewKind::Svg,
+                size: 3,
+                source: Some(text()),
+            },
+        ];
+        for content in contents {
+            let mut file = OpenFile {
+                content: Some(Arc::new(content)),
+                ..Default::default()
+            };
+            assert!(file.open_find());
+            assert!(file.find.open);
+            assert!(file.preview.view.show_source);
+        }
+        let mut plain = OpenFile {
+            content: Some(Arc::new(Content::Text(text()))),
+            ..Default::default()
+        };
+        assert!(plain.open_find());
+        let mut binary = OpenFile {
+            content: Some(Arc::new(Content::Binary { size: 9 })),
+            ..Default::default()
+        };
+        assert!(!binary.open_find());
+        assert!(!binary.find.open);
     }
 
     #[test]

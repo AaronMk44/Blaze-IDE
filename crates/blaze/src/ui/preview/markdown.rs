@@ -645,6 +645,7 @@ mod tests {
             goto_line: None,
             mark: None,
             pick: Default::default(),
+            ..Default::default()
         }
     }
 

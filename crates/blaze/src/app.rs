@@ -12,7 +12,7 @@ use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 use crate::config::{self, Config, Mode, Project, Server};
 use crate::editor::{Editor, find_editor};
 use crate::external;
-use crate::files::project::{ProjectFiles, Refresh};
+use crate::files::project::{ProjectFiles, Refresh, Tab};
 use crate::git::state::{GitAction, RepoState};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
@@ -661,6 +661,26 @@ impl App {
         if let Some(pf) = self.active_files() {
             pf.show_search();
             pf.search.focus = true;
+        }
+    }
+
+    /// Ctrl+F: open the find bar of the code tab in front (switching a preview to its text),
+    /// or put the keyboard in the Search tab's box. Only while the panel is shown.
+    fn find_in_tab(&mut self) {
+        if !self.cfg.ui.right_open {
+            return;
+        }
+        let Some(pf) = self.active_files() else {
+            return;
+        };
+        match pf.dock.find_active_focused().map(|(_, tab)| tab.clone()) {
+            Some(Tab::File(path)) => {
+                if let Some(file) = pf.open.get_mut(&path) {
+                    file.open_find();
+                }
+            }
+            Some(Tab::Search) => pf.search.focus = true,
+            _ => {}
         }
     }
 
@@ -1404,11 +1424,11 @@ impl App {
                 Shortcut::PrevRunning => self.step_running(false),
                 Shortcut::NextRunning => self.step_running(true),
                 Shortcut::ToggleShells => self.apply(ctx, Action::ToggleShells),
-                Shortcut::Search | Shortcut::Find => {
-                    if shortcuts::find_in(shortcut, has_keys) == Some(FindIn::Files) {
-                        self.find_in_files();
-                    }
-                }
+                Shortcut::Search | Shortcut::Find => match shortcuts::find_in(shortcut, has_keys) {
+                    Some(FindIn::Files) => self.find_in_files(),
+                    Some(FindIn::Tab) => self.find_in_tab(),
+                    Some(FindIn::Terminal) | None => {}
+                },
             }
         }
     }
