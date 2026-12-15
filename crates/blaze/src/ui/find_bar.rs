@@ -4,7 +4,7 @@ use egui::{Key, Label, Margin, Modifiers, RichText, Sense, Stroke, TextEdit, Ui,
 
 use crate::files::find::{FindBar, thousands};
 use crate::theme::*;
-use crate::ui::widgets::{close_button, select_all, toggle_button};
+use crate::ui::widgets::{close_button, keep_keys_on_click, select_all, toggle_button};
 
 /// The box's id is made from this, in the `Ui` the bar is drawn in.
 pub const BOX_SALT: &str = "find_bar_box";
@@ -103,6 +103,7 @@ pub fn show(ui: &mut Ui, bar: &mut FindBar, count: &str) -> Option<BarEvent> {
         if close_button(ui).on_hover_text("Close (Esc)").clicked() {
             event = Some(BarEvent::Close);
         }
+        keep_keys_on_click(ui, id);
     });
     if event == Some(BarEvent::Close) {
         bar.open = false;
@@ -134,7 +135,7 @@ fn arrow_button(ui: &mut Ui, up: bool, hover: &str) -> bool {
 mod tests {
     use super::*;
     use crate::files::find::FindBar;
-    use crate::testutil::{frame_at, ready_ctx};
+    use crate::testutil::{click, frame_at, ready_ctx, text_center};
     use egui::{Event, Key, Modifiers};
 
     fn key(key: Key, modifiers: Modifiers) -> Event {
@@ -200,6 +201,27 @@ mod tests {
             enter_left,
             "Enter was used up by a bar without the keyboard"
         );
+    }
+
+    #[test]
+    fn clicking_the_bar_buttons_keeps_the_keys_in_the_box() {
+        let (ctx, _font) = ready_ctx();
+        crate::theme::apply_style(&ctx, egui::ThemePreference::Dark);
+        let mut bar = FindBar::default();
+        bar.query = "needle".into();
+        bar.open_now();
+        let mut id = egui::Id::NULL;
+        let shapes = frame_at(&ctx, 1.0, vec![], |ui| {
+            id = ui.make_persistent_id(BOX_SALT);
+            show(ui, &mut bar, "");
+        });
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        let aa = text_center(&shapes, "Aa").expect("Aa is drawn");
+        click(&ctx, aa, |ui| {
+            show(ui, &mut bar, "");
+        });
+        assert!(bar.match_case, "the click missed Aa");
+        assert!(ctx.memory(|m| m.has_focus(id)), "the box lost the keys");
     }
 
     #[test]

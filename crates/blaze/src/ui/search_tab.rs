@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align2, Color32, CursorIcon, Frame, Margin, RichText, ScrollArea, Sense, TextEdit, Ui, pos2,
-    vec2,
+    Align2, Color32, CursorIcon, Frame, Key, Margin, Modifiers, RichText, ScrollArea, Sense,
+    TextEdit, Ui, pos2, vec2,
 };
 
 use crate::app::Action;
@@ -17,7 +17,7 @@ use crate::files::listing::from_relative;
 use crate::files::search::SearchPanel;
 use crate::theme::*;
 use crate::ui::files_panel::chevron;
-use crate::ui::widgets::{select_all, toggle_button};
+use crate::ui::widgets::{keep_keys_on_click, select_all, toggle_button};
 use crate::workers::search::{FileHits, LineHit};
 
 const ROW_H: f32 = 24.0;
@@ -51,8 +51,21 @@ pub fn show(ui: &mut Ui, root: &Path, panel: &mut SearchPanel, actions: &mut Vec
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
             ui.horizontal(|ui| {
+                let id = ui.make_persistent_id("search_files_box");
+                // Enter searches now; Esc only gives the keys back. Both are used up here,
+                // before any terminal (drawn later) could read them. egui lets go of the
+                // keyboard on Esc before anything is drawn, so "had it last frame" counts.
+                if panel.keys && ui.memory(|m| m.focused().is_none_or(|f| f == id)) {
+                    ui.input_mut(|i| {
+                        if i.consume_key(Modifiers::NONE, Key::Enter) {
+                            panel.search_now(Instant::now());
+                        }
+                        i.consume_key(Modifiers::NONE, Key::Escape);
+                    });
+                }
                 let width = (ui.available_width() - 3.0 * 30.0).max(80.0);
                 let output = TextEdit::singleline(&mut panel.query)
+                    .id(id)
                     .font(mono_font(MONO_SIZE))
                     .hint_text(RichText::new("Search files").color(t.text_faint))
                     .text_color(t.text)
@@ -73,6 +86,8 @@ pub fn show(ui: &mut Ui, root: &Path, panel: &mut SearchPanel, actions: &mut Vec
                 if changed {
                     panel.edited(Instant::now());
                 }
+                keep_keys_on_click(ui, id);
+                panel.keys = ui.memory(|m| m.has_focus(id));
             });
             let (text, color) = match &panel.error {
                 Some(e) => (e.clone(), t.error),
@@ -216,9 +231,92 @@ mod tests {
                     line,
                     text: text.into(),
                     ranges: vec![0..1],
+                    count: 1,
                 })
                 .collect(),
         }
+    }
+
+    /// A panel whose box takes the keyboard on its first frame.
+    fn typing_in(query: &str) -> SearchPanel {
+        let mut panel = SearchPanel::default();
+        panel.query = query.into();
+        panel.focus = true;
+        panel
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn clicking_a_toggle_keeps_the_keys_in_the_box() {
+        let (ctx, _font) = ready_ctx();
+        crate::theme::apply_style(&ctx, egui::ThemePreference::Dark);
+        let root = PathBuf::from("/proj");
+        let mut panel = typing_in("needle");
+        let mut actions = Vec::new();
+        let shapes = frame_at(&ctx, 1.0, vec![], |ui| {
+            show(ui, &root, &mut panel, &mut actions)
+        });
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        let aa = text_center(&shapes, "Aa").expect("Aa is drawn");
+        click(&ctx, aa, |ui| show(ui, &root, &mut panel, &mut actions));
+        assert!(panel.opts.match_case, "the click missed Aa");
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "the box lost the keys"
+        );
+    }
+
+    #[test]
+    fn enter_in_the_box_searches_now_and_is_used_up() {
+        let (ctx, _font) = ready_ctx();
+        let root = PathBuf::from("no-such-folder-for-this-test");
+        let mut panel = typing_in("needle");
+        let mut actions = Vec::new();
+        let mut left = true;
+        let mut frame = |time, events, panel: &mut SearchPanel| {
+            frame_at(&ctx, time, events, |ui| {
+                show(ui, &root, panel, &mut actions);
+                left = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+            left
+        };
+        frame(1.0, vec![], &mut panel);
+        assert!(
+            !frame(1.1, vec![key(egui::Key::Enter)], &mut panel),
+            "Enter went on"
+        );
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "Enter took the keys from the box"
+        );
+        assert_eq!(panel.tick(&root, Instant::now(), &ctx), None);
+        assert!(panel.searching, "the search didn't start at once");
+    }
+
+    #[test]
+    fn esc_in_the_box_is_used_up() {
+        let (ctx, _font) = ready_ctx();
+        let root = PathBuf::from("/proj");
+        let mut panel = typing_in("needle");
+        let mut actions = Vec::new();
+        let mut left = true;
+        frame_at(&ctx, 1.0, vec![], |ui| {
+            show(ui, &root, &mut panel, &mut actions)
+        });
+        frame_at(&ctx, 1.1, vec![key(egui::Key::Escape)], |ui| {
+            show(ui, &root, &mut panel, &mut actions);
+            left = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(!left, "Esc went on to whatever is drawn next");
     }
 
     #[test]
@@ -249,6 +347,7 @@ mod tests {
                 line: 7,
                 text: "let needle = 1;".into(),
                 ranges: vec![4..10],
+                count: 1,
             }],
         }];
         let mut actions = Vec::new();

@@ -20,6 +20,9 @@ use crate::ui::widgets::*;
 const BAR_INSET: f32 = 8.0;
 /// Its size: what the row (box, count, Aa, up, down, close) needs.
 const BAR_SIZE: egui::Vec2 = vec2(430.0, 34.0);
+/// A terminal is searched once typing in its bar pauses this long (seconds): a long
+/// scrollback takes a while to search.
+const TYPE_PAUSE: f64 = 0.15;
 
 pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     if let Some(notice) = app.notice.clone() {
@@ -168,38 +171,41 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
             let modal = app.modal_open();
             let term = &mut app.live[i].term;
             let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
-            if wants_focus
+            let grab = wants_focus
                 && !modal
                 && app.add.is_none()
                 && app.renaming.is_none()
-                && app.quick_open.is_none()
-            {
-                ui.ctx()
-                    .memory_mut(|m| m.request_focus(TerminalView::id(term)));
+                && app.quick_open.is_none();
+            if grab {
                 app.focus_terminal = false;
             }
             let files = app.files.get(&project.id);
             let bar = app.term_find.entry(term.id()).or_default();
-            show_terminal(ui, term, bar, &app.font, files, &project.id, actions);
+            show_terminal(ui, term, bar, grab, &app.font, files, &project.id, actions);
         });
     });
 }
 
 /// A terminal whose links work: Ctrl+click opens web links in the browser and project
 /// files in a code tab. Used for Claude's terminal and the plain ones under it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn show_terminal(
     ui: &mut Ui,
     term: &mut Terminal,
     bar: &mut FindBar,
+    grab: bool,
     font: &TermFont,
     files: Option<&ProjectFiles>,
     project_id: &str,
     actions: &mut Vec<Action>,
 ) -> Response {
-    // The bar's Enter, Shift+Enter and Esc first, so they never reach the program.
+    let now = ui.input(|i| i.time);
+    // The bar's Enter, Shift+Enter and Esc first, so they never reach the program. Before
+    // the terminal takes the keyboard (`grab`): egui lets go of it on Esc, and the terminal
+    // would then take it and read the Esc.
     let early = find_bar::take_keys(ui, bar);
-    apply_find(term, bar, early);
-    if early == Some(BarEvent::Close) {
+    apply_find(term, bar, early, now);
+    if grab || early == Some(BarEvent::Close) {
         ui.memory_mut(|m| m.request_focus(TerminalView::id(term)));
     }
     // Paths count as links only once the project's file list is known.
@@ -222,7 +228,8 @@ pub(crate) fn show_terminal(
             pos2(rect.right() - BAR_INSET - width, rect.top() + BAR_INSET),
             vec2(width, BAR_SIZE.y),
         );
-        let count = if bar.query.is_empty() {
+        let waiting = bar.pending.is_some() && !term.searching();
+        let count = if bar.query.is_empty() || waiting {
             String::new()
         } else if !term.searching() {
             "Bad search".into()
@@ -231,7 +238,15 @@ pub(crate) fn show_terminal(
             count_text(status.current, status.total, status.capped)
         };
         let event = terminal_find(ui, area, bar, &count, response.id);
-        apply_find(term, bar, event);
+        apply_find(term, bar, event, now);
+    }
+    if let Some(at) = bar.pending {
+        let wait = at + TYPE_PAUSE - now;
+        if wait <= 0.0 {
+            search_again(term, bar);
+        } else {
+            ui.ctx().request_repaint_after_secs(wait as f32);
+        }
     }
 
     match term.take_link_click() {
@@ -278,13 +293,20 @@ fn terminal_find(
     event
 }
 
-/// Do what the find bar asked of its terminal.
-fn apply_find(term: &mut Terminal, bar: &FindBar, event: Option<BarEvent>) {
+/// Do what the find bar asked of its terminal. Typing searches once it pauses (see
+/// [`TYPE_PAUSE`]); Enter or an arrow before then searches at once.
+fn apply_find(term: &mut Terminal, bar: &mut FindBar, event: Option<BarEvent>, now: f64) {
     match event {
-        Some(BarEvent::Edited) => search_again(term, bar),
-        Some(BarEvent::Next) => term.search_step(true),
-        Some(BarEvent::Prev) => term.search_step(false),
+        Some(BarEvent::Edited) => bar.pending = Some(now),
+        Some(step @ (BarEvent::Next | BarEvent::Prev)) => {
+            if bar.pending.is_some() {
+                search_again(term, bar);
+            } else {
+                term.search_step(step == BarEvent::Next);
+            }
+        }
         Some(BarEvent::Close) => {
+            bar.pending = None;
             let _ = term.set_search(None);
         }
         None => {}
@@ -293,7 +315,8 @@ fn apply_find(term: &mut Terminal, bar: &FindBar, event: Option<BarEvent>) {
 
 /// Search the terminal for the bar's text (or stop, for an empty box). A bad pattern shows
 /// as "Bad search" in the bar.
-pub(crate) fn search_again(term: &mut Terminal, bar: &FindBar) {
+pub(crate) fn search_again(term: &mut Terminal, bar: &mut FindBar) {
+    bar.pending = None;
     let found = (!bar.query.is_empty()).then(|| pattern(&bar.query, bar.options()));
     let _ = term.set_search(found.as_deref());
 }
@@ -514,6 +537,84 @@ mod tests {
     use super::*;
     use crate::testutil::{has_fill, has_text_color, shapes};
     use egui::ThemePreference;
+
+    /// A terminal whose program has already ended.
+    fn ended_terminal(ctx: &egui::Context) -> Terminal {
+        let (program, args) = if cfg!(windows) {
+            ("cmd.exe", ["/c", "exit"])
+        } else {
+            ("sh", ["-c", "true"])
+        };
+        let options = blaze_term::TerminalOptions {
+            program: Some(program.into()),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let term = Terminal::spawn(ctx, options).expect("spawn");
+        let start = std::time::Instant::now();
+        while term.is_running() && start.elapsed() < std::time::Duration::from_secs(15) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        term
+    }
+
+    /// One frame of a terminal with its find bar. Like Claude's terminal, it takes the
+    /// keyboard whenever nothing has it. Returns whether `key` was left for others.
+    fn terminal_frame(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        term: &mut Terminal,
+        bar: &mut FindBar,
+        key: egui::Key,
+    ) -> bool {
+        let font = TermFont::default();
+        let mut actions = Vec::new();
+        let mut left = true;
+        crate::testutil::frame_at(ctx, time, events, |ui| {
+            let grab = ui.memory(|m| m.focused().is_none());
+            show_terminal(ui, term, bar, grab, &font, None, "p", &mut actions);
+            left = ui.input(|i| i.key_pressed(key));
+        });
+        left
+    }
+
+    #[test]
+    fn esc_in_a_terminal_bar_is_used_up_when_the_terminal_takes_the_keys() {
+        let (ctx, _font) = crate::testutil::ready_ctx();
+        let mut term = ended_terminal(&ctx);
+        let mut bar = FindBar::default();
+        bar.query = "x".into();
+        bar.open_now();
+        let esc = egui::Key::Escape;
+        terminal_frame(&ctx, 1.0, vec![], &mut term, &mut bar, esc);
+        let press = egui::Event::Key {
+            key: esc,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let left = terminal_frame(&ctx, 1.1, vec![press], &mut term, &mut bar, esc);
+        assert!(!bar.open, "the bar is still open");
+        assert!(!left, "Esc went on to the terminal");
+        assert!(ctx.memory(|m| m.has_focus(TerminalView::id(&term))));
+    }
+
+    #[test]
+    fn a_terminal_bar_searches_once_typing_pauses() {
+        let (ctx, _font) = crate::testutil::ready_ctx();
+        let mut term = ended_terminal(&ctx);
+        let mut bar = FindBar::default();
+        bar.open_now();
+        let key = egui::Key::Enter;
+        terminal_frame(&ctx, 1.0, vec![], &mut term, &mut bar, key);
+        let typed = vec![egui::Event::Text("x".into())];
+        terminal_frame(&ctx, 1.1, typed, &mut term, &mut bar, key);
+        assert!(!term.searching(), "searched on the keystroke");
+        terminal_frame(&ctx, 1.6, vec![], &mut term, &mut bar, key);
+        assert!(term.searching(), "never searched");
+    }
 
     #[test]
     fn esc_in_a_terminal_bar_gives_the_keys_back() {

@@ -28,6 +28,8 @@ pub struct SearchPanel {
     pub folded: HashSet<String>,
     /// Give the search box the keyboard (with its text selected) when next drawn.
     pub focus: bool,
+    /// The search box had the keyboard at the end of the last frame.
+    pub keys: bool,
     edited_at: Option<Instant>,
     running: Option<Running>,
 }
@@ -36,6 +38,11 @@ impl SearchPanel {
     /// The query or a toggle changed: search again once typing pauses.
     pub fn edited(&mut self, now: Instant) {
         self.edited_at = Some(now);
+    }
+
+    /// Enter in the box: search now, without waiting for a pause.
+    pub fn search_now(&mut self, now: Instant) {
+        self.edited_at = Some(now.checked_sub(PAUSE).unwrap_or(now));
     }
 
     /// Start the search once typing has paused. Returns how long until it should be called
@@ -250,6 +257,7 @@ mod tests {
                 line: 1,
                 text: "x".into(),
                 ranges: vec![0..1],
+                count: 1,
             }],
         }
     }

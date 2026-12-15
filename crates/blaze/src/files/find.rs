@@ -89,7 +89,9 @@ pub fn excerpt(
 ) -> (String, Vec<Range<usize>>) {
     // Same length in bytes, so the ranges still fit.
     let spaced = line.replace('\t', " ");
-    let lead = spaced.len() - spaced.trim_start().len();
+    // Leading space is dropped, but not where a match starts in it.
+    let first = ranges.first().map_or(usize::MAX, |r| r.start);
+    let lead = (spaced.len() - spaced.trim_start().len()).min(first);
     let rest = &spaced[lead..];
     let total = rest.chars().count();
     let (start, end) = if total <= max_chars {
@@ -137,6 +139,9 @@ pub struct FindBar {
     focus: bool,
     /// The box's id, when it had the keyboard at the end of the last frame it was drawn.
     pub keys: Option<egui::Id>,
+    /// Terminals: when the text last changed (egui time, seconds). The search runs once
+    /// typing pauses.
+    pub pending: Option<f64>,
 }
 
 impl FindBar {
@@ -387,6 +392,13 @@ mod tests {
                 assert!(RegexSearch::new(&pattern).is_ok(), "{pattern}");
             }
         }
+    }
+
+    #[test]
+    fn a_match_in_the_leading_space_stays_marked() {
+        let (text, ranges) = excerpt("        x", &[0..4], 200);
+        assert_eq!(text, "        x");
+        assert_eq!(ranges, vec![0..4]);
     }
 
     #[test]

@@ -182,6 +182,16 @@ pub fn toggle_button(ui: &mut Ui, label: &str, hover: &str, on: &mut bool) -> bo
 
 /// Select all of a text box's text (with the state `TextEdit::show` gave back), e.g. when
 /// it is given the keyboard.
+/// After a row of a text box and its buttons: a click on the row (one of its buttons) leaves
+/// the keyboard in box `id`. egui takes it from the box on any click outside it, and then a
+/// terminal would take it and read the next Enter.
+pub fn keep_keys_on_click(ui: &Ui, id: egui::Id) {
+    let clicked = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
+    if clicked && ui.rect_contains_pointer(ui.min_rect()) {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+}
+
 pub fn select_all(ui: &Ui, id: egui::Id, mut state: egui::text_edit::TextEditState, text: &str) {
     state
         .cursor

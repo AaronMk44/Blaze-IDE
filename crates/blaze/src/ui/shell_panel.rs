@@ -1,6 +1,5 @@
 //! The terminal panel under Claude's terminal: plain shells in the project folder, in tabs.
 
-use blaze_term::TerminalView;
 use egui::{Frame, Margin, Panel, RichText, Stroke, Ui, vec2};
 
 use crate::app::{Action, App};
@@ -56,12 +55,17 @@ pub fn show(app: &mut App, ui: &mut Ui, project_id: &str, actions: &mut Vec<Acti
                 if !tab.term.is_running() {
                     ended_bar(ui, index, actions);
                 }
-                if focus {
-                    ui.ctx()
-                        .memory_mut(|m| m.request_focus(TerminalView::id(&tab.term)));
-                }
                 let bar = term_find.entry(tab.term.id()).or_default();
-                show_terminal(ui, &mut tab.term, bar, font, files, project_id, actions);
+                show_terminal(
+                    ui,
+                    &mut tab.term,
+                    bar,
+                    focus,
+                    font,
+                    files,
+                    project_id,
+                    actions,
+                );
             });
         });
     let height = shown.response.rect.height();

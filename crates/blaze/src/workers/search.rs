@@ -32,6 +32,8 @@ pub struct LineHit {
     pub text: String,
     /// Where the matches are in `text`.
     pub ranges: Vec<Range<usize>>,
+    /// Matches on the line, including any cut off from `text`.
+    pub count: usize,
 }
 
 /// A file's matching lines.
@@ -43,9 +45,9 @@ pub struct FileHits {
 }
 
 impl FileHits {
-    /// Matches in the file (a line can have several).
+    /// Matches in the file (a line can have several, not all of them in its excerpt).
     pub fn count(&self) -> usize {
-        self.lines.iter().map(|l| l.ranges.len()).sum()
+        self.lines.iter().map(|l| l.count).sum()
     }
 }
 
@@ -128,11 +130,13 @@ fn search_file(path: &Path, regex: &Regex, room: usize) -> Option<(Vec<LineHit>,
         ranges.truncate(room - count);
         count += ranges.len();
         if !ranges.is_empty() {
+            let count = ranges.len();
             let (text, ranges) = excerpt(line, &ranges, EXCERPT_CHARS);
             lines.push(LineHit {
                 line: i as u32 + 1,
                 text,
                 ranges,
+                count,
             });
         }
         if more {
@@ -203,6 +207,14 @@ mod tests {
     }
 
     #[test]
+    fn every_match_on_a_long_line_is_counted() {
+        let t = TempDir::new("search-long-line");
+        fs::write(t.path().join("a.txt"), "needle ".repeat(101)).unwrap();
+        let (hits, _) = run(t.path(), &needle());
+        assert_eq!(hits[0].count(), 101);
+    }
+
+    #[test]
     fn matches_come_grouped_by_file_in_path_order() {
         let t = TempDir::new("search-order");
         fs::create_dir_all(t.path().join("a")).unwrap();
@@ -220,6 +232,7 @@ mod tests {
                 line: 1,
                 text: "x needle".into(),
                 ranges: vec![2..8],
+                count: 1,
             }
         );
     }
