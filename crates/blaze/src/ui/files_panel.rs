@@ -524,7 +524,10 @@ fn code_view(
         return note(ui, "Loading…");
     };
     // Only text has lines to go to; previews ignore the line.
-    if !matches!(file.content.as_deref(), None | Some(Content::Text(_))) {
+    if !matches!(
+        file.content.as_deref(),
+        None | Some(Content::Text(_) | Content::Markdown { .. })
+    ) {
         file.goto_line = None;
     }
     if let Some(Content::Preview { kind, size, .. }) = file.content.as_deref() {
@@ -545,7 +548,8 @@ fn code_view(
         }
         Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
         Some(Content::Preview { .. } | Content::Table { .. }) => {} // drawn above
-        Some(Content::Text(text)) => {
+        // Shown as text until the Markdown preview is drawn (next task).
+        Some(Content::Text(text) | Content::Markdown { text, .. }) => {
             let jump = file.goto_line.take();
             if let Some(line) = jump {
                 file.mark = Some((line, std::time::Instant::now()));

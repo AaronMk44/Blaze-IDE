@@ -49,6 +49,8 @@ tauri-winrt-notification = "0.8"
 
 # File previews
 csv = "1.4"
+# Markdown files shown rendered (no HTML output needed).
+pulldown-cmark = { version = "0.13", default-features = false }
 egui_extras = { version = "0.38", default-features = false }
 hayro = { version = "0.9", features = ["embed-fonts"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }

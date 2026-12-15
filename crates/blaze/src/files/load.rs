@@ -4,6 +4,7 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 
+use super::markdown::{self, Doc, is_markdown};
 use super::table::{Table, separator};
 use crate::preview::{PreviewKind, preview_kind};
 
@@ -29,6 +30,11 @@ pub enum Content {
         table: Table,
         text: TextFile,
     },
+    /// A Markdown file: its blocks, and its text for the "Text" view.
+    Markdown {
+        doc: Doc,
+        text: TextFile,
+    },
     Binary {
         size: u64,
     },
@@ -46,6 +52,7 @@ impl Content {
             Content::Text(file) => Some(file),
             Content::Preview { source, .. } => source.as_ref(),
             Content::Table { text, .. } => Some(text),
+            Content::Markdown { text, .. } => Some(text),
             _ => None,
         }
     }
@@ -72,6 +79,16 @@ pub struct TextFile {
 impl TextFile {
     pub fn line(&self, i: usize) -> &str {
         &self.text[self.lines[i].clone()]
+    }
+
+    /// The line and byte column of a byte offset in `text`.
+    pub fn position(&self, offset: usize) -> (usize, usize) {
+        let line = self
+            .lines
+            .partition_point(|r| r.start <= offset)
+            .saturating_sub(1);
+        let start = self.lines.get(line).map_or(0, |r| r.start);
+        (line, offset.saturating_sub(start))
     }
 }
 
@@ -128,6 +145,13 @@ fn load_text(path: &Path, limits: &Limits) -> Content {
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
     let mut file = text_file(raw);
     file.highlight = bytes.len() as u64 <= limits.highlight;
+    // Bigger ones stay text: drawing them as a preview would be slow.
+    if is_markdown(path) && file.highlight {
+        return Content::Markdown {
+            doc: markdown::parse(&file),
+            text: file,
+        };
+    }
     let first_line = raw.lines().next().unwrap_or("");
     match separator(path, first_line) {
         Some(sep) => Content::Table {
@@ -138,7 +162,7 @@ fn load_text(path: &Path, limits: &Limits) -> Content {
     }
 }
 
-fn text_file(raw: &str) -> TextFile {
+pub(crate) fn text_file(raw: &str) -> TextFile {
     let mut text = String::with_capacity(raw.len());
     let mut lines = Vec::new();
     let mut longest = 0;
@@ -375,5 +399,26 @@ mod tests {
         assert_eq!(format_size(3_500), "3.4 KB");
         assert_eq!(format_size(1_250_000), "1.2 MB");
         assert_eq!(format_size(2_147_483_648), "2.0 GB");
+    }
+
+    #[test]
+    fn markdown_loads_with_its_text() {
+        let t = TempDir::new("load-md");
+        let path = t.path().join("x.md");
+        fs::write(&path, "# Hi\n").unwrap();
+        let content = load(&path);
+        assert!(matches!(content, Content::Markdown { .. }), "{content:?}");
+        assert!(content.text().is_some());
+    }
+
+    #[test]
+    fn a_huge_markdown_file_opens_as_text() {
+        let t = TempDir::new("load-md-huge");
+        let path = t.path().join("x.md");
+        fs::write(&path, "# twenty bytes long\n").unwrap();
+        assert!(matches!(
+            load_with_limits(&path, &limits(10, 1000, 1000)),
+            Content::Text(_)
+        ));
     }
 }

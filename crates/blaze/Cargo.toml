@@ -23,6 +23,7 @@ image.workspace = true
 log.workspace = true
 notify.workspace = true
 pollster.workspace = true
+pulldown-cmark.workspace = true
 resvg.workspace = true
 rfd.workspace = true
 roxmltree.workspace = true
