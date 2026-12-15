@@ -137,8 +137,7 @@ fn load_text(path: &Path, limits: &Limits) -> Content {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Content::Missing,
         Err(e) => return Content::Error(e.to_string()),
     };
-    // Same test git uses: a NUL byte near the start means binary.
-    if bytes[..bytes.len().min(8000)].contains(&0) {
+    if looks_binary(&bytes) {
         return Content::Binary {
             size: bytes.len() as u64,
         };
@@ -162,6 +161,11 @@ fn load_text(path: &Path, limits: &Limits) -> Content {
         },
         None => Content::Text(file),
     }
+}
+
+/// Same test git uses: a NUL byte near the start means binary.
+pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8000)].contains(&0)
 }
 
 pub(crate) fn text_file(raw: &str) -> TextFile {

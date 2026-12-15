@@ -87,7 +87,7 @@ const DEBOUNCE: Duration = Duration::from_millis(200);
 /// ...or at least this often while it keeps changing.
 const MAX_DELAY: Duration = Duration::from_secs(1);
 /// Quick-open lists at most this many files.
-const ALL_FILES_CAP: usize = 20_000;
+pub(crate) const ALL_FILES_CAP: usize = 20_000;
 
 pub fn spawn(ctx: egui::Context) -> FilesWorker {
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
