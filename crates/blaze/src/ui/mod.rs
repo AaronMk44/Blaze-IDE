@@ -9,6 +9,7 @@ pub mod files_panel;
 pub mod git_tab;
 pub mod preview;
 pub mod quick_open;
+pub mod search_tab;
 pub mod server_form;
 pub mod servers;
 pub mod session_view;

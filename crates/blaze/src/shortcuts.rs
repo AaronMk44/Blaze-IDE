@@ -17,6 +17,32 @@ pub enum Shortcut {
     NextRunning,
     /// Show or hide the terminal panel (Ctrl+`).
     ToggleShells,
+    /// Ctrl+Shift+F: find in the terminal that has the keyboard, else in files.
+    Search,
+    /// Ctrl+F: find in a code tab.
+    Find,
+}
+
+/// Where a find shortcut searches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindIn {
+    /// The terminal that has the keyboard.
+    Terminal,
+    /// The project's files (the Search tab).
+    Files,
+    /// The code tab in front.
+    Tab,
+}
+
+/// Where `shortcut` finds, by who has the keyboard. None for other shortcuts. (Ctrl+F only
+/// arrives with a terminal focused on macOS, where Cmd never reaches the terminal.)
+pub fn find_in(shortcut: Shortcut, terminal_has_keys: bool) -> Option<FindIn> {
+    match (shortcut, terminal_has_keys) {
+        (Shortcut::Search | Shortcut::Find, true) => Some(FindIn::Terminal),
+        (Shortcut::Search, false) => Some(FindIn::Files),
+        (Shortcut::Find, false) => Some(FindIn::Tab),
+        _ => None,
+    }
 }
 
 /// Take this frame's shortcuts out of the input, so the terminal doesn't also get them.
@@ -39,6 +65,11 @@ pub fn take(ctx: &Context, terminal_has_keys: bool) -> Vec<Shortcut> {
             if take(ctrl_shift, key) || (!terminal_keeps_ctrl && take(ctrl, key)) {
                 found.push(shortcut);
             }
+        }
+        if take(ctrl_shift, Key::F) {
+            found.push(Shortcut::Search);
+        } else if !terminal_keeps_ctrl && take(ctrl, Key::F) {
+            found.push(Shortcut::Find);
         }
         // With Shift held, most layouts report `{` and `}` rather than `[` and `]`.
         if take(ctrl_shift, Key::OpenBracket) | take(ctrl_shift, Key::OpenCurlyBracket) {
@@ -191,6 +222,32 @@ mod tests {
             assert_eq!(taken, [Shortcut::PrevRunning, Shortcut::NextRunning]);
             assert_eq!(left, 0);
         }
+    }
+
+    #[test]
+    fn ctrl_shift_f_is_taken_even_when_a_terminal_has_the_keys() {
+        let (taken, left) = press(&[(Modifiers::COMMAND | Modifiers::SHIFT, Key::F)], true);
+        assert_eq!(taken, [Shortcut::Search]);
+        assert_eq!(left, 0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn ctrl_f_stays_with_a_terminal_that_has_the_keys() {
+        let (taken, left) = press(&[(Modifiers::COMMAND, Key::F)], true);
+        assert_eq!(taken, []);
+        assert_eq!(left, 1);
+        let (taken, _) = press(&[(Modifiers::COMMAND, Key::F)], false);
+        assert_eq!(taken, [Shortcut::Find]);
+    }
+
+    #[test]
+    fn find_goes_where_the_keyboard_is() {
+        assert_eq!(find_in(Shortcut::Search, true), Some(FindIn::Terminal));
+        assert_eq!(find_in(Shortcut::Search, false), Some(FindIn::Files));
+        assert_eq!(find_in(Shortcut::Find, true), Some(FindIn::Terminal));
+        assert_eq!(find_in(Shortcut::Find, false), Some(FindIn::Tab));
+        assert_eq!(find_in(Shortcut::NewSession, false), None);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::memory::MemoryMeter;
 use crate::notify::{self, Notifier};
 use crate::project_info;
 use crate::shells::Tabs;
-use crate::shortcuts::{self, Shortcut};
+use crate::shortcuts::{self, FindIn, Shortcut};
 use crate::ssh::command::{Helper, ssh_options, ssh_program};
 use crate::ssh::form::{ServerForm, SnippetForm};
 use crate::ssh::token::Token;
@@ -188,6 +188,8 @@ pub enum Action {
     OpenFileAt(PathBuf, Option<u32>),
     /// Terminal link: open a web address in the default browser.
     OpenWeb(String),
+    /// Open the active project's Search tab with its box ready to type in.
+    FindInFiles,
     /// Ctrl is held over a terminal: get the project's file list if it is missing or old,
     /// so paths to files can be links.
     WantFileIndex(String),
@@ -634,6 +636,34 @@ impl App {
         }
     }
 
+    /// Take what each project's search found, and start searches once typing pauses. A
+    /// closed Search tab stops its search.
+    fn tick_search(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        for pf in self.files.values_mut() {
+            if !pf.has_search_tab() {
+                pf.search.stop();
+                continue;
+            }
+            pf.search.poll();
+            if let Some(wait) = pf.search.tick(&pf.tree.root, now, ctx) {
+                ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    /// Show the active project's Search tab (opening the right panel), ready to type in.
+    fn find_in_files(&mut self) {
+        if !self.cfg.ui.right_open {
+            self.cfg.ui.right_open = true;
+            self.cfg_dirty = true;
+        }
+        if let Some(pf) = self.active_files() {
+            pf.show_search();
+            pf.search.focus = true;
+        }
+    }
+
     /// Something done in the active project's Git tab.
     fn git_action(&mut self, ctx: &egui::Context, action: GitAction) {
         let Some(id) = self.cfg.ui.active_project.clone() else {
@@ -954,6 +984,7 @@ impl App {
             }
             Action::OpenFile(path) => self.open_file_at(path, None),
             Action::OpenFileAt(path, line) => self.open_file_at(path, line),
+            Action::FindInFiles => self.find_in_files(),
             Action::OpenWeb(url) => {
                 if let Some(mut command) = browser_command(&url)
                     && let Err(e) = command.spawn()
@@ -1336,7 +1367,8 @@ impl App {
         {
             return;
         }
-        for shortcut in shortcuts::take(ctx, self.terminal_has_keys(ctx)) {
+        let has_keys = self.terminal_has_keys(ctx);
+        for shortcut in shortcuts::take(ctx, has_keys) {
             // SSH mode shows no projects, Claude sessions or code tabs: only the right
             // panel's toggle applies there.
             if self.cfg.ui.mode == Mode::Ssh {
@@ -1372,6 +1404,11 @@ impl App {
                 Shortcut::PrevRunning => self.step_running(false),
                 Shortcut::NextRunning => self.step_running(true),
                 Shortcut::ToggleShells => self.apply(ctx, Action::ToggleShells),
+                Shortcut::Search | Shortcut::Find => {
+                    if shortcuts::find_in(shortcut, has_keys) == Some(FindIn::Files) {
+                        self.find_in_files();
+                    }
+                }
             }
         }
     }
@@ -1646,6 +1683,7 @@ impl eframe::App for App {
         self.drain_preview_events();
         self.prepare_files();
         self.tick_git(&ctx);
+        self.tick_search(&ctx);
         self.poll_picker();
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);

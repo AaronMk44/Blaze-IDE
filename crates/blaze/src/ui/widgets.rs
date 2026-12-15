@@ -140,6 +140,55 @@ pub fn plus_button(ui: &mut Ui) -> Response {
     response.on_hover_text("Add project")
 }
 
+/// Size of the magnifier drawn on search buttons and boxes.
+pub const MAGNIFIER_RADIUS: f32 = 4.5;
+
+/// A magnifying glass: a ring with a handle down to the right.
+pub fn magnifier(painter: &Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.3, color);
+    painter.circle_stroke(center, MAGNIFIER_RADIUS, stroke);
+    painter.line_segment([center + vec2(3.3, 3.3), center + vec2(6.5, 6.5)], stroke);
+}
+
+/// A small on/off button with a short label ("Aa"), filled while on. True when clicked.
+pub fn toggle_button(ui: &mut Ui, label: &str, hover: &str, on: &mut bool) -> bool {
+    let t = colors(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+    let painter = ui.painter();
+    let (fill, text) = if *on {
+        (t.accent, t.on_accent)
+    } else if response.hovered() {
+        (t.bg_hover, t.text)
+    } else {
+        (Color32::TRANSPARENT, t.text_secondary)
+    };
+    painter.rect_filled(rect, 4, fill);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        mono_font(SMALL_SIZE),
+        text,
+    );
+    let clicked = response.clicked();
+    if clicked {
+        *on = !*on;
+    }
+    response
+        .on_hover_text(hover)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    clicked
+}
+
+/// Select all of a text box's text (with the state `TextEdit::show` gave back), e.g. when
+/// it is given the keyboard.
+pub fn select_all(ui: &Ui, id: egui::Id, mut state: egui::text_edit::TextEditState, text: &str) {
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
+    state.store(ui.ctx(), id);
+}
+
 /// "×" close button.
 pub fn close_button(ui: &mut Ui) -> Response {
     let t = colors(ui);
@@ -244,10 +293,7 @@ pub fn search_field(ui: &mut Ui, text: &mut String, width: f32) -> Response {
             .desired_width(width),
     );
     let c = pos2(response.rect.left() + 16.0, response.rect.center().y - 1.0);
-    let stroke = Stroke::new(1.3, t.text_faint);
-    ui.painter().circle_stroke(c, 4.5, stroke);
-    ui.painter()
-        .line_segment([c + vec2(3.3, 3.3), c + vec2(6.5, 6.5)], stroke);
+    magnifier(ui.painter(), c, t.text_faint);
     response
 }
 

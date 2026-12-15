@@ -221,6 +221,9 @@ pub struct Colors {
     pub code_type: Color32,
     pub code_function: Color32,
     pub selection: Color32,
+    /// Behind text a search found, and behind the match a find bar is on.
+    pub find_match: Color32,
+    pub find_current: Color32,
     pub canvas: Color32,
     pub banner: Color32,
     pub backdrop: Color32,
@@ -266,6 +269,8 @@ pub const DARK: Colors = Colors {
     code_type: hex(0x7FAEE6),
     code_function: hex(0xE6C580),
     selection: hex(0x2F4466),
+    find_match: hex(0x5C4B1A),
+    find_current: hex(0x9A6B12),
     // Behind PDF pages and pictures.
     canvas: hex(0x0F1012),
     banner: hex(0x1C1D21),
@@ -313,6 +318,8 @@ pub const LIGHT: Colors = Colors {
     code_type: hex(0x2C62A0),
     code_function: hex(0x80600E),
     selection: hex(0xCFE0F7),
+    find_match: hex(0xFBE7A6),
+    find_current: hex(0xF2B93B),
     canvas: hex(0xE6E3DE),
     // Only drawn inside the dark terminal frame.
     banner: hex(0x1C1D21),
@@ -342,6 +349,19 @@ pub fn use_dark(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_colours_stand_out_from_selection_in_both_themes() {
+        for c in [DARK, LIGHT] {
+            let others = [c.find_current, c.selection, c.bg_selected];
+            assert!(!others.contains(&c.find_match), "dark: {}", c.dark);
+            assert!(
+                ![c.selection, c.bg_selected].contains(&c.find_current),
+                "dark: {}",
+                c.dark
+            );
+        }
+    }
 
     #[test]
     fn dark_colors_are_todays() {

@@ -50,6 +50,10 @@ prints a made-up conversation, not Claude Code itself.
   shown greyed. Right-click a file or folder (or a tab) to add it to the Claude session on screen
   (`@path`), open it in your editor, reveal it in Explorer / Finder, or copy its path. In a file,
   click line numbers (Shift+click for a range) to add just those lines to Claude.
+- Find in files: Ctrl+Shift+F, or the magnifier in the files header, opens a Search tab. It
+  searches as you type (match case, whole word and regular expression are toggles), skips
+  files git ignores, binary files and files over 2 MB, and groups matches by file. Click a
+  match to open the file at that line.
 - Previews: images (PNG, JPEG, GIF, WebP, BMP, ICO) and SVG show as pictures you can zoom
   (Fit, 1:1, −/+, Ctrl+wheel). PDFs show their pages. CSV and TSV files show as a table.
   Word (.docx) and PowerPoint (.pptx) files show as a readable outline. Markdown files show
@@ -134,6 +138,7 @@ Ctrl is Cmd on macOS.
 | Ctrl+1 … Ctrl+9 | Switch to project 1 … 9 |
 | Ctrl+B | Show or hide the files panel (the snippets panel in SSH mode) |
 | Ctrl+W | Close the code tab in front |
+| Ctrl+Shift+F | Find in files, or in the terminal that has the keyboard |
 | Ctrl+Shift+[ / ] | Previous / next running session, across projects |
 | Ctrl+click | Open the web link or project file under the mouse in a session (Cmd+click on macOS) |
 

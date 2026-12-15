@@ -19,11 +19,12 @@ use crate::files::highlight::{Span, Token};
 use crate::files::line_pick::LinePick;
 use crate::files::load::{Content, TextFile, format_size};
 use crate::files::project::{OpenFile, ProjectFiles, Tab as CodeTab};
+use crate::files::search::SearchPanel;
 use crate::files::tree::{DirListing, Row, RowKind};
 use crate::git::state::{GitAction, GitPanel};
 use crate::theme::*;
 use crate::ui::file_menu::{self, MenuContext};
-use crate::ui::widgets::{branch_icon, note, one_line, section_label};
+use crate::ui::widgets::{branch_icon, magnifier, note, one_line, section_label};
 use crate::workers::preview::Want;
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -123,6 +124,10 @@ fn header(ui: &mut Ui, changed: usize, branch: Option<&str>, actions: &mut Vec<A
             ui.horizontal_centered(|ui| {
                 ui.label(section_label("Files", t));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if search_button(ui).clicked() {
+                        actions.push(Action::FindInFiles);
+                    }
+                    ui.add_space(4.0);
                     let mut open = branch_button(ui, branch).clicked();
                     if changed > 0 {
                         ui.add_space(10.0);
@@ -144,6 +149,19 @@ fn header(ui: &mut Ui, changed: usize, branch: Option<&str>, actions: &mut Vec<A
                 });
             });
         });
+}
+
+/// A magnifier that opens find in files.
+fn search_button(ui: &mut Ui) -> egui::Response {
+    let t = colors(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, RADIUS, t.bg_hover);
+    }
+    magnifier(ui.painter(), rect.center() - vec2(1.5, 1.5), t.text_muted);
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Find in files (Ctrl+Shift+F)")
 }
 
 /// The branch icon and the branch's name, as one button.
@@ -312,7 +330,7 @@ fn tree_row(
 }
 
 /// "›" when closed, "⌄" when open, drawn with lines.
-fn chevron(painter: &egui::Painter, c: egui::Pos2, open: bool, t: &Colors) {
+pub(crate) fn chevron(painter: &egui::Painter, c: egui::Pos2, open: bool, t: &Colors) {
     let stroke = Stroke::new(1.3, t.text_faint);
     let points = if open {
         [
@@ -349,6 +367,7 @@ fn tabs(
     let mut viewer = CodeTabs {
         open: &mut pf.open,
         git: &mut pf.git,
+        search: &mut pf.search,
         root: &pf.tree.root,
         menu,
         font,
@@ -383,6 +402,7 @@ fn tabs(
 struct CodeTabs<'a> {
     open: &'a mut HashMap<PathBuf, OpenFile>,
     git: &'a mut GitPanel,
+    search: &'a mut SearchPanel,
     root: &'a Path,
     menu: &'a MenuContext<'a>,
     font: &'a TermFont,
@@ -410,6 +430,7 @@ impl TabViewer for CodeTabs<'_> {
                 |n| n.to_string_lossy().into_owned(),
             ),
             CodeTab::Git => "Git".to_owned(),
+            CodeTab::Search => "Search".to_owned(),
             CodeTab::Diff => self.git.diff_title(),
         };
         RichText::new(name).size(MONO_SIZE).into()
@@ -432,6 +453,9 @@ impl TabViewer for CodeTabs<'_> {
                 self.actions.extend(git.into_iter().map(Action::Git));
             }
             CodeTab::Diff => crate::ui::diff_view::show(ui, self.git.shown.as_ref()),
+            CodeTab::Search => {
+                crate::ui::search_tab::show(ui, self.root, self.search, self.actions);
+            }
         }
     }
 
@@ -1082,6 +1106,29 @@ mod tests {
         let texts = header_texts(Some("main"));
         assert!(texts.contains(&"main".to_owned()), "{texts:?}");
         assert!(texts.contains(&"FILES".to_owned()), "{texts:?}");
+    }
+
+    #[test]
+    fn the_header_search_button_opens_find_in_files() {
+        let (ctx, _font) = crate::testutil::ready_ctx();
+        crate::theme::apply_style(&ctx, egui::ThemePreference::Dark);
+        let mut actions = Vec::new();
+        let shapes =
+            crate::testutil::frame_at(&ctx, 1.0, vec![], |ui| header(ui, 0, None, &mut actions));
+        let center = crate::testutil::flat_shapes(&shapes)
+            .into_iter()
+            .find_map(|s| match s {
+                egui::Shape::Circle(c) if c.radius == crate::ui::widgets::MAGNIFIER_RADIUS => {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .expect("the magnifier is drawn");
+        crate::testutil::click(&ctx, center, |ui| header(ui, 0, None, &mut actions));
+        assert!(
+            actions.iter().any(|a| matches!(a, Action::FindInFiles)),
+            "no FindInFiles"
+        );
     }
 
     #[test]

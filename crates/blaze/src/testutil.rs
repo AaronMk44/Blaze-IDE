@@ -78,6 +78,10 @@ pub fn shapes(preference: egui::ThemePreference, f: impl FnMut(&mut egui::Ui)) -
 }
 
 /// Every shape, with `Shape::Vec`s opened up.
+pub fn flat_shapes(shapes: &[egui::Shape]) -> Vec<&egui::Shape> {
+    flat(shapes)
+}
+
 fn flat(shapes: &[egui::Shape]) -> Vec<&egui::Shape> {
     let mut out = Vec::new();
     for shape in shapes {
@@ -134,6 +138,48 @@ pub fn has_text_color(shapes: &[egui::Shape], color: egui::Color32) -> bool {
             let own = section.format.color;
             own == color || (own == egui::Color32::PLACEHOLDER && t.fallback_color == color)
         })
+    })
+}
+
+/// One frame of `f` in an 800×900 window with these events, `time` seconds in. Returns the
+/// painted shapes.
+pub fn frame_at(
+    ctx: &egui::Context,
+    time: f64,
+    events: Vec<egui::Event>,
+    f: impl FnMut(&mut egui::Ui),
+) -> Vec<egui::Shape> {
+    let input = egui::RawInput {
+        time: Some(time),
+        events,
+        ..tab_input()
+    };
+    let mut output = ctx.run_ui(input, f);
+    output.textures_delta.clear();
+    output.shapes.into_iter().map(|s| s.shape).collect()
+}
+
+/// Move to `pos`, then press and let go of the main button there: three frames of `f`.
+pub fn click(ctx: &egui::Context, pos: egui::Pos2, mut f: impl FnMut(&mut egui::Ui)) {
+    let t = ctx.input(|i| i.time) + 1.0;
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame_at(ctx, t, vec![egui::Event::PointerMoved(pos)], &mut f);
+    frame_at(ctx, t + 0.1, vec![button(true)], &mut f);
+    frame_at(ctx, t + 0.2, vec![button(false)], &mut f);
+}
+
+/// The middle of the painted text that reads exactly `text`.
+pub fn text_center(shapes: &[egui::Shape], text: &str) -> Option<egui::Pos2> {
+    flat(shapes).into_iter().find_map(|s| match s {
+        egui::Shape::Text(t) if t.galley.text() == text => {
+            Some(t.pos + t.galley.rect.center().to_vec2())
+        }
+        _ => None,
     })
 }
 

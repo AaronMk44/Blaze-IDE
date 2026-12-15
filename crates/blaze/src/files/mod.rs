@@ -11,5 +11,6 @@ pub mod listing;
 pub mod load;
 pub mod markdown;
 pub mod project;
+pub mod search;
 pub mod table;
 pub mod tree;

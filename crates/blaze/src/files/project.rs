@@ -13,6 +13,7 @@ use super::highlight::Span;
 use super::line_pick::LinePick;
 use super::listing::{AllFiles, from_relative, to_relative};
 use super::load::Content;
+use super::search::SearchPanel;
 use super::tree::FileTree;
 use crate::config::OpenTabs;
 use crate::git::state::GitPanel;
@@ -27,6 +28,8 @@ pub enum Tab {
     Git,
     /// The diff of the file last clicked in the Git tab.
     Diff,
+    /// Find in files (not saved across restarts).
+    Search,
 }
 
 /// Of the Diff tab's first split, the part the tabs above it keep.
@@ -72,6 +75,8 @@ pub struct ProjectFiles {
     /// The Git tab's state (kept even while the tab is closed: the FILES header shows the
     /// branch).
     pub git: GitPanel,
+    /// The Search tab's state (kept while the tab is closed, for its last query).
+    pub search: SearchPanel,
     /// Every file in the project, for quick-open.
     pub index: Option<Arc<AllFiles>>,
     /// No file came or went since the index was asked for.
@@ -83,6 +88,7 @@ impl ProjectFiles {
     pub fn new(root: PathBuf) -> Self {
         Self {
             git: GitPanel::new(root.clone()),
+            search: SearchPanel::default(),
             tree: FileTree::new(root),
             dock: DockState::new(Vec::new()),
             open: HashMap::new(),
@@ -134,6 +140,18 @@ impl ProjectFiles {
 
     pub fn has_git_tab(&self) -> bool {
         self.dock.find_tab(&Tab::Git).is_some()
+    }
+
+    /// Open the Search tab in the focused part, or bring it to the front.
+    pub fn show_search(&mut self) {
+        if !self.has_search_tab() {
+            self.dock.push_to_focused_leaf(Tab::Search);
+        }
+        self.bring_to_front(&Tab::Search);
+    }
+
+    pub fn has_search_tab(&self) -> bool {
+        self.dock.find_tab(&Tab::Search).is_some()
     }
 
     /// Show the Diff tab. The first time, the tab area splits: what was there stays on top
@@ -722,6 +740,25 @@ mod tests {
         assert_eq!(leaves(&pf), 1);
         pf.show_diff();
         assert_eq!(leaves(&pf), 2);
+    }
+
+    #[test]
+    fn the_search_tab_opens_once_and_is_not_saved() {
+        let mut pf = ProjectFiles::new(PathBuf::from("/p"));
+        pf.open_file(PathBuf::from("/p/a.rs"));
+        pf.show_search();
+        pf.show_search();
+        let count = pf
+            .dock
+            .iter_all_tabs()
+            .filter(|(_, t)| **t == Tab::Search)
+            .count();
+        assert_eq!(count, 1);
+        assert!(pf.has_search_tab());
+        let saved = pf.saved_tabs();
+        let mut again = ProjectFiles::new(PathBuf::from("/p"));
+        again.restore_tabs(&saved);
+        assert!(!again.has_search_tab());
     }
 
     #[test]
