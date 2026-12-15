@@ -26,7 +26,7 @@ use crate::workers::preview::Want;
 pub const COLUMN: f32 = 720.0;
 const BODY_SIZE: f32 = UI_SIZE;
 /// Indent per list level.
-const LIST_INDENT: f32 = 18.0;
+pub(super) const LIST_INDENT: f32 = 18.0;
 const CELL_PAD: Vec2 = vec2(8.0, 5.0);
 
 /// "Word · 2,340 words · outline view" / "PowerPoint · 14 slides · outline view".
@@ -124,42 +124,17 @@ pub fn show(
         Outline::Document(blocks) => blocks.len(),
         Outline::Slides(slides) => slides.len(),
     };
-    ScrollArea::vertical()
-        .id_salt(Id::unique(("preview-outline", path)))
-        .auto_shrink(false)
-        .show_viewport(ui, |ui, viewport| {
-            let room = ui.available_width();
-            let width = (room - 32.0).clamp(80.0, COLUMN);
-            let side = ((room - width) / 2.0).max(0.0);
-            if cache.width != width || cache.items.len() != items {
-                cache.width = width;
-                cache.items = draw.measure(ui, outline, width);
-            }
-            let total = TOP_GAP + cache.items.iter().sum::<f32>() + BOTTOM_GAP;
-            let (rect, _) = ui.allocate_exact_size(vec2(room, total), Sense::hover());
-            // Items in view, and one view height either side so pictures load early.
-            let near = viewport.expand2(vec2(0.0, viewport.height()));
-            let mut top = TOP_GAP;
-            for (i, height) in cache.items.iter_mut().enumerate() {
-                if top + *height >= near.top() && top <= near.bottom() {
-                    let min = rect.min + vec2(side, top);
-                    let mut item = ui.new_child(
-                        UiBuilder::new()
-                            .id_salt(("outline-item", i))
-                            .max_rect(Rect::from_min_size(min, vec2(width, f32::INFINITY)))
-                            .layout(Layout::top_down(Align::Min)),
-                    );
-                    draw.item(&mut item, outline, i);
-                    let drawn = item.cursor().top() - min.y;
-                    // A picture's shape is known only once it arrives.
-                    if (drawn - *height).abs() > 0.5 {
-                        *height = drawn;
-                        ui.ctx().request_repaint();
-                    }
-                }
-                top += *height;
-            }
-        });
+    column(
+        ui,
+        Id::unique(("preview-outline", path)),
+        &mut cache,
+        items,
+        None,
+        &mut |ui, i, measuring| {
+            draw.measuring = measuring;
+            draw.item(ui, outline, i);
+        },
+    );
     ui.data_mut(|d| d.insert_temp(cache_id, cache));
 
     // One ask per picture, at the biggest size it's shown at.
@@ -189,14 +164,99 @@ pub fn show(
 const TOP_GAP: f32 = 16.0;
 const BOTTOM_GAP: f32 = 24.0;
 
+/// Draws items `0..count` in a column at most [`COLUMN`] wide, centred in a vertical scroll
+/// area with id `id`. Heights are measured unseen once per width (the caller starts a new
+/// `cache` when the file changes); only items within one view height of the view are drawn.
+/// `draw(ui, i, measuring)` draws item `i`. `scroll_to`: put item `i` at the top. Returns
+/// false if that couldn't be done yet (heights not measured), so the caller asks again.
+pub(super) fn column(
+    ui: &mut Ui,
+    id: Id,
+    cache: &mut Heights,
+    count: usize,
+    scroll_to: Option<usize>,
+    draw: &mut dyn FnMut(&mut Ui, usize, bool),
+) -> bool {
+    let mut area = ScrollArea::vertical().id_salt(id).auto_shrink(false);
+    let mut scrolled = false;
+    if let Some(i) = scroll_to
+        && cache.items.len() == count
+    {
+        let i = i.min(count.saturating_sub(1));
+        area = area.vertical_scroll_offset(TOP_GAP + cache.items[..i].iter().sum::<f32>());
+        scrolled = true;
+    }
+    area.show_viewport(ui, |ui, viewport| {
+        let room = ui.available_width();
+        let width = (room - 32.0).clamp(80.0, COLUMN);
+        let side = ((room - width) / 2.0).max(0.0);
+        if cache.width != width || cache.items.len() != count {
+            cache.width = width;
+            cache.items = measure(ui, width, count, draw);
+        }
+        let total = TOP_GAP + cache.items.iter().sum::<f32>() + BOTTOM_GAP;
+        let (rect, _) = ui.allocate_exact_size(vec2(room, total), Sense::hover());
+        // Items in view, and one view height either side so pictures load early.
+        let near = viewport.expand2(vec2(0.0, viewport.height()));
+        let mut top = TOP_GAP;
+        for (i, height) in cache.items.iter_mut().enumerate() {
+            if top + *height >= near.top() && top <= near.bottom() {
+                let min = rect.min + vec2(side, top);
+                let mut item = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("outline-item", i))
+                        .max_rect(Rect::from_min_size(min, vec2(width, f32::INFINITY)))
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                draw(&mut item, i, false);
+                let drawn = item.cursor().top() - min.y;
+                // A picture's shape is known only once it arrives.
+                if (drawn - *height).abs() > 0.5 {
+                    *height = drawn;
+                    ui.ctx().request_repaint();
+                }
+            }
+            top += *height;
+        }
+    });
+    scrolled
+}
+
+/// Every item's height at `width`, found by laying them out unseen.
+fn measure(
+    ui: &mut Ui,
+    width: f32,
+    count: usize,
+    draw: &mut dyn FnMut(&mut Ui, usize, bool),
+) -> Vec<f32> {
+    let mut unseen = ui.new_child(
+        UiBuilder::new()
+            .id_salt("outline-measure")
+            .max_rect(Rect::from_min_size(
+                ui.min_rect().min,
+                vec2(width, f32::INFINITY),
+            ))
+            .layout(Layout::top_down(Align::Min))
+            .invisible(),
+    );
+    (0..count)
+        .map(|i| {
+            let top = unseen.cursor().top();
+            draw(&mut unseen, i, true);
+            unseen.cursor().top() - top
+        })
+        .collect()
+}
+
 /// Each item's height (a block, or a slide card) at one column width, so only the items in
 /// view are drawn. Also the bar text, so the words aren't counted every frame.
 #[derive(Clone, Default)]
-struct Heights {
-    version: u64,
-    bar: String,
-    width: f32,
-    items: Vec<f32>,
+/// A column's item heights at one width, and its bar text, for one version of the file.
+pub(super) struct Heights {
+    pub version: u64,
+    pub bar: String,
+    pub width: f32,
+    pub items: Vec<f32>,
 }
 
 /// Draws blocks and collects the pictures to ask for.
@@ -213,34 +273,6 @@ struct Drawer<'a> {
 }
 
 impl Drawer<'_> {
-    /// Every item's height at `width`, found by laying them out unseen.
-    fn measure(&mut self, ui: &mut Ui, outline: &Outline, width: f32) -> Vec<f32> {
-        let mut unseen = ui.new_child(
-            UiBuilder::new()
-                .id_salt("outline-measure")
-                .max_rect(Rect::from_min_size(
-                    ui.min_rect().min,
-                    vec2(width, f32::INFINITY),
-                ))
-                .layout(Layout::top_down(Align::Min))
-                .invisible(),
-        );
-        self.measuring = true;
-        let count = match outline {
-            Outline::Document(blocks) => blocks.len(),
-            Outline::Slides(slides) => slides.len(),
-        };
-        let heights = (0..count)
-            .map(|i| {
-                let top = unseen.cursor().top();
-                self.item(&mut unseen, outline, i);
-                unseen.cursor().top() - top
-            })
-            .collect();
-        self.measuring = false;
-        heights
-    }
-
     /// One top-level block, or one slide card.
     fn item(&mut self, ui: &mut Ui, outline: &Outline, i: usize) {
         let t = colors(ui);
@@ -425,7 +457,7 @@ fn paragraph(
 }
 
 /// A grid with borders; each cell's text wraps inside its column.
-fn table(ui: &mut Ui, rows: &[Vec<String>]) {
+pub(super) fn table(ui: &mut Ui, rows: &[Vec<String>]) {
     let t = colors(ui);
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     if columns == 0 {
@@ -551,23 +583,7 @@ mod tests {
         file
     }
 
-    /// A context whose fonts are in place (they take effect from the next frame).
-    fn ready_ctx() -> (egui::Context, TermFont) {
-        let ctx = egui::Context::default();
-        let font = crate::theme::install_fonts(&ctx);
-        ctx.run_ui(tab_input(), |_| {}).textures_delta.clear();
-        (ctx, font)
-    }
-
-    fn tab_input() -> egui::RawInput {
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(800.0, 900.0),
-            )),
-            ..Default::default()
-        }
-    }
+    use crate::testutil::{ready_ctx, tab_input};
 
     /// One frame of the outline in an 800×900 tab; returns every painted shape.
     fn draw_frame(

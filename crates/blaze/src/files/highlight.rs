@@ -274,6 +274,19 @@ mod tests {
     use crate::testutil::TempDir;
     use std::sync::OnceLock;
 
+    #[test]
+    fn the_highlighter_colours_fenced_code_by_its_language() {
+        let file = crate::files::load::text_file("```rust\nfn main() {}\n```\n");
+        let spans = hl()
+            .highlight(Path::new("x.md"), &file, &|| false)
+            .expect("markdown is highlighted");
+        assert!(
+            spans[1].iter().any(|s| s.token == Token::Keyword),
+            "{:?}",
+            spans[1]
+        );
+    }
+
     fn hl() -> &'static Highlighter {
         static H: OnceLock<Highlighter> = OnceLock::new();
         H.get_or_init(Highlighter::new)

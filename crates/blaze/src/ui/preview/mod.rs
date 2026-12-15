@@ -2,6 +2,7 @@
 
 pub mod bar;
 pub mod image;
+pub mod markdown;
 pub mod outline;
 pub mod pdf;
 pub mod table;

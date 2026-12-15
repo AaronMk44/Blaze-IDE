@@ -537,6 +537,9 @@ fn code_view(
     if let Some(Content::Table { .. }) = file.content.as_deref() {
         return crate::ui::preview::table::show(ui, path, file, font);
     }
+    if let Some(Content::Markdown { .. }) = file.content.as_deref() {
+        return crate::ui::preview::markdown::show(ui, path, file, font, menu, wants, actions);
+    }
     match file.content.as_deref() {
         None => note(ui, "Loading…"),
         Some(Content::Missing) => note(ui, "This file was deleted."),
@@ -547,39 +550,55 @@ fn code_view(
             note(ui, &format!("Too large to show — {}", format_size(*size)))
         }
         Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
-        Some(Content::Preview { .. } | Content::Table { .. }) => {} // drawn above
-        // Shown as text until the Markdown preview is drawn (next task).
-        Some(Content::Text(text) | Content::Markdown { text, .. }) => {
-            let jump = file.goto_line.take();
-            if let Some(line) = jump {
-                file.mark = Some((line, std::time::Instant::now()));
-            }
-            let mark = file.mark.and_then(|(line, since)| {
-                let left = 1.0 - since.elapsed().as_secs_f32() / MARK_FADE;
-                (left > 0.0).then_some((line, left))
-            });
-            if mark.is_some() {
-                ui.ctx().request_repaint();
-            } else {
-                file.mark = None;
-            }
-            let picking = Picking {
-                pick: &mut file.pick,
-                menu,
-                actions,
-            };
-            text_view(
-                ui,
-                path,
-                text,
-                file.spans.as_deref(),
-                font,
-                jump,
-                mark,
-                Some(picking),
-            );
-        }
+        Some(Content::Preview { .. } | Content::Table { .. } | Content::Markdown { .. }) => {} // drawn above
+        Some(Content::Text(_)) => text_tab(ui, path, file, font, menu, actions),
     }
+}
+
+/// A file's text as the code tab: line numbers, line picking and the right-click menu, and
+/// a jump to `goto_line` with its fading mark. Draws nothing for a file without text.
+pub(crate) fn text_tab(
+    ui: &mut Ui,
+    path: &Path,
+    file: &mut OpenFile,
+    font: &TermFont,
+    menu: &MenuContext,
+    actions: &mut Vec<Action>,
+) {
+    let Some(content) = file.content.clone() else {
+        return;
+    };
+    let Some(text) = content.text() else {
+        return;
+    };
+    let jump = file.goto_line.take();
+    if let Some(line) = jump {
+        file.mark = Some((line, std::time::Instant::now()));
+    }
+    let mark = file.mark.and_then(|(line, since)| {
+        let left = 1.0 - since.elapsed().as_secs_f32() / MARK_FADE;
+        (left > 0.0).then_some((line, left))
+    });
+    if mark.is_some() {
+        ui.ctx().request_repaint();
+    } else {
+        file.mark = None;
+    }
+    let picking = Picking {
+        pick: &mut file.pick,
+        menu,
+        actions,
+    };
+    text_view(
+        ui,
+        path,
+        text,
+        file.spans.as_deref(),
+        font,
+        jump,
+        mark,
+        Some(picking),
+    );
 }
 
 /// Scroll offset that shows `line` (1-based) a third of the way down a view `view_h` tall.
@@ -620,11 +639,7 @@ pub(crate) fn text_view(
     let digits = file.lines.len().to_string().len().max(2);
     let gutter = 16.0 + digits as f32 * char_w + 16.0;
     let code_w = file.longest.min(MAX_DRAW_CHARS) as f32 * char_w + 24.0;
-    let fonts = CodeFonts {
-        regular: mono.clone(),
-        bold: FontId::new(MONO_SIZE, font.bold.clone()),
-        italic: FontId::new(MONO_SIZE, font.italic.clone()),
-    };
+    let fonts = code_fonts(font);
 
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut area = ScrollArea::both()
@@ -717,13 +732,28 @@ fn code_line(ui: &mut Ui, rect: Rect, job: LayoutJob) -> egui::Response {
     .inner
 }
 
-struct CodeFonts {
+/// The code font in its three styles.
+pub(crate) struct CodeFonts {
     regular: FontId,
     bold: FontId,
     italic: FontId,
 }
 
-fn line_job(line: &str, spans: Option<&[Span]>, fonts: &CodeFonts, t: &Colors) -> LayoutJob {
+pub(crate) fn code_fonts(font: &TermFont) -> CodeFonts {
+    CodeFonts {
+        regular: mono_font(MONO_SIZE),
+        bold: FontId::new(MONO_SIZE, font.bold.clone()),
+        italic: FontId::new(MONO_SIZE, font.italic.clone()),
+    }
+}
+
+/// One line of code, coloured by its spans (byte offsets in the line).
+pub(crate) fn line_job(
+    line: &str,
+    spans: Option<&[Span]>,
+    fonts: &CodeFonts,
+    t: &Colors,
+) -> LayoutJob {
     let line = match line.char_indices().nth(MAX_DRAW_CHARS) {
         Some((cut, _)) => &line[..cut],
         None => line,

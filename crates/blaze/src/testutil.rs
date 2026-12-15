@@ -136,3 +136,22 @@ pub fn has_text_color(shapes: &[egui::Shape], color: egui::Color32) -> bool {
         })
     })
 }
+
+/// A context whose fonts are in place (they take effect from the next frame).
+pub fn ready_ctx() -> (egui::Context, blaze_term::TermFont) {
+    let ctx = egui::Context::default();
+    let font = crate::theme::install_fonts(&ctx);
+    ctx.run_ui(tab_input(), |_| {}).textures_delta.clear();
+    (ctx, font)
+}
+
+/// One frame's input for an 800×900 tab.
+pub fn tab_input() -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 900.0),
+        )),
+        ..Default::default()
+    }
+}
