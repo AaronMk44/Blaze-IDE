@@ -75,8 +75,10 @@ impl Watch {
         self.checked = Some(last_output);
         let screen = screen();
         self.waiting = needs_you(&screen);
-        let finished = self.working && !self.waiting;
-        self.working = !finished && is_working(&screen);
+        // Quiet with the spinner still up (a stall) is not the end of the work.
+        let still_working = is_working(&screen);
+        let finished = self.working && !self.waiting && !still_working;
+        self.working = still_working;
         Tick {
             started: self.waiting,
             finished,
@@ -105,15 +107,50 @@ pub fn alert(tick: &Tick, in_view: bool) -> Option<Alert> {
     }
 }
 
+/// Whether you're looking at `session`: Blaze is in front, in Code mode (SSH mode shows no
+/// Claude session), with that session shown.
+pub fn in_view(code_mode: bool, focused: bool, shown: Option<&str>, session: &str) -> bool {
+    code_mode && focused && shown == Some(session)
+}
+
 /// Spinner glyphs Claude Code cycles through in front of its "Thinking…" line.
 const SPINNER: [char; 7] = ['·', '✢', '✳', '✶', '✻', '✽', '*'];
 
-/// True when the screen shows Claude at work: its "esc to interrupt" hint, or a spinner
-/// line like `✶ Pondering… (3s · ↑ 1.2k tokens)`. "✻ Worked for 1m 12s" (done) isn't.
+/// True when the screen shows Claude at work: a spinner line just above the input box, or
+/// the "esc to interrupt" hint under it (Claude Code's footer). Older transcript lines don't
+/// count: they may quote the hint or keep an old spinner line. A spinner line looks
+/// like `✶ Pondering… (3s · ↑ 1.2k tokens)`. "✻ Worked for 1m 12s" (done) isn't.
 pub fn is_working(screen: &str) -> bool {
-    screen
-        .lines()
-        .any(|line| line.to_ascii_lowercase().contains("esc to interrupt") || is_spinner_line(line))
+    let lines: Vec<&str> = screen.lines().collect();
+    let (above, below) = match input_box_top(&lines) {
+        Some(top) => lines.split_at(top),
+        None => (&lines[..], &[][..]),
+    };
+    below.iter().any(|line| has_hint(line))
+        || above
+            .iter()
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .take(WORK_SPAN)
+            .any(|line| is_spinner_line(line))
+}
+
+/// How many lines above the input box the spinner may be (a todo list can sit between).
+const WORK_SPAN: usize = 12;
+
+fn has_hint(line: &str) -> bool {
+    line.to_ascii_lowercase().contains("esc to interrupt")
+}
+
+/// The input box's top rule: the last rule with a prompt line (`❯`, `>`) right after it.
+fn input_box_top(lines: &[&str]) -> Option<usize> {
+    (0..lines.len()).rev().find(|&i| {
+        is_rule(lines[i])
+            && lines[i + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|next| next.trim_start().starts_with(['❯', '>']))
+    })
 }
 
 /// `<glyph> <Word>…` alone, or followed by ` (`.
@@ -122,6 +159,9 @@ fn is_spinner_line(line: &str) -> bool {
     let Some(rest) = line.strip_prefix(SPINNER).and_then(|r| r.strip_prefix(' ')) else {
         return false;
     };
+    if has_hint(rest) {
+        return true;
+    }
     let Some((word, after)) = rest.split_once('…') else {
         return false;
     };
@@ -301,6 +341,70 @@ mod tests {
         assert!(!w.waiting);
         assert!(w.working);
         assert!(w.tick(t(t0, 9000), t(t0, 7000), idle).finished);
+    }
+
+    /// An idle input box with Claude Code's footer under it.
+    const IDLE_BOX: &str = "────────────────────────────────────────\n\
+                            ❯ \n\
+                            ────────────────────────────────────────\n  ? for shortcuts\n";
+
+    #[test]
+    fn old_work_lines_in_the_transcript_are_not_work() {
+        // An old spinner line far up the transcript, and an answer that quotes the hint.
+        let mut s = String::from("✻ Thinking… (2s · esc to interrupt)\n");
+        for i in 0..20 {
+            s.push_str(&format!("  line {i} of the answer\n"));
+        }
+        s.push_str("● Press esc to interrupt Claude while it works.\n\n");
+        s.push_str(IDLE_BOX);
+        assert!(!is_working(&s), "{s}");
+    }
+
+    #[test]
+    fn a_todo_list_under_the_spinner_is_still_work() {
+        let s = format!(
+            "● Working on it.\n\n✻ Thinking… (5s · ↓ 1k tokens · esc to interrupt)\n\
+             \u{20} ⎿  ☐ Read the config\n     ☐ Fix the parser\n     ☐ Add tests\n\
+             \u{20}    ☐ Run the suite\n     ☐ Update the README\n\n{IDLE_BOX}"
+        );
+        assert!(is_working(&s), "{s}");
+    }
+
+    #[test]
+    fn the_hint_in_the_footer_counts() {
+        let s =
+            format!("● Working on it.\n\n{IDLE_BOX}  esc to interrupt · ctrl+t to show todos\n");
+        assert!(is_working(&s), "{s}");
+    }
+
+    #[test]
+    fn going_quiet_while_still_showing_work_is_not_finished() {
+        // Output stalls with the spinner still up (a slow tool, the PC waking up).
+        let t0 = Instant::now();
+        let mut w = Watch::default();
+        w.tick(t(t0, 100), t0, working);
+        let tick = w.tick(t(t0, 9000), t(t0, 7000), working);
+        assert!(!tick.finished);
+        assert!(w.working);
+        // The real end comes later, once.
+        assert!(w.tick(t(t0, 20000), t(t0, 15000), idle).finished);
+    }
+
+    #[test]
+    fn a_session_is_in_view_only_on_screen_in_code_mode() {
+        assert!(in_view(true, true, Some("a"), "a"));
+        assert!(
+            !in_view(true, false, Some("a"), "a"),
+            "Blaze in the background"
+        );
+        assert!(
+            !in_view(true, true, Some("b"), "a"),
+            "another session shown"
+        );
+        assert!(
+            !in_view(false, true, Some("a"), "a"),
+            "SSH mode shows no session"
+        );
     }
 
     #[test]

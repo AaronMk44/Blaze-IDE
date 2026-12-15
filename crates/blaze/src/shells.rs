@@ -72,6 +72,12 @@ impl<T> Tabs<T> {
     }
 }
 
+/// Whether the shown shell should get the keyboard now: it was `asked` for, or it `had_keys`
+/// last and the keys are being given back (a dialog or menu closed, nothing has focus).
+pub fn shell_takes_keys(asked: bool, had_keys: bool, give_back: bool) -> bool {
+    asked || (had_keys && give_back)
+}
+
 /// The panel's height: the saved one, but never more than leaves Claude's terminal room.
 pub fn panel_height(saved: f32, available: f32) -> f32 {
     let most = (available - ROOM_FOR_CLAUDE).max(MIN_HEIGHT);
@@ -113,6 +119,18 @@ mod tests {
         tabs.add('b');
         assert_eq!(tabs.replace(1, 'c'), Some('b'));
         assert_eq!(tabs.label(1), "Terminal 2");
+    }
+
+    #[test]
+    fn the_shell_gets_the_keys_back_if_it_had_them() {
+        // After a dialog or menu closes, keys go back to the terminal you typed in.
+        assert!(shell_takes_keys(true, false, false), "asked for");
+        assert!(shell_takes_keys(false, true, true), "had them, giving back");
+        assert!(!shell_takes_keys(false, false, true), "Claude had them");
+        assert!(
+            !shell_takes_keys(false, true, false),
+            "nothing to give back"
+        );
     }
 
     #[test]

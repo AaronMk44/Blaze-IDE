@@ -4,7 +4,7 @@ use blaze_term::TerminalView;
 use egui::{Frame, Margin, Panel, RichText, Stroke, Ui, vec2};
 
 use crate::app::{Action, App};
-use crate::shells::{MIN_HEIGHT, panel_height};
+use crate::shells::{MIN_HEIGHT, panel_height, shell_takes_keys};
 use crate::theme::*;
 use crate::ui::session_view::{show_terminal, terminal_frame_ui};
 use crate::ui::widgets::*;
@@ -16,9 +16,12 @@ pub fn show(app: &mut App, ui: &mut Ui, project_id: &str, actions: &mut Vec<Acti
     let available = ui.available_height();
     let busy =
         app.modal_open() || app.add.is_some() || app.renaming.is_some() || app.quick_open.is_some();
-    let focus = app.focus_shell && !busy;
+    // The shell gets the keyboard when asked, or back after a dialog or menu if it had it.
+    let give_back = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
+    let focus = !busy && shell_takes_keys(app.focus_shell, app.keys_in_shell, give_back);
     if focus {
         app.focus_shell = false;
+        app.focus_terminal = false;
     }
     let saved = app.cfg.ui.shell_height;
     let App {

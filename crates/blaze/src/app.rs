@@ -265,6 +265,9 @@ pub struct App {
     pub shells: HashMap<String, Tabs<Terminal>>,
     /// Give the terminal panel's shown shell the keyboard on the next frame.
     pub focus_shell: bool,
+    /// The shell (not Claude) had the keyboard last: give it back there after a dialog or
+    /// menu closes.
+    pub keys_in_shell: bool,
     /// Files panel state, per project id (created when a project is shown or watched).
     pub files: HashMap<String, ProjectFiles>,
     /// The Ctrl+P file finder, when open.
@@ -340,6 +343,7 @@ impl App {
             focus_terminal: false,
             shells: HashMap::new(),
             focus_shell: false,
+            keys_in_shell: false,
             files: HashMap::new(),
             quick_open: None,
             ssh: Vec::new(),
@@ -768,6 +772,7 @@ impl App {
         let now = Instant::now();
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         let shown = self.shown_session().map(str::to_owned);
+        let code_mode = self.cfg.ui.mode == Mode::Code;
         let mut alerts = Vec::new();
         for live in &mut self.live {
             if !live.running() || live.stopping() {
@@ -784,7 +789,7 @@ impl App {
             if let Some(wait) = tick.again_in {
                 ctx.request_repaint_after(wait);
             }
-            let in_view = focused && shown.as_deref() == Some(live.id());
+            let in_view = status::in_view(code_mode, focused, shown.as_deref(), live.id());
             if in_view {
                 live.finished_unseen = false;
             }
@@ -843,7 +848,7 @@ impl App {
                 }
                 self.cfg.ui.active_project = Some(id);
                 self.cfg_dirty = true;
-                self.focus_terminal = true;
+                self.focus_claude();
             }
             Action::OpenAddProject => {
                 self.add = Some(AddProject::new());
@@ -893,7 +898,7 @@ impl App {
                 };
                 self.select_session(&project, &session);
                 if self.live_index(&session).is_some() {
-                    self.focus_terminal = true;
+                    self.focus_claude();
                 } else {
                     self.start(ctx, &project, Launch::resume(&session));
                 }
@@ -912,7 +917,7 @@ impl App {
                     .is_some_and(|i| self.live[i].running());
                 if running {
                     self.select_session(&project, &session);
-                    self.focus_terminal = true;
+                    self.focus_claude();
                 } else {
                     self.start(ctx, &project, Launch::resume(&session));
                 }
@@ -971,7 +976,7 @@ impl App {
                     && let Some(i) = self.shown_live_running()
                 {
                     self.live[i].term.write(text.into_bytes());
-                    self.focus_terminal = true;
+                    self.focus_claude();
                 }
             }
             Action::CloseQuickOpen => {
@@ -989,7 +994,7 @@ impl App {
                 if tabs.open {
                     tabs.open = false;
                     self.focus_shell = false;
-                    self.focus_terminal = true;
+                    self.focus_claude();
                 } else if !tabs.tabs.is_empty() {
                     tabs.open = true;
                     self.focus_terminal = false;
@@ -1026,7 +1031,7 @@ impl App {
                 if tabs.open {
                     self.focus_shell = true;
                 } else {
-                    self.focus_terminal = true;
+                    self.focus_claude();
                 }
             }
             Action::RestartShell(i) => {
@@ -1054,7 +1059,7 @@ impl App {
                     self.cfg.ui.active_project = Some(project.clone());
                 }
                 self.select_session(&project, &session);
-                self.focus_terminal = true;
+                self.focus_claude();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -1063,7 +1068,7 @@ impl App {
                     self.cfg_dirty = true;
                 }
                 self.quick_open = None;
-                self.focus_terminal = true;
+                self.focus_claude();
             }
             Action::SelectServer(id) => {
                 self.select_server(&id);
@@ -1392,6 +1397,28 @@ impl App {
         ctx.memory(|m| m.has_focus(TerminalView::id(term)))
     }
 
+    /// Show Claude's terminal and give it the keyboard (not the shell's).
+    fn focus_claude(&mut self) {
+        self.focus_terminal = true;
+        self.keys_in_shell = false;
+    }
+
+    /// Remember which terminal has the keyboard, to give it back there after a dialog or
+    /// menu closes.
+    fn track_keys(&mut self, ctx: &egui::Context) {
+        if self.cfg.ui.mode != Mode::Code {
+            return;
+        }
+        let has = |term: &Terminal| ctx.memory(|m| m.has_focus(TerminalView::id(term)));
+        if self.shown_shell().is_some_and(has) {
+            self.keys_in_shell = true;
+        } else if let Some(i) = self.shown_session().and_then(|id| self.live_index(id))
+            && has(&self.live[i].term)
+        {
+            self.keys_in_shell = false;
+        }
+    }
+
     /// The active project's terminal panel, if it has one.
     fn active_shells(&mut self) -> Option<&mut Tabs<Terminal>> {
         let id = self.cfg.ui.active_project.as_deref()?;
@@ -1487,7 +1514,7 @@ impl App {
             self.cfg.ui.active_project = Some(project.clone());
         }
         self.select_session(&project, &session);
-        self.focus_terminal = true;
+        self.focus_claude();
     }
 
     fn active_files(&mut self) -> Option<&mut ProjectFiles> {
@@ -1548,7 +1575,7 @@ impl App {
                     finished_unseen: false,
                 });
                 self.select_session(project_id, &id);
-                self.focus_terminal = true;
+                self.focus_claude();
                 self.notice = None;
             }
             Err(e) => {
@@ -1628,6 +1655,7 @@ impl eframe::App for App {
             self.apply(&ctx, Action::ShowSession { project, session });
         }
         self.hold_close(&ctx);
+        self.track_keys(&ctx);
         self.handle_shortcuts(&ctx);
         let (system, focused) = (ctx.system_theme(), ctx.input(|i| i.focused));
         if let Some(theme) = self.title_bar.update(self.cfg.ui.theme, system, focused) {
