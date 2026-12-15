@@ -1,14 +1,15 @@
 //! A Markdown file drawn as a document: the outline view's centred column, with headings,
 //! paragraphs, lists, quotes, code, tables, rules and pictures. "Text" shows its source.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use blaze_term::TermFont;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Align2, Color32, Context, CornerRadius, FontFamily, FontId, Frame, Id, Label, Layout,
-    Margin, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, UiBuilder, Vec2, pos2,
-    vec2,
+    Align, Align2, Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id,
+    Label, Layout, Margin, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui,
+    UiBuilder, Vec2, pos2, vec2,
 };
 
 use super::bar::{bar, switch};
@@ -17,8 +18,11 @@ use super::table::thousands;
 use crate::app::Action;
 use crate::files::highlight::Span;
 use crate::files::load::{Content, TextFile};
-use crate::files::markdown::{Block, CodeLine, Inline, Kind, Marker};
+use crate::files::markdown::{Block, CodeLine, Doc, Inline, Kind, Marker, Target, target};
 use crate::files::project::OpenFile;
+use crate::preview::protocol::Job;
+use crate::preview::state::{PreviewState, Shot};
+use crate::preview::{PreviewKind, STEPS, preview_kind, size_step};
 use crate::theme::*;
 use crate::ui::file_menu::MenuContext;
 use crate::ui::files_panel::{CodeFonts, code_fonts, line_job, text_tab};
@@ -49,7 +53,7 @@ pub fn show(
     file: &mut OpenFile,
     font: &TermFont,
     menu: &MenuContext,
-    _wants: &mut Vec<Want>,
+    wants: &mut Vec<Want>,
     actions: &mut Vec<Action>,
 ) {
     let Some(content) = file.content.clone() else {
@@ -87,10 +91,21 @@ pub fn show(
             items: Vec::new(),
         });
     let pending: Option<usize> = ui.data(|d| d.get_temp(scroll_id(path)));
+    file.preview.seen(Instant::now());
+    let version = file.version;
     let mut draw = Drawer {
+        md: path,
+        root: menu.root,
         text,
         spans: file.spans.as_deref(),
         fonts: code_fonts(font),
+        state: &file.preview,
+        version,
+        ppp: ui.ctx().pixels_per_point(),
+        measuring: false,
+        near: Vec::new(),
+        asked: Vec::new(),
+        clicked: None,
     };
     let scrolled = column(
         ui,
@@ -98,12 +113,71 @@ pub fn show(
         &mut cache,
         doc.blocks.len(),
         pending,
-        &mut |ui, i, _measuring| draw.block(ui, &doc.blocks[i], i),
+        &mut |ui, i, measuring| {
+            draw.measuring = measuring;
+            draw.block(ui, &doc.blocks[i], i)
+        },
     );
     if scrolled {
         ui.data_mut(|d| d.remove::<usize>(scroll_id(path)));
     }
     ui.data_mut(|d| d.insert_temp(cache_id, cache));
+    let Drawer {
+        near,
+        asked,
+        clicked,
+        ..
+    } = draw;
+
+    // One ask per picture, at the biggest size it's shown at.
+    for (picture, kind, long_side) in asked {
+        let job = Job::Linked {
+            file: picture.clone(),
+            long_side,
+        };
+        if file.preview.needs(version, &Shot::Linked(picture), &job) {
+            wants.push(Want {
+                path: path.to_path_buf(),
+                version,
+                kind,
+                job,
+            });
+        }
+    }
+    // Keep only the pictures in or near the view.
+    file.preview
+        .pictures
+        .retain(|shot, _| !matches!(shot, Shot::Linked(p) if !near.contains(p)));
+
+    if let Some(href) = clicked {
+        match follow(doc, target(path, menu.root, &href)) {
+            Follow::Act(action) => actions.push(action),
+            Follow::Scroll(item) => scroll_to(ui.ctx(), path, item),
+            Follow::Nothing => {}
+        }
+    }
+}
+
+/// What a click on a link does.
+pub(super) enum Follow {
+    Act(Action),
+    Scroll(usize),
+    Nothing,
+}
+
+/// Where a click on a link to `target` goes: the browser, a tab, the file manager for a
+/// folder, or a heading in this file. A missing file or unknown heading does nothing.
+pub(super) fn follow(doc: &Doc, target: Target) -> Follow {
+    match target {
+        Target::Web(url) => Follow::Act(Action::OpenWeb(url)),
+        Target::File { path, line } => match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => Follow::Act(Action::RevealItem(path)),
+            Ok(_) => Follow::Act(Action::OpenFileAt(path, line)),
+            Err(_) => Follow::Nothing,
+        },
+        Target::Heading(anchor) => doc.heading(&anchor).map_or(Follow::Nothing, Follow::Scroll),
+        Target::Nowhere => Follow::Nothing,
+    }
 }
 
 fn scroll_id(path: &Path) -> Id {
@@ -115,11 +189,25 @@ pub(super) fn scroll_to(ctx: &Context, path: &Path, item: usize) {
     ctx.data_mut(|d| d.insert_temp(scroll_id(path), item));
 }
 
-/// Draws one block at a time.
+/// Draws one block at a time, and collects the pictures to ask for and the link clicked.
 struct Drawer<'a> {
+    /// The Markdown file, and its project folder (links and pictures resolve from these).
+    md: &'a Path,
+    root: &'a Path,
     text: &'a TextFile,
     spans: Option<&'a Vec<Vec<Span>>>,
     fonts: CodeFonts,
+    state: &'a PreviewState,
+    version: u64,
+    ppp: f32,
+    /// Only finding sizes: nothing is asked for or clicked.
+    measuring: bool,
+    /// Pictures in or near the view this frame.
+    near: Vec<PathBuf>,
+    /// Pictures to ask for, each at the biggest size it's shown at this frame.
+    asked: Vec<(PathBuf, PreviewKind, u32)>,
+    /// The address of the link clicked this frame.
+    clicked: Option<String>,
 }
 
 impl Drawer<'_> {
@@ -148,14 +236,14 @@ impl Drawer<'_> {
         );
         let after = match &block.kind {
             Kind::Heading { level, text, .. } => {
-                paragraph(&mut child, text, heading_size(*level), true, t.text);
+                self.paragraph(&mut child, text, heading_size(*level), true, t.text);
                 6.0
             }
             Kind::Paragraph { text, marker } => {
                 if let Some(marker) = marker {
                     gutter(&child, inner.left_top(), *marker);
                 }
-                paragraph(&mut child, text, BODY_SIZE, false, color);
+                self.paragraph(&mut child, text, BODY_SIZE, false, color);
                 if marker.is_some() || block.indent > 0 {
                     4.0
                 } else {
@@ -179,17 +267,17 @@ impl Drawer<'_> {
                     .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
                 10.0
             }
-            Kind::Image { alt, .. } => {
-                let text = if alt.is_empty() {
-                    "[image]".to_string()
-                } else {
-                    format!("[image: {alt}]")
-                };
-                child.label(
-                    egui::RichText::new(text)
-                        .size(BODY_SIZE)
-                        .color(t.text_faint),
-                );
+            Kind::Image { src, alt } => {
+                match target(self.md, self.root, src) {
+                    Target::File { path, .. } => match preview_kind(&path) {
+                        Some(kind @ (PreviewKind::Image | PreviewKind::Svg)) => {
+                            self.picture(&mut child, path, kind, alt, src)
+                        }
+                        _ => self.image_text(&mut child, alt, src),
+                    },
+                    // Web pictures are never downloaded.
+                    _ => self.image_text(&mut child, alt, src),
+                }
                 6.0
             }
         };
@@ -201,6 +289,137 @@ impl Drawer<'_> {
             let x = left + f32::from(k) * QUOTE_STEP;
             let bar = Rect::from_min_max(pos2(x, top), pos2(x + QUOTE_BAR, bottom));
             ui.painter().rect_filled(bar, 0, t.border_input);
+        }
+    }
+
+    /// A project picture once drawn; a box of its shape until then; its text if it failed.
+    /// A picture smaller than asked is shown at its own size; a bigger one fills the column.
+    fn picture(&mut self, ui: &mut Ui, picture: PathBuf, kind: PreviewKind, alt: &str, src: &str) {
+        let t = colors(ui);
+        let shot = Shot::Linked(picture.clone());
+        if self
+            .state
+            .shot_errors
+            .get(&shot)
+            .is_some_and(|(v, _)| *v == self.version)
+        {
+            return self.image_text(ui, alt, src);
+        }
+        let shown = self.state.pictures.get(&shot);
+        let room = ui.available_width();
+        let size = match shown {
+            Some(shown) => {
+                let [w, h] = shown.picture.size.map(|v| v.max(1) as f32);
+                let asked = match shown.job {
+                    Job::Linked { long_side, .. } => long_side as f32,
+                    _ => 0.0,
+                };
+                let width = if w.max(h) < asked {
+                    (w / self.ppp).min(room)
+                } else {
+                    room
+                };
+                vec2(width, width * h / w)
+            }
+            None => {
+                let width = room.min(480.0);
+                vec2(width, width * 9.0 / 16.0)
+            }
+        };
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let view = ui.clip_rect();
+        if self.measuring || !view.expand2(vec2(0.0, view.height())).intersects(rect) {
+            return; // far from the view: not asked for, not drawn
+        }
+        self.near.push(picture.clone());
+        match shown {
+            Some(shown) => {
+                let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter()
+                    .image(shown.picture.texture.id(), rect, whole, Color32::WHITE);
+            }
+            None => {
+                ui.painter().rect_filled(rect, 4, t.bg_hover);
+                ui.painter()
+                    .rect_stroke(rect, 4, Stroke::new(1.0, t.border), StrokeKind::Inside);
+            }
+        }
+        let long_side = size_step(size.max_elem() * self.ppp, STEPS[STEPS.len() - 1]);
+        match self.asked.iter_mut().find(|(p, ..)| *p == picture) {
+            Some((_, _, biggest)) => *biggest = (*biggest).max(long_side),
+            None => self.asked.push((picture, kind, long_side)),
+        }
+    }
+
+    /// `[image: alt]`, linked to the picture's address.
+    fn image_text(&mut self, ui: &mut Ui, alt: &str, src: &str) {
+        let text = if alt.is_empty() {
+            "[image]".to_string()
+        } else {
+            format!("[image: {alt}]")
+        };
+        let inline = Inline {
+            text,
+            link: Some(src.to_string()),
+            ..Default::default()
+        };
+        let color = colors(ui).text;
+        self.paragraph(ui, &[inline], BODY_SIZE, false, color);
+    }
+
+    /// Wrapped text in its styles: bold, italic, struck through, code, links. A link shows
+    /// where it goes on hover, and a click on it is kept in `clicked`.
+    fn paragraph(&mut self, ui: &mut Ui, text: &[Inline], size: f32, bold: bool, color: Color32) {
+        let galley = ui
+            .painter()
+            .layout_job(text_job(ui, text, size, bold, color));
+        let response = ui.add(Label::new(galley.clone()).sense(Sense::click()));
+        if self.measuring {
+            return;
+        }
+        let Some(pointer) = response.hover_pos() else {
+            return;
+        };
+        let local = pointer - response.rect.min;
+        if !galley.rect.contains(local.to_pos2()) {
+            return;
+        }
+        let index = galley.cursor_from_pos(local).index.0;
+        let mut chars = 0;
+        let link = text
+            .iter()
+            .find(|inline| {
+                chars += inline.text.chars().count();
+                index < chars
+            })
+            .and_then(|inline| inline.link.clone());
+        let Some(link) = link else {
+            return;
+        };
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        if response.clicked() {
+            self.clicked = Some(link.clone());
+        }
+        response.on_hover_text(self.hover_text(&link));
+    }
+
+    /// Where a link goes, in words.
+    fn hover_text(&self, href: &str) -> String {
+        match target(self.md, self.root, href) {
+            Target::Web(url) => url,
+            Target::File { path, .. } => {
+                let shown = path.strip_prefix(self.root).map_or_else(
+                    |_| path.display().to_string(),
+                    |p| p.to_string_lossy().replace('\\', "/"),
+                );
+                if path.exists() {
+                    format!("Open {shown}")
+                } else {
+                    format!("Not found: {shown}")
+                }
+            }
+            Target::Heading(anchor) => format!("#{anchor}"),
+            Target::Nowhere => "Not opened (only web and project links)".into(),
         }
     }
 
@@ -293,8 +512,8 @@ fn gutter(ui: &Ui, at: egui::Pos2, marker: Marker) {
     }
 }
 
-/// Wrapped text in its styles: bold, italic, struck through, code, links.
-fn paragraph(ui: &mut Ui, text: &[Inline], size: f32, bold: bool, color: Color32) {
+/// Text in its styles, wrapped to the room left: bold, italic, struck through, code, links.
+fn text_job(ui: &Ui, text: &[Inline], size: f32, bold: bool, color: Color32) -> LayoutJob {
     let t = colors(ui);
     let mut job = LayoutJob::default();
     job.wrap.max_width = ui.available_width().max(40.0);
@@ -323,7 +542,7 @@ fn paragraph(ui: &mut Ui, text: &[Inline], size: f32, bold: bool, color: Color32
         }
         job.append(&inline.text, 0.0, format);
     }
-    ui.add(Label::new(job));
+    job
 }
 
 #[cfg(test)]
@@ -332,6 +551,8 @@ mod tests {
     use crate::files::highlight::{Span, Token};
     use crate::files::load::{Content, text_file};
     use crate::files::markdown::parse;
+    use crate::preview::PreviewKind;
+    use crate::preview::protocol::Job;
     use crate::preview::state::PreviewState;
     use crate::testutil::{has_fill, has_text_color, ready_ctx, tab_input};
     use crate::theme::{DARK, LIGHT};
@@ -371,9 +592,14 @@ mod tests {
 
     impl Tab {
         fn new(pref: ThemePreference) -> Self {
+            let root = PathBuf::from(if cfg!(windows) { r"C:\proj" } else { "/proj" });
+            Self::at(pref, root)
+        }
+
+        /// A tab showing `root/notes.md`.
+        fn at(pref: ThemePreference, root: PathBuf) -> Self {
             let (ctx, font) = ready_ctx();
             crate::theme::apply_style(&ctx, pref);
-            let root = PathBuf::from(if cfg!(windows) { r"C:\proj" } else { "/proj" });
             let path = root.join("notes.md");
             Self {
                 ctx,
@@ -526,6 +752,137 @@ mod tests {
         assert!(has_fill(&quote, DARK.border_input));
         let plain = tab.frame(&mut md_file("said\n")).shapes;
         assert!(!has_fill(&plain, DARK.border_input));
+    }
+
+    #[test]
+    fn follow_goes_where_the_link_points() {
+        let dir = crate::testutil::TempDir::new("md-follow");
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("a.md"), "x").unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let doc = parse(&text_file("# Setup\n\ntext\n"));
+        let file = |name: &str, line| Target::File {
+            path: root.join(name),
+            line,
+        };
+
+        assert!(matches!(
+            follow(&doc, Target::Web("https://x.io".into())),
+            Follow::Act(Action::OpenWeb(u)) if u == "https://x.io"
+        ));
+        assert!(matches!(
+            follow(&doc, file("a.md", None)),
+            Follow::Act(Action::OpenFileAt(p, None)) if p == root.join("a.md")
+        ));
+        assert!(matches!(
+            follow(&doc, file("a.md", Some(12))),
+            Follow::Act(Action::OpenFileAt(_, Some(12)))
+        ));
+        assert!(matches!(
+            follow(&doc, file("docs", None)),
+            Follow::Act(Action::RevealItem(p)) if p == root.join("docs")
+        ));
+        assert!(matches!(
+            follow(&doc, file("gone.md", None)),
+            Follow::Nothing
+        ));
+        assert!(matches!(
+            follow(&doc, Target::Heading("setup".into())),
+            Follow::Scroll(0)
+        ));
+        assert!(matches!(
+            follow(&doc, Target::Heading("nope".into())),
+            Follow::Nothing
+        ));
+        assert!(matches!(follow(&doc, Target::Nowhere), Follow::Nothing));
+    }
+
+    fn linked(wants: &[Want]) -> Vec<&Want> {
+        wants
+            .iter()
+            .filter(|w| matches!(w.job, Job::Linked { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn a_project_picture_is_asked_from_the_helper() {
+        let dir = crate::testutil::TempDir::new("md-picture");
+        let tab = Tab::at(ThemePreference::Dark, dir.path().to_path_buf());
+        let mut file = md_file("![chart](img/c.png)\n");
+        let drawn = tab.frame(&mut file);
+        let asked = linked(&drawn.wants);
+        assert_eq!(asked.len(), 1, "{:?}", drawn.wants);
+        assert_eq!(asked[0].path, tab.path);
+        assert_eq!(asked[0].kind, PreviewKind::Image);
+        assert!(
+            matches!(&asked[0].job, Job::Linked { file, .. } if *file == tab.root.join("img").join("c.png")),
+            "{:?}",
+            asked[0].job
+        );
+    }
+
+    #[test]
+    fn a_web_picture_is_never_asked_for() {
+        let mut file = md_file("![logo](https://example.com/x.png)\n");
+        let drawn = dark().frame(&mut file);
+        assert!(drawn.wants.is_empty(), "{:?}", drawn.wants);
+        assert!(texts(&drawn.shapes).iter().any(|t| t == "[image: logo]"));
+    }
+
+    #[test]
+    fn a_picture_outside_the_project_is_not_asked_for() {
+        let mut file = md_file("![x](../../x.png)\n");
+        let drawn = dark().frame(&mut file);
+        assert!(drawn.wants.is_empty(), "{:?}", drawn.wants);
+        assert!(texts(&drawn.shapes).iter().any(|t| t == "[image: x]"));
+    }
+
+    #[test]
+    fn a_missing_or_non_picture_file_shows_its_text() {
+        let mut file = md_file("![d](doc.pdf)\n");
+        let drawn = dark().frame(&mut file);
+        assert!(drawn.wants.is_empty(), "{:?}", drawn.wants);
+        assert!(texts(&drawn.shapes).iter().any(|t| t == "[image: d]"));
+    }
+
+    #[test]
+    fn clicking_a_web_link_opens_the_browser() {
+        let tab = dark();
+        let mut file = md_file("[site](https://example.com)\n");
+        let shapes = tab.frame(&mut file).shapes;
+        let center = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text() == "site" => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("the link is painted");
+        let input = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+            time: Some(time),
+            events,
+            ..tab_input()
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        tab.frame_with(
+            &mut file,
+            input(1.0, vec![egui::Event::PointerMoved(center)]),
+        );
+        tab.frame_with(&mut file, input(1.1, vec![button(true)]));
+        let drawn = tab.frame_with(&mut file, input(1.2, vec![button(false)]));
+        assert!(
+            drawn
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::OpenWeb(u) if u == "https://example.com")),
+            "no OpenWeb"
+        );
     }
 
     #[test]

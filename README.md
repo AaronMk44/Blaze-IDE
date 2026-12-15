@@ -52,8 +52,10 @@ prints a made-up conversation, not Claude Code itself.
   click line numbers (Shift+click for a range) to add just those lines to Claude.
 - Previews: images (PNG, JPEG, GIF, WebP, BMP, ICO) and SVG show as pictures you can zoom
   (Fit, 1:1, −/+, Ctrl+wheel). PDFs show their pages. CSV and TSV files show as a table.
-  Word (.docx) and PowerPoint (.pptx) files show as a readable outline. SVG, CSV and TSV can
-  switch to their text. Previews refresh when the file changes on disk.
+  Word (.docx) and PowerPoint (.pptx) files show as a readable outline. Markdown files show
+  rendered (headings, lists, tables, coloured code, pictures from the project, and links you
+  can click); web pictures aren't downloaded. SVG, CSV, TSV and Markdown can switch to their
+  text. Previews refresh when the file changes on disk.
 - Add a project with the `+` next to PROJECTS. It finds the Claude sessions you already ran there,
   and lists other folders that have Claude history so you can add them in one click.
 - An orange dot and **needs you** mean a session is waiting on a choice from you (a permission
