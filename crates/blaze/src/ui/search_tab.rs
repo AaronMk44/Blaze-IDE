@@ -198,6 +198,8 @@ fn marked(text: &str, ranges: &[Range<usize>], mark: Color32, color: Color32) ->
 }
 
 #[cfg(test)]
+// One match in a line is the usual case here, not a mistaken range.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use crate::testutil::{click, frame_at, has_text_color, ready_ctx, text_center};

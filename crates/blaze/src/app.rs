@@ -12,6 +12,7 @@ use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 use crate::config::{self, Config, Mode, Project, Server};
 use crate::editor::{Editor, find_editor};
 use crate::external;
+use crate::files::find::FindBar;
 use crate::files::project::{ProjectFiles, Refresh, Tab};
 use crate::git::state::{GitAction, RepoState};
 use crate::launch::{Launch, LaunchMode, find_claude};
@@ -267,6 +268,8 @@ pub struct App {
     pub shells: HashMap<String, Tabs<Terminal>>,
     /// Give the terminal panel's shown shell the keyboard on the next frame.
     pub focus_shell: bool,
+    /// Each terminal's find bar (Ctrl+Shift+F), by `Terminal::id`.
+    pub term_find: HashMap<u64, FindBar>,
     /// The shell (not Claude) had the keyboard last: give it back there after a dialog or
     /// menu closes.
     pub keys_in_shell: bool,
@@ -345,6 +348,7 @@ impl App {
             focus_terminal: false,
             shells: HashMap::new(),
             focus_shell: false,
+            term_find: HashMap::new(),
             keys_in_shell: false,
             files: HashMap::new(),
             quick_open: None,
@@ -1387,7 +1391,8 @@ impl App {
         {
             return;
         }
-        let has_keys = self.terminal_has_keys(ctx);
+        // A terminal's find bar counts as its terminal: Ctrl+Shift+F there selects its text.
+        let has_keys = self.terminal_has_keys(ctx) || self.find_target(ctx).is_some();
         for shortcut in shortcuts::take(ctx, has_keys) {
             // SSH mode shows no projects, Claude sessions or code tabs: only the right
             // panel's toggle applies there.
@@ -1427,10 +1432,59 @@ impl App {
                 Shortcut::Search | Shortcut::Find => match shortcuts::find_in(shortcut, has_keys) {
                     Some(FindIn::Files) => self.find_in_files(),
                     Some(FindIn::Tab) => self.find_in_tab(),
-                    Some(FindIn::Terminal) | None => {}
+                    Some(FindIn::Terminal) => self.find_in_terminal(ctx),
+                    None => {}
                 },
             }
         }
+    }
+
+    /// The terminal Ctrl+Shift+F finds in: the shown shell or Claude's terminal, whichever
+    /// has the keyboard, or whose find bar does. Not in SSH mode.
+    fn find_target(&self, ctx: &egui::Context) -> Option<u64> {
+        if self.cfg.ui.mode != Mode::Code {
+            return None;
+        }
+        let has = |term: &Terminal| {
+            ctx.memory(|m| m.has_focus(TerminalView::id(term)))
+                || self
+                    .term_find
+                    .get(&term.id())
+                    .is_some_and(|b| b.keys.is_some_and(|id| ctx.memory(|m| m.has_focus(id))))
+        };
+        if let Some(shell) = self.shown_shell().filter(|t| has(t)) {
+            return Some(shell.id());
+        }
+        let i = self.shown_session().and_then(|id| self.live_index(id))?;
+        has(&self.live[i].term).then(|| self.live[i].term.id())
+    }
+
+    /// Ctrl+Shift+F in a terminal: open its find bar, its text selected, and search again
+    /// for that text.
+    fn find_in_terminal(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.find_target(ctx) else {
+            return;
+        };
+        let bar = self.term_find.entry(id).or_default();
+        bar.open_now();
+        let shells = self.shells.values_mut().flat_map(|t| t.tabs.iter_mut());
+        let term = shells
+            .map(|tab| &mut tab.term)
+            .chain(self.live.iter_mut().map(|l| &mut l.term))
+            .find(|t| t.id() == id);
+        if let Some(term) = term {
+            ui::session_view::search_again(term, bar);
+        }
+    }
+
+    /// Forget the find bars of terminals that are gone.
+    fn prune_term_find(&mut self) {
+        let shells = self.shells.values().flat_map(|t| t.tabs.iter());
+        let ids: std::collections::HashSet<u64> = shells
+            .map(|tab| tab.term.id())
+            .chain(self.live.iter().map(|l| l.term.id()))
+            .collect();
+        self.term_find.retain(|id, _| ids.contains(id));
     }
 
     /// The terminal on screen has the keyboard.
@@ -1704,6 +1758,7 @@ impl eframe::App for App {
         self.prepare_files();
         self.tick_git(&ctx);
         self.tick_search(&ctx);
+        self.prune_term_find();
         self.poll_picker();
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);

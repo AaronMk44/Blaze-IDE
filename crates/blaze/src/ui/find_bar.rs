@@ -34,12 +34,13 @@ pub fn count_text(current: Option<usize>, total: usize, capped: bool) -> String 
     }
 }
 
-/// Enter, Shift+Enter and Esc, used up, while the bar's box has the keyboard (as of last
-/// frame: egui lets go of the keyboard on Esc before anything is drawn). A terminal's bar
-/// calls this before the terminal is drawn, so those keys never reach the program. Esc
-/// closes the bar.
+/// Enter, Shift+Enter and Esc, used up, while the bar's box has the keyboard. Its box had
+/// it at the end of last frame and nothing else has it now (egui lets go of the keyboard
+/// on Esc before anything is drawn). A terminal's bar calls this before the terminal is
+/// drawn, so those keys never reach the program. Esc closes the bar.
 pub fn take_keys(ui: &Ui, bar: &mut FindBar) -> Option<BarEvent> {
-    if !bar.open || !bar.had_keys {
+    let id = bar.keys.filter(|_| bar.open)?;
+    if ui.memory(|m| m.focused().is_some_and(|f| f != id)) {
         return None;
     }
     let event = ui.input_mut(|i| {
@@ -56,7 +57,7 @@ pub fn take_keys(ui: &Ui, bar: &mut FindBar) -> Option<BarEvent> {
     });
     if event == Some(BarEvent::Close) {
         bar.open = false;
-        bar.had_keys = false;
+        bar.keys = None;
     }
     event
 }
@@ -106,7 +107,7 @@ pub fn show(ui: &mut Ui, bar: &mut FindBar, count: &str) -> Option<BarEvent> {
     if event == Some(BarEvent::Close) {
         bar.open = false;
     }
-    bar.had_keys = bar.open && ui.memory(|m| m.has_focus(id));
+    bar.keys = (bar.open && ui.memory(|m| m.has_focus(id))).then_some(id);
     event
 }
 
@@ -173,6 +174,32 @@ mod tests {
             });
             (event, id, esc_left)
         }
+    }
+
+    #[test]
+    fn keys_stay_with_whatever_has_the_keyboard_now() {
+        // The bar had the keyboard when its terminal was hidden; back on screen, the
+        // terminal has it. Enter is the terminal's.
+        let (ctx, _font) = ready_ctx();
+        let mut bar = FindBar::default();
+        bar.open_now();
+        let mut event = None;
+        frame_at(&ctx, 1.0, vec![], |ui| {
+            show(ui, &mut bar, "");
+        });
+        let terminal = egui::Id::unique("a terminal");
+        ctx.memory_mut(|m| m.request_focus(terminal));
+        let mut enter_left = false;
+        frame_at(&ctx, 1.1, vec![key(Key::Enter, Modifiers::NONE)], |ui| {
+            ui.interact(ui.max_rect(), terminal, egui::Sense::FOCUSABLE);
+            event = take_keys(ui, &mut bar);
+            enter_left = ui.input(|i| i.key_pressed(Key::Enter));
+        });
+        assert_eq!(event, None);
+        assert!(
+            enter_left,
+            "Enter was used up by a bar without the keyboard"
+        );
     }
 
     #[test]

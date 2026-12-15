@@ -135,8 +135,8 @@ pub struct FindBar {
     pub match_case: bool,
     /// Give the box the keyboard, with its text selected, when next drawn.
     focus: bool,
-    /// The box had the keyboard at the end of the last frame.
-    pub had_keys: bool,
+    /// The box's id, when it had the keyboard at the end of the last frame it was drawn.
+    pub keys: Option<egui::Id>,
 }
 
 impl FindBar {
@@ -218,7 +218,7 @@ pub fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -227,6 +227,8 @@ pub fn thousands(n: usize) -> String {
 }
 
 #[cfg(test)]
+// One match in a line is the usual case here, not a mistaken range.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
 
@@ -341,8 +343,10 @@ mod tests {
     #[test]
     fn typing_picks_the_first_match_at_or_below_the_top_line() {
         let file = crate::files::load::text_file("needle\nx\nneedle");
-        let mut bar = FindBar::default();
-        bar.query = "needle".into();
+        let bar = FindBar {
+            query: "needle".into(),
+            ..Default::default()
+        };
         let mut found = Found {
             top: 1,
             ..Default::default()
@@ -357,8 +361,10 @@ mod tests {
     #[test]
     fn next_after_the_last_match_wraps_to_the_first() {
         let file = crate::files::load::text_file("a\na\na");
-        let mut bar = FindBar::default();
-        bar.query = "a".into();
+        let bar = FindBar {
+            query: "a".into(),
+            ..Default::default()
+        };
         let mut found = Found::default();
         found.refresh(&file, &bar);
         found.current = Some(2);
@@ -366,6 +372,21 @@ mod tests {
         assert_eq!(found.current, Some(0));
         found.step(false);
         assert_eq!(found.current, Some(2));
+    }
+
+    #[test]
+    fn the_terminal_accepts_every_find_pattern() {
+        use blaze_term::alacritty_terminal::term::search::RegexSearch;
+        for query in ["a-b", "#x", "a.b(", "~/x", "c++", "日本", "[x]"] {
+            for match_case in [false, true] {
+                let opts = FindOptions {
+                    match_case,
+                    ..Default::default()
+                };
+                let pattern = pattern(query, opts);
+                assert!(RegexSearch::new(&pattern).is_ok(), "{pattern}");
+            }
+        }
     }
 
     #[test]

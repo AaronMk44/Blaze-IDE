@@ -15,6 +15,10 @@ pub struct Palette {
     pub cursor: Color32,
     /// Background of selected text.
     pub selection: Color32,
+    /// Background of text a search found, and of the match the find bar is on (whose text
+    /// is drawn in `background`).
+    pub search_match: Color32,
+    pub search_current: Color32,
 }
 
 impl Default for Palette {
@@ -43,6 +47,8 @@ impl Default for Palette {
             background: c(0x0F, 0x10, 0x12),
             cursor: c(0xE2, 0xE3, 0xE6),
             selection: c(0x2F, 0x44, 0x66),
+            search_match: c(0x5C, 0x4B, 0x1A),
+            search_current: c(0xE0, 0xA0, 0x30),
         }
     }
 }

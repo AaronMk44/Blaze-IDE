@@ -3,15 +3,23 @@
 
 use blaze_term::{FileLinks, LinkTarget, TermFont, Terminal, TerminalView};
 use egui::{
-    Align, CentralPanel, Frame, Layout, Margin, Panel, Response, RichText, Sense, Ui, pos2, vec2,
+    Align, CentralPanel, Frame, Id, Layout, Margin, Panel, Rect, Response, RichText, Sense, Stroke,
+    Ui, UiBuilder, pos2, vec2,
 };
 
 use crate::app::{Action, App};
 use crate::config::Project;
+use crate::files::find::{FindBar, pattern};
 use crate::files::listing::from_relative;
 use crate::files::project::{ProjectFiles, root_text};
 use crate::theme::*;
+use crate::ui::find_bar::{self, BarEvent, count_text};
 use crate::ui::widgets::*;
+
+/// The find bar floating over a terminal's top-right corner, this far in.
+const BAR_INSET: f32 = 8.0;
+/// Its size: what the row (box, count, Aa, up, down, close) needs.
+const BAR_SIZE: egui::Vec2 = vec2(430.0, 34.0);
 
 pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
     if let Some(notice) = app.notice.clone() {
@@ -171,7 +179,8 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
                 app.focus_terminal = false;
             }
             let files = app.files.get(&project.id);
-            show_terminal(ui, term, &app.font, files, &project.id, actions);
+            let bar = app.term_find.entry(term.id()).or_default();
+            show_terminal(ui, term, bar, &app.font, files, &project.id, actions);
         });
     });
 }
@@ -181,11 +190,18 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
 pub(crate) fn show_terminal(
     ui: &mut Ui,
     term: &mut Terminal,
+    bar: &mut FindBar,
     font: &TermFont,
     files: Option<&ProjectFiles>,
     project_id: &str,
     actions: &mut Vec<Action>,
 ) -> Response {
+    // The bar's Enter, Shift+Enter and Esc first, so they never reach the program.
+    let early = find_bar::take_keys(ui, bar);
+    apply_find(term, bar, early);
+    if early == Some(BarEvent::Close) {
+        ui.memory_mut(|m| m.request_focus(TerminalView::id(term)));
+    }
     // Paths count as links only once the project's file list is known.
     let root = files.map(|pf| pf.tree.root.clone());
     let index = files.and_then(|pf| pf.index.clone());
@@ -198,6 +214,25 @@ pub(crate) fn show_terminal(
         view = view.file_links(FileLinks { root, find: &find });
     }
     let response = view.show(ui);
+
+    if bar.open {
+        let rect = response.rect;
+        let width = BAR_SIZE.x.min(rect.width() - 2.0 * BAR_INSET).max(0.0);
+        let area = Rect::from_min_size(
+            pos2(rect.right() - BAR_INSET - width, rect.top() + BAR_INSET),
+            vec2(width, BAR_SIZE.y),
+        );
+        let count = if bar.query.is_empty() {
+            String::new()
+        } else if !term.searching() {
+            "Bad search".into()
+        } else {
+            let status = term.search_status();
+            count_text(status.current, status.total, status.capped)
+        };
+        let event = terminal_find(ui, area, bar, &count, response.id);
+        apply_find(term, bar, event);
+    }
 
     match term.take_link_click() {
         Some(LinkTarget::Web(url)) => actions.push(Action::OpenWeb(url)),
@@ -214,6 +249,53 @@ pub(crate) fn show_terminal(
         actions.push(Action::WantFileIndex(project_id.to_owned()));
     }
     response
+}
+
+/// A terminal's find bar, floating in `area`. On Close the keyboard goes back to the
+/// terminal (`term_id`).
+fn terminal_find(
+    ui: &mut Ui,
+    area: Rect,
+    bar: &mut FindBar,
+    count: &str,
+    term_id: Id,
+) -> Option<BarEvent> {
+    let t = colors(ui);
+    let event = ui
+        .scope_builder(UiBuilder::new().max_rect(area), |ui| {
+            Frame::new()
+                .fill(t.bg_panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(RADIUS)
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| find_bar::show(ui, bar, count))
+                .inner
+        })
+        .inner;
+    if event == Some(BarEvent::Close) {
+        ui.memory_mut(|m| m.request_focus(term_id));
+    }
+    event
+}
+
+/// Do what the find bar asked of its terminal.
+fn apply_find(term: &mut Terminal, bar: &FindBar, event: Option<BarEvent>) {
+    match event {
+        Some(BarEvent::Edited) => search_again(term, bar),
+        Some(BarEvent::Next) => term.search_step(true),
+        Some(BarEvent::Prev) => term.search_step(false),
+        Some(BarEvent::Close) => {
+            let _ = term.set_search(None);
+        }
+        None => {}
+    }
+}
+
+/// Search the terminal for the bar's text (or stop, for an empty box). A bad pattern shows
+/// as "Bad search" in the bar.
+pub(crate) fn search_again(term: &mut Terminal, bar: &FindBar) {
+    let found = (!bar.query.is_empty()).then(|| pattern(&bar.query, bar.options()));
+    let _ = term.set_search(found.as_deref());
 }
 
 /// "Session ended — Resume", above the kept terminal contents.
@@ -432,6 +514,41 @@ mod tests {
     use super::*;
     use crate::testutil::{has_fill, has_text_color, shapes};
     use egui::ThemePreference;
+
+    #[test]
+    fn esc_in_a_terminal_bar_gives_the_keys_back() {
+        let (ctx, _font) = crate::testutil::ready_ctx();
+        crate::theme::apply_style(&ctx, ThemePreference::Dark);
+        let term_id = egui::Id::unique("a terminal");
+        let mut bar = crate::files::find::FindBar::default();
+        bar.query = "needle".into();
+        bar.open_now();
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let mut esc_left = true;
+        let mut frame = |events, bar: &mut crate::files::find::FindBar, time| {
+            crate::testutil::frame_at(&ctx, time, events, |ui| {
+                // Stands in for the terminal widget, so its id stays alive.
+                ui.interact(area, term_id, egui::Sense::click() | egui::Sense::FOCUSABLE);
+                terminal_find(ui, area, bar, "", term_id);
+                esc_left = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+        };
+        frame(vec![], &mut bar, 1.0);
+        let esc = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![esc], &mut bar, 1.1);
+        assert!(!bar.open);
+        assert!(
+            ctx.memory(|m| m.has_focus(term_id)),
+            "the terminal has the keys"
+        );
+        assert!(!esc_left, "Esc reached the terminal");
+    }
 
     #[test]
     fn the_welcome_screen_follows_the_theme() {

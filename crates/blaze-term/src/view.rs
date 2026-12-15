@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point, Side};
+use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{TermMode, point_to_viewport, viewport_to_point};
@@ -21,6 +21,7 @@ use crate::fonts::TermFont;
 use crate::input::{self, MouseAction, MouseButton};
 use crate::links::{FileLinks, Found, LinkTarget, link_at, osc8_target};
 use crate::rows;
+use crate::search::Search;
 use crate::terminal::Terminal;
 
 /// Two clicks closer than this count as a double click.
@@ -53,6 +54,8 @@ pub(crate) struct ViewState {
     /// The link a Ctrl+press landed on. It opens if the button comes up on it; the
     /// release goes nowhere else either way.
     link_press: Option<HoverLink>,
+    /// The find bar's search, highlighted (see `Terminal::set_search`).
+    pub(crate) search: Option<Search>,
 }
 
 #[derive(Clone)]
@@ -707,6 +710,13 @@ fn draw(
         cursor = point_to_viewport(offset, content.cursor.point)
             .map(|p| (p.line, p.column.0, content.cursor.shape));
         let selection = content.selection;
+        // The find bar's matches on the lines in view: -offset .. -offset + rows - 1.
+        let top = Line(-(offset as i32));
+        let found = terminal
+            .view
+            .search
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.in_view(top, top + (rows as i32 - 1)));
 
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + offset as i32;
@@ -731,6 +741,14 @@ fn draw(
             }
             if flags.contains(Flags::HIDDEN) {
                 fg = bg;
+            }
+            if let Some((_, current)) = found.iter().find(|(m, _)| m.contains(&indexed.point)) {
+                if *current {
+                    bg = palette.search_current;
+                    fg = palette.background;
+                } else {
+                    bg = palette.search_match;
+                }
             }
             if selection.is_some_and(|s| s.contains(indexed.point)) {
                 bg = palette.selection;
@@ -970,6 +988,8 @@ mod tests {
         font: TermFont,
         rect: Rect,
         cell: Vec2,
+        /// What the last frame painted.
+        shapes: Vec<egui::Shape>,
     }
 
     impl Harness {
@@ -997,6 +1017,7 @@ mod tests {
                 font: TermFont::default(),
                 rect: Rect::NOTHING,
                 cell: Vec2::ZERO,
+                shapes: Vec::new(),
             };
             // The first frame sizes the grid.
             h.frame(vec![], NONE);
@@ -1029,6 +1050,7 @@ mod tests {
             // Nothing is painted here; egui insists texture changes are dealt with.
             output.textures_delta.clear();
             self.rect = rect;
+            self.shapes = output.shapes.into_iter().map(|s| s.shape).collect();
         }
 
         /// Middle of cell (row, col).
@@ -1068,6 +1090,25 @@ mod tests {
         fn click(&mut self, row: usize, col: usize, modifiers: Modifiers) {
             self.click_with(row, col, modifiers, |_| {});
         }
+    }
+
+    #[test]
+    fn matches_are_painted_with_the_search_colours() {
+        let mut h = Harness::new("a needle b needle");
+        let palette = h.term.palette().clone();
+        let filled = |h: &Harness, color| {
+            h.shapes
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == color))
+        };
+        h.term.set_search(Some("(?i)needle")).unwrap();
+        h.frame(vec![], NONE);
+        assert!(filled(&h, palette.search_current), "no current match");
+        assert!(filled(&h, palette.search_match), "no other match");
+        h.term.set_search(None).unwrap();
+        h.frame(vec![], NONE);
+        assert!(!filled(&h, palette.search_current));
+        assert!(!filled(&h, palette.search_match));
     }
 
     #[test]

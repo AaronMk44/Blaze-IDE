@@ -28,6 +28,7 @@ pub fn show(app: &mut App, ui: &mut Ui, project_id: &str, actions: &mut Vec<Acti
         shells,
         files,
         font,
+        term_find,
         ..
     } = app;
     let Some(tabs) = shells.get_mut(project_id) else {
@@ -59,7 +60,8 @@ pub fn show(app: &mut App, ui: &mut Ui, project_id: &str, actions: &mut Vec<Acti
                     ui.ctx()
                         .memory_mut(|m| m.request_focus(TerminalView::id(&tab.term)));
                 }
-                show_terminal(ui, &mut tab.term, font, files, project_id, actions);
+                let bar = term_find.entry(tab.term.id()).or_default();
+                show_terminal(ui, &mut tab.term, bar, font, files, project_id, actions);
             });
         });
     let height = shown.response.rect.height();

@@ -24,6 +24,7 @@ use alacritty_terminal::tty;
 use crate::colors::Palette;
 use crate::command;
 use crate::links::LinkTarget;
+use crate::search::{REFIND_EVERY, Search, SearchStatus};
 use crate::view::ViewState;
 
 /// Minimum time between repaints caused by terminal output (~60 fps).
@@ -92,6 +93,10 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    fn last_output(&self) -> Instant {
+        *self.last_output.lock().unwrap()
+    }
+
     fn write(&self, bytes: Cow<'static, [u8]>) {
         if let Some(sender) = self.sender.get() {
             // Fails only after the reader thread has stopped; nothing to do then.
@@ -312,7 +317,7 @@ impl Terminal {
 
     /// When the program last printed something.
     pub fn last_output(&self) -> Instant {
-        *self.shared.last_output.lock().unwrap()
+        self.shared.last_output()
     }
 
     /// Text the program asked to copy (OSC 52). Taken once.
@@ -351,6 +356,60 @@ impl Terminal {
             lines.push(line);
         }
         lines.join("\n")
+    }
+
+    /// Highlight every match of `pattern` in the scrollback (regex syntax: the caller escapes
+    /// plain text, and sets case with `(?i)` or `(?-i)`). The newest match becomes the
+    /// current one and is scrolled into view. `None` stops searching.
+    pub fn set_search(&mut self, pattern: Option<&str>) -> Result<(), String> {
+        // A bad pattern also stops the old search.
+        self.view.search = None;
+        let search = match pattern {
+            Some(pattern) => {
+                let mut search = Search::new(pattern)?;
+                let mut term = self.term.lock();
+                search.refind(&term);
+                search.show_current(&mut term);
+                search.output_seen = self.shared.last_output();
+                Some(search)
+            }
+            None => None,
+        };
+        self.view.search = search;
+        self.shared.ctx.request_repaint();
+        Ok(())
+    }
+
+    /// A search is set (see [`Self::set_search`]).
+    pub fn searching(&self) -> bool {
+        self.view.search.is_some()
+    }
+
+    /// Where the search is. Finds again first if the program printed since, at most every
+    /// 300 ms (asking for a repaint when it waits).
+    pub fn search_status(&mut self) -> SearchStatus {
+        let last = self.shared.last_output();
+        let Some(search) = self.view.search.as_mut() else {
+            return SearchStatus::default();
+        };
+        if last > search.output_seen {
+            let since = search.found_at.elapsed();
+            if since >= REFIND_EVERY {
+                search.refind(&self.term.lock());
+                search.output_seen = last;
+            } else {
+                self.shared.ctx.request_repaint_after(REFIND_EVERY - since);
+            }
+        }
+        search.status()
+    }
+
+    /// Go to the next (down, newer) or previous match, wrapping, and scroll it into view.
+    pub fn search_step(&mut self, forward: bool) {
+        if let Some(search) = self.view.search.as_mut() {
+            search.step(&mut self.term.lock(), forward);
+            self.shared.ctx.request_repaint();
+        }
     }
 
     /// Stop the reader thread, which closes the PTY and ends the child process.
