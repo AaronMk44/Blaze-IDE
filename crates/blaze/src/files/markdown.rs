@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use pulldown_cmark::{CodeBlockKind, Event, MetadataBlockKind, Options, Parser, Tag, TagEnd};
 
@@ -49,10 +49,11 @@ pub enum Kind {
         rows: Vec<Vec<String>>,
     },
     Rule,
-    /// A picture alone in its paragraph.
+    /// A picture in a paragraph of only pictures; `link` if it's wrapped in a link.
     Image {
         src: String,
         alt: String,
+        link: Option<String>,
     },
 }
 
@@ -126,7 +127,10 @@ pub fn target(md: &Path, root: &Path, href: &str) -> Target {
             _ => Target::Nowhere,
         };
     }
-    let mut out = if path.starts_with('/') {
+    // `\` separates too on Windows (`..\..\x`). One segment at a time, since Windows
+    // `\\?\` paths don't treat `/` as a separator.
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let mut out = if path.starts_with(separators) {
         root.to_path_buf()
     } else {
         match md.parent() {
@@ -134,8 +138,7 @@ pub fn target(md: &Path, root: &Path, href: &str) -> Target {
             None => return Target::Nowhere,
         }
     };
-    // One segment at a time: Windows `\\?\` paths don't treat `/` as a separator.
-    for segment in path.split('/') {
+    for segment in path.split(separators) {
         match segment {
             "" | "." => {}
             ".." => {
@@ -144,7 +147,7 @@ pub fn target(md: &Path, root: &Path, href: &str) -> Target {
             segment => out.push(segment),
         }
     }
-    if !out.starts_with(root) {
+    if !out.starts_with(root) || out.components().any(|c| c == Component::ParentDir) {
         return Target::Nowhere;
     }
     let line = fragment
@@ -224,6 +227,11 @@ fn slug(text: &str) -> String {
         .collect()
 }
 
+/// A picture address that names a file (no `scheme:` and no `//host`).
+fn is_local(src: &str) -> bool {
+    !src.contains(':') && !src.starts_with("//")
+}
+
 fn same_style(a: &Inline, b: &Inline) -> bool {
     (a.bold, a.italic, a.strike, a.code, &a.link) == (b.bold, b.italic, b.strike, b.code, &b.link)
 }
@@ -235,8 +243,8 @@ struct Para {
     text: Vec<Inline>,
     /// Some text that isn't a picture.
     has_text: bool,
-    /// Pictures in it: (src, alt, inside a link).
-    images: Vec<(String, String, bool)>,
+    /// Pictures in it: (src, alt, the link around it).
+    images: Vec<(String, String, Option<String>)>,
 }
 
 /// What raw lines (code, front matter, HTML) are being gathered for.
@@ -478,10 +486,10 @@ impl<'f> Builder<'f> {
                     cell.push_str(&text);
                     return;
                 }
-                let link = self.links.last().cloned().unwrap_or_else(|| src.clone());
-                let in_link = !self.links.is_empty();
+                let around = self.links.last().cloned();
+                let link = around.clone().unwrap_or_else(|| src.clone());
                 let para = self.para.get_or_insert_with(Para::default);
-                para.images.push((src, alt, in_link));
+                para.images.push((src, alt, around));
                 // A picture's text never merges with its neighbours.
                 para.text.push(Inline {
                     text,
@@ -556,15 +564,15 @@ impl<'f> Builder<'f> {
             });
             return;
         }
-        if let [(src, alt, false)] = para.images.as_slice()
-            && !para.has_text
+        // A paragraph of only pictures (each perhaps in a link), one of them from the
+        // project: a picture block each. A row of web badges stays one line of text.
+        if !para.has_text
             && self.marker.is_none()
+            && para.images.iter().any(|(src, ..)| is_local(src))
         {
-            let kind = Kind::Image {
-                src: src.clone(),
-                alt: alt.clone(),
-            };
-            self.push(kind);
+            for (src, alt, link) in para.images {
+                self.push(Kind::Image { src, alt, link });
+            }
             return;
         }
         if plain.trim().is_empty() {
@@ -736,6 +744,7 @@ mod tests {
             Kind::Image {
                 src: "img/c.png".into(),
                 alt: "chart".into(),
+                link: None,
             }
         );
 
@@ -758,6 +767,37 @@ mod tests {
             ("[image: build]", Some("https://ci"))
         );
         assert_eq!(image_in("![](a.png) b\n").text, "[image]");
+    }
+
+    #[test]
+    fn pictures_in_links_and_side_by_side_are_blocks() {
+        let doc = parse(&tf("[![logo](logo.png)](https://site)\n"));
+        assert_eq!(
+            doc.blocks[0].kind,
+            Kind::Image {
+                src: "logo.png".into(),
+                alt: "logo".into(),
+                link: Some("https://site".into()),
+            }
+        );
+
+        let doc = parse(&tf("![a](a.png)\n![b](b.png)\n"));
+        let srcs: Vec<&str> = doc
+            .blocks
+            .iter()
+            .map(|b| match &b.kind {
+                Kind::Image { src, .. } => src.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(srcs, ["a.png", "b.png"]);
+
+        // A row of web badges stays one line of text.
+        let doc = parse(&tf(
+            "[![build](https://b/x.svg)](https://ci) [![cov](https://c/y.svg)](https://cov)\n",
+        ));
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(matches!(doc.blocks[0].kind, Kind::Paragraph { .. }));
     }
 
     #[test]
@@ -874,6 +914,27 @@ mod tests {
         assert_eq!(
             from_guide("./a/./b/../c.md"),
             file(&["docs", "a", "c.md"], None)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backslashes_cant_leave_the_project() {
+        let root = PathBuf::from(r"C:\proj");
+        let md = root.join("README.md");
+        for out in [
+            r"..\..\Users\me\c.png",
+            "..%5C..%5Cw.png",
+            r"docs\..\..\x.md",
+        ] {
+            assert_eq!(target(&md, &root, out), Target::Nowhere, "{out}");
+        }
+        assert_eq!(
+            target(&md, &root, r"docs\setup.md"),
+            Target::File {
+                path: PathBuf::from(r"C:\proj\docs\setup.md"),
+                line: None,
+            }
         );
     }
 

@@ -1,7 +1,9 @@
 //! A Markdown file drawn as a document: the outline view's centred column, with headings,
 //! paragraphs, lists, quotes, code, tables, rules and pictures. "Text" shows its source.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use blaze_term::TermFont;
@@ -25,7 +27,7 @@ use crate::preview::state::{PreviewState, Shot};
 use crate::preview::{PreviewKind, STEPS, preview_kind, size_step};
 use crate::theme::*;
 use crate::ui::file_menu::MenuContext;
-use crate::ui::files_panel::{CodeFonts, code_fonts, line_job, text_tab};
+use crate::ui::files_panel::{CodeFonts, MAX_DRAW_CHARS, code_fonts, line_job, text_tab};
 use crate::ui::widgets::{check_mark, note};
 use crate::workers::preview::Want;
 
@@ -81,11 +83,14 @@ pub fn show(
 
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     let cache_id = Id::unique(("preview-md-heights", path));
+    // Keyed by the loaded text, not the version: the version grows before the new text is
+    // read, and new text with as many blocks must still be measured again.
+    let key = Arc::as_ptr(&content) as *const () as usize as u64;
     let mut cache = ui
         .data_mut(|d| d.remove_temp::<Heights>(cache_id))
-        .filter(|c| c.version == file.version)
+        .filter(|c| c.version == key)
         .unwrap_or_else(|| Heights {
-            version: file.version,
+            version: key,
             bar: String::new(),
             width: 0.0,
             items: Vec::new(),
@@ -267,16 +272,17 @@ impl Drawer<'_> {
                     .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border));
                 10.0
             }
-            Kind::Image { src, alt } => {
+            Kind::Image { src, alt, link } => {
+                let link = link.as_deref();
                 match target(self.md, self.root, src) {
                     Target::File { path, .. } => match preview_kind(&path) {
                         Some(kind @ (PreviewKind::Image | PreviewKind::Svg)) => {
-                            self.picture(&mut child, path, kind, alt, src)
+                            self.picture(&mut child, path, kind, alt, src, link)
                         }
-                        _ => self.image_text(&mut child, alt, src),
+                        _ => self.image_text(&mut child, alt, link.unwrap_or(src)),
                     },
                     // Web pictures are never downloaded.
-                    _ => self.image_text(&mut child, alt, src),
+                    _ => self.image_text(&mut child, alt, link.unwrap_or(src)),
                 }
                 6.0
             }
@@ -294,7 +300,16 @@ impl Drawer<'_> {
 
     /// A project picture once drawn; a box of its shape until then; its text if it failed.
     /// A picture smaller than asked is shown at its own size; a bigger one fills the column.
-    fn picture(&mut self, ui: &mut Ui, picture: PathBuf, kind: PreviewKind, alt: &str, src: &str) {
+    /// A click on it follows `link`, if it's wrapped in one.
+    fn picture(
+        &mut self,
+        ui: &mut Ui,
+        picture: PathBuf,
+        kind: PreviewKind,
+        alt: &str,
+        src: &str,
+        link: Option<&str>,
+    ) {
         let t = colors(ui);
         let shot = Shot::Linked(picture.clone());
         if self
@@ -303,7 +318,7 @@ impl Drawer<'_> {
             .get(&shot)
             .is_some_and(|(v, _)| *v == self.version)
         {
-            return self.image_text(ui, alt, src);
+            return self.image_text(ui, alt, link.unwrap_or(src));
         }
         let shown = self.state.pictures.get(&shot);
         let room = ui.available_width();
@@ -326,7 +341,12 @@ impl Drawer<'_> {
                 vec2(width, width * 9.0 / 16.0)
             }
         };
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let sense = if link.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
         let view = ui.clip_rect();
         if self.measuring || !view.expand2(vec2(0.0, view.height())).intersects(rect) {
             return; // far from the view: not asked for, not drawn
@@ -348,6 +368,15 @@ impl Drawer<'_> {
         match self.asked.iter_mut().find(|(p, ..)| *p == picture) {
             Some((_, _, biggest)) => *biggest = (*biggest).max(long_side),
             None => self.asked.push((picture, kind, long_side)),
+        }
+        if let Some(link) = link {
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                self.clicked = Some(link.to_string());
+            }
+            response.on_hover_text(self.hover_text(link));
         }
     }
 
@@ -423,6 +452,17 @@ impl Drawer<'_> {
         }
     }
 
+    /// A code line's text from its column, and that column.
+    fn code_line(&self, line: &CodeLine) -> (&str, usize) {
+        let Some(range) = self.text.lines.get(line.line) else {
+            return ("", 0);
+        };
+        let text = &self.text.text[range.clone()];
+        let col = line.col.min(text.len());
+        let col = if text.is_char_boundary(col) { col } else { 0 };
+        (&text[col..], col)
+    }
+
     /// Code in a box, coloured like a code tab, scrolling sideways when long.
     fn code(&self, ui: &mut Ui, i: usize, lang: &str, lines: &[CodeLine]) {
         let t = colors(ui);
@@ -437,19 +477,41 @@ impl Drawer<'_> {
                     .id_salt(("md-code", i))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        for code_line in lines {
-                            let Some(range) = self.text.lines.get(code_line.line) else {
-                                continue;
-                            };
-                            let line = &self.text.text[range.clone()];
-                            let col = code_line.col.min(line.len());
-                            let col = if line.is_char_boundary(col) { col } else { 0 };
+                        let mono = &self.fonts.regular;
+                        let (row_h, char_w) =
+                            ui.fonts_mut(|f| (f.row_height(mono), f.glyph_width(mono, '0')));
+                        let texts: Vec<(&str, usize)> =
+                            lines.iter().map(|l| self.code_line(l)).collect();
+                        let longest = texts
+                            .iter()
+                            .map(|(s, _)| s.chars().count().min(MAX_DRAW_CHARS))
+                            .max()
+                            .unwrap_or(0);
+                        let size = vec2(
+                            (longest as f32 * char_w).max(ui.available_width()),
+                            texts.len() as f32 * row_h,
+                        );
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        // Only the lines in view are laid out: a long log stays quick.
+                        let rows =
+                            visible_rows(ui.clip_rect().y_range(), rect.top(), row_h, texts.len());
+                        for k in rows {
+                            let (text, col) = texts[k];
                             let spans = self
                                 .spans
-                                .and_then(|s| s.get(code_line.line))
+                                .and_then(|s| s.get(lines[k].line))
                                 .map(|s| shift(s, col));
-                            let job = line_job(&line[col..], spans.as_deref(), &self.fonts, t);
-                            ui.add(Label::new(job).wrap_mode(TextWrapMode::Extend));
+                            let job = line_job(text, spans.as_deref(), &self.fonts, t);
+                            let row = Rect::from_min_size(
+                                rect.min + vec2(0.0, k as f32 * row_h),
+                                vec2(rect.width(), row_h),
+                            );
+                            ui.scope_builder(
+                                UiBuilder::new()
+                                    .max_rect(row)
+                                    .layout(Layout::left_to_right(Align::Min)),
+                                |ui| ui.add(Label::new(job).wrap_mode(TextWrapMode::Extend)),
+                            );
                         }
                     });
             });
@@ -463,6 +525,16 @@ impl Drawer<'_> {
             );
         }
     }
+}
+
+/// The rows of a list `count` long, `row_h` apart from `top`, that show in `view`.
+fn visible_rows(view: egui::Rangef, top: f32, row_h: f32, count: usize) -> Range<usize> {
+    if row_h <= 0.0 {
+        return 0..0;
+    }
+    let first = ((view.min - top) / row_h).floor().max(0.0) as usize;
+    let last = ((view.max - top) / row_h).ceil().max(0.0) as usize;
+    first.min(count)..last.min(count)
 }
 
 /// Spans for a line with its first `col` bytes cut off.
@@ -859,6 +931,85 @@ mod tests {
                 _ => None,
             })
             .expect("the link is painted");
+        let input = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+            time: Some(time),
+            events,
+            ..tab_input()
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        tab.frame_with(
+            &mut file,
+            input(1.0, vec![egui::Event::PointerMoved(center)]),
+        );
+        tab.frame_with(&mut file, input(1.1, vec![button(true)]));
+        let drawn = tab.frame_with(&mut file, input(1.2, vec![button(false)]));
+        assert!(
+            drawn
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::OpenWeb(u) if u == "https://example.com")),
+            "no OpenWeb"
+        );
+    }
+
+    #[test]
+    fn code_rows_in_view() {
+        let view = |a, b| egui::Rangef::new(a, b);
+        assert_eq!(visible_rows(view(100.0, 300.0), 50.0, 20.0, 1000), 2..13);
+        assert_eq!(visible_rows(view(0.0, 40.0), 50.0, 20.0, 1000), 0..0);
+        assert_eq!(visible_rows(view(0.0, 99_999.0), 50.0, 20.0, 10), 0..10);
+        assert_eq!(visible_rows(view(500.0, 900.0), 50.0, 20.0, 10), 10..10);
+    }
+
+    #[test]
+    fn new_text_with_the_same_block_count_is_measured_again() {
+        let short: String = (0..200).map(|i| format!("p{i}\n\n")).collect();
+        let long: String = (0..200)
+            .map(|i| format!("p{i} {}\n\n", "word ".repeat(400)))
+            .collect();
+        let tab = dark();
+        let mut file = md_file(&short);
+        tab.frame(&mut file);
+        // The file changed on disk: its version grows before the new text is read.
+        file.version = 2;
+        tab.frame(&mut file);
+        let text = text_file(&long);
+        file.content = Some(Arc::new(Content::Markdown {
+            doc: parse(&text),
+            text,
+        }));
+        tab.frame(&mut file);
+        scroll_to(&tab.ctx, &tab.path, 150);
+        let mut all = Vec::new();
+        for _ in 0..3 {
+            all = texts(&tab.frame(&mut file).shapes);
+        }
+        assert!(
+            all.iter().any(|t| t.starts_with("p150 ")),
+            "{:?}",
+            all.iter().map(|t| &t[..t.len().min(6)]).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_linked_picture_opens_its_link() {
+        let dir = crate::testutil::TempDir::new("md-linked-picture");
+        let tab = Tab::at(ThemePreference::Dark, dir.path().to_path_buf());
+        let mut file = md_file("[![logo](logo.png)](https://example.com)\n");
+        let shapes = tab.frame(&mut file).shapes;
+        // The picture isn't drawn yet: its placeholder box is the bg_hover fill.
+        let center = shapes
+            .iter()
+            .find_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill == DARK.bg_hover => Some(r.rect.center()),
+                _ => None,
+            })
+            .expect("the picture's box is painted");
         let input = |time: f64, events: Vec<egui::Event>| egui::RawInput {
             time: Some(time),
             events,

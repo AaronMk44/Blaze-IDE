@@ -29,7 +29,7 @@ use crate::workers::preview::Want;
 const ROW_HEIGHT: f32 = 24.0;
 const INDENT: f32 = 16.0;
 /// Characters drawn per code line (the rest of a minified line isn't useful to draw).
-const MAX_DRAW_CHARS: usize = 2000;
+pub(crate) const MAX_DRAW_CHARS: usize = 2000;
 /// Seconds a line stays marked after jumping to it.
 const MARK_FADE: f32 = 1.5;
 
@@ -734,7 +734,7 @@ fn code_line(ui: &mut Ui, rect: Rect, job: LayoutJob) -> egui::Response {
 
 /// The code font in its three styles.
 pub(crate) struct CodeFonts {
-    regular: FontId,
+    pub(crate) regular: FontId,
     bold: FontId,
     italic: FontId,
 }

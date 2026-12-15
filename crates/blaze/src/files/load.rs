@@ -12,6 +12,8 @@ use crate::preview::{PreviewKind, preview_kind};
 pub const HIGHLIGHT_LIMIT: u64 = 2 * 1024 * 1024;
 /// Bigger files aren't shown at all (they'd only cost memory).
 pub const SHOW_LIMIT: u64 = 20 * 1024 * 1024;
+/// Markdown bigger than this opens as text: laying out a long document takes too long.
+pub const MARKDOWN_LIMIT: u64 = 512 * 1024;
 /// Bigger images, PDFs and Office files aren't previewed. Blaze doesn't read them itself.
 pub const PREVIEW_LIMIT: u64 = 100 * 1024 * 1024;
 pub const TAB_WIDTH: usize = 4;
@@ -146,7 +148,7 @@ fn load_text(path: &Path, limits: &Limits) -> Content {
     let mut file = text_file(raw);
     file.highlight = bytes.len() as u64 <= limits.highlight;
     // Bigger ones stay text: drawing them as a preview would be slow.
-    if is_markdown(path) && file.highlight {
+    if is_markdown(path) && file.highlight && bytes.len() as u64 <= MARKDOWN_LIMIT {
         return Content::Markdown {
             doc: markdown::parse(&file),
             text: file,
@@ -409,6 +411,14 @@ mod tests {
         let content = load(&path);
         assert!(matches!(content, Content::Markdown { .. }), "{content:?}");
         assert!(content.text().is_some());
+    }
+
+    #[test]
+    fn a_markdown_file_over_512_kb_opens_as_text() {
+        let t = TempDir::new("load-md-big");
+        let path = t.path().join("big.md");
+        fs::write(&path, "word\n".repeat(512 * 1024 / 5 + 1)).unwrap();
+        assert!(matches!(load(&path), Content::Text(_)));
     }
 
     #[test]
