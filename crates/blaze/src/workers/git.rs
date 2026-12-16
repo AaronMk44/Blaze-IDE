@@ -492,83 +492,13 @@ mod tests {
     use super::*;
     use crate::git::command::Abort;
     use crate::git::parse::{Kind, LineKind};
-    use crate::testutil::TempDir;
+    use crate::testutil::{GitScratch, git_scratch};
     use std::fs;
-    use std::process::Command;
     use std::time::{Duration, Instant};
 
-    /// A temp folder plus env that keeps git away from the owner's settings: its own global
-    /// config file, no system config, and no repo search above the folder.
-    struct Scratch {
-        dir: TempDir,
-        env: Vec<(OsString, OsString)>,
-    }
-
-    impl Scratch {
-        /// None when git isn't installed.
-        fn new(tag: &str) -> Option<Self> {
-            Command::new("git").arg("--version").output().ok()?;
-            let dir = TempDir::new(tag);
-            let config = dir.path().join("gitconfig");
-            fs::write(
-                &config,
-                "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n\
-                 [commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n[pull]\n\trebase = false\n",
-            )
-            .unwrap();
-            let env = vec![
-                ("GIT_CONFIG_GLOBAL".into(), config.into_os_string()),
-                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-                (
-                    "GIT_CEILING_DIRECTORIES".into(),
-                    dir.path().as_os_str().to_owned(),
-                ),
-            ];
-            Some(Self { dir, env })
-        }
-
-        /// Runs real git; panics with git's message if it fails.
-        fn git(&self, cwd: &Path, args: &[&str]) -> String {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(cwd)
-                .envs(self.env.iter().map(|(k, v)| (k, v)))
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        }
-
-        /// A new repo in the scratch folder, as Blaze stores project folders.
-        fn repo(&self, name: &str) -> PathBuf {
-            let path = self.dir.path().join(name);
-            fs::create_dir_all(&path).unwrap();
-            self.git(&path, &["init", "-q"]);
-            crate::project_info::canonical(&path).unwrap()
-        }
-
-        fn commit_file(&self, repo: &Path, file: &str, text: &str, message: &str) {
-            fs::write(repo.join(file), text).unwrap();
-            self.git(repo, &["add", "--", file]);
-            self.git(repo, &["commit", "-q", "-m", message]);
-        }
-
-        fn worker(&self) -> GitWorker {
-            spawn_with(egui::Context::default(), self.env.clone())
-        }
-    }
-
-    macro_rules! scratch {
-        ($tag:expr) => {
-            match Scratch::new($tag) {
-                Some(s) => s,
-                None => return eprintln!("git isn't installed; skipped"),
-            }
-        };
+    /// A git worker that runs git with the scratch env.
+    fn worker(sc: &GitScratch) -> GitWorker {
+        spawn_with(egui::Context::default(), sc.env.clone())
     }
 
     /// The first event `pick` takes, within 20 s.
@@ -650,10 +580,10 @@ mod tests {
 
     #[test]
     fn a_folder_outside_any_repo_says_so() {
-        let sc = scratch!("git-norepo");
+        let sc = git_scratch!("git-norepo");
         let plain = sc.dir.path().join("plain");
         fs::create_dir_all(&plain).unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
         w.tx.send(Cmd::Status(plain.clone())).unwrap();
         let (root, why) = wait(&w, |e| match e {
             Event::NoRepo { root, why } => Some((root, why)),
@@ -664,10 +594,10 @@ mod tests {
 
     #[test]
     fn a_new_repo_lists_its_untracked_files() {
-        let sc = scratch!("git-new");
+        let sc = git_scratch!("git-new");
         let repo = sc.repo("r");
         fs::write(repo.join("a b é.txt"), "hi\n").unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
         let (s, remotes, progress) = status(&w, &repo);
         assert_eq!(s.head, None);
         assert_eq!(s.branch.as_deref(), Some("main"));
@@ -682,10 +612,10 @@ mod tests {
 
     #[test]
     fn stage_unstage_and_commit_in_a_new_repo() {
-        let sc = scratch!("git-commit");
+        let sc = git_scratch!("git-commit");
         let repo = sc.repo("r");
         fs::write(repo.join("a.txt"), "one\n").unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
         run(&w, &repo, Op::Stage(strings(&["a.txt"]))).unwrap();
         let (s, ..) = status(&w, &repo);
         assert_eq!(
@@ -713,7 +643,7 @@ mod tests {
     /// More path text than fits on a Windows command line (about 32,000 characters).
     #[test]
     fn hundreds_of_files_stage_and_unstage_at_once() {
-        let sc = scratch!("git-many");
+        let sc = git_scratch!("git-many");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a.txt", "one\n", "First");
         let names: Vec<String> = (0..400)
@@ -722,7 +652,7 @@ mod tests {
         for name in &names {
             fs::write(repo.join(name), "x\n").unwrap();
         }
-        let w = sc.worker();
+        let w = worker(&sc);
         run(&w, &repo, Op::Stage(names.clone())).unwrap();
         assert_eq!(status(&w, &repo).0.staged.len(), 400);
         let unstage = Op::Unstage {
@@ -735,12 +665,12 @@ mod tests {
 
     #[test]
     fn discard_restores_tracked_and_deletes_untracked() {
-        let sc = scratch!("git-discard");
+        let sc = git_scratch!("git-discard");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a.txt", "one\n", "First");
         fs::write(repo.join("a.txt"), "two\n").unwrap();
         fs::write(repo.join("new.txt"), "new\n").unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
         let op = Op::Discard {
             tracked: strings(&["a.txt"]),
             untracked: strings(&["new.txt"]),
@@ -752,13 +682,13 @@ mod tests {
 
     #[test]
     fn a_path_with_brackets_is_a_name_not_a_pattern() {
-        let sc = scratch!("git-literal");
+        let sc = git_scratch!("git-literal");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a[1].txt", "one\n", "First");
         sc.commit_file(&repo, "a1.txt", "one\n", "Second");
         fs::write(repo.join("a[1].txt"), "two\n").unwrap();
         fs::write(repo.join("a1.txt"), "two\n").unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
         let op = Op::Discard {
             tracked: strings(&["a[1].txt"]),
             untracked: Vec::new(),
@@ -770,11 +700,11 @@ mod tests {
 
     #[test]
     fn discard_refuses_paths_outside_the_repo() {
-        let sc = scratch!("git-discard-out");
+        let sc = git_scratch!("git-discard-out");
         let repo = sc.repo("r");
         let outside = sc.dir.path().join("outside.txt");
         fs::write(&outside, "keep me\n").unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
         let op = Op::Discard {
             tracked: Vec::new(),
             untracked: strings(&["../outside.txt"]),
@@ -785,12 +715,12 @@ mod tests {
 
     #[test]
     fn a_project_inside_a_bigger_repo_uses_paths_from_the_top() {
-        let sc = scratch!("git-sub");
+        let sc = git_scratch!("git-sub");
         let repo = sc.repo("r");
         fs::create_dir_all(repo.join("sub")).unwrap();
         fs::write(repo.join("sub").join("x.txt"), "x\n").unwrap();
         let root = crate::project_info::canonical(&repo.join("sub")).unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
         let (s, ..) = status(&w, &root);
         assert_eq!(s.unstaged[0].path, "sub/x.txt");
         run(&w, &root, Op::Stage(strings(&["sub/x.txt"]))).unwrap();
@@ -800,13 +730,13 @@ mod tests {
 
     #[test]
     fn says_where_git_keeps_its_state() {
-        let sc = scratch!("git-found");
+        let sc = git_scratch!("git-found");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a.txt", "one\n", "First");
         fs::create_dir_all(repo.join("sub")).unwrap();
         sc.git(&repo, &["worktree", "add", "-q", "-b", "wt", "../wt"]);
         let canonical = |p: &Path| crate::project_info::canonical(p).unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
         let found = |root: &Path| -> Vec<PathBuf> {
             w.tx.send(Cmd::Status(root.to_path_buf())).unwrap();
             let dirs = wait(&w, |e| match e {
@@ -827,10 +757,10 @@ mod tests {
 
     #[test]
     fn branches_are_made_switched_and_listed() {
-        let sc = scratch!("git-branches");
+        let sc = git_scratch!("git-branches");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a.txt", "one\n", "First");
-        let w = sc.worker();
+        let w = worker(&sc);
         run(&w, &repo, Op::Create("feature".into())).unwrap();
         assert_eq!(status(&w, &repo).0.branch.as_deref(), Some("feature"));
         run(&w, &repo, Op::Switch("main".into())).unwrap();
@@ -849,14 +779,14 @@ mod tests {
 
     #[test]
     fn a_refused_switch_changes_nothing() {
-        let sc = scratch!("git-refused");
+        let sc = git_scratch!("git-refused");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a.txt", "one\n", "First");
         sc.git(&repo, &["switch", "-q", "-c", "feature"]);
         sc.commit_file(&repo, "a.txt", "f\n", "On feature");
         sc.git(&repo, &["switch", "-q", "main"]);
         fs::write(repo.join("a.txt"), "local\n").unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
         let refused = run(&w, &repo, Op::Switch("feature".into()));
         assert!(refused.is_err_and(|e| !e.is_empty()));
         assert_eq!(status(&w, &repo).0.branch.as_deref(), Some("main"));
@@ -864,7 +794,7 @@ mod tests {
     }
 
     /// A bare repo as the remote, and a clone of it.
-    fn remote_and_clone(sc: &Scratch, name: &str) -> (PathBuf, PathBuf) {
+    fn remote_and_clone(sc: &GitScratch, name: &str) -> (PathBuf, PathBuf) {
         let remote = sc.dir.path().join("remote.git");
         if !remote.exists() {
             sc.git(sc.dir.path(), &["init", "-q", "--bare", "remote.git"]);
@@ -879,10 +809,10 @@ mod tests {
 
     #[test]
     fn push_fetch_and_pull_with_a_local_remote() {
-        let sc = scratch!("git-remote");
+        let sc = git_scratch!("git-remote");
         let (_, a) = remote_and_clone(&sc, "a");
         sc.commit_file(&a, "a.txt", "one\n", "First");
-        let w = sc.worker();
+        let w = worker(&sc);
         let first_push = Op::Push {
             new_upstream: Some(("origin".into(), "main".into())),
         };
@@ -903,7 +833,7 @@ mod tests {
 
     #[test]
     fn a_slow_fetch_doesnt_hold_up_reads() {
-        let sc = scratch!("git-slow-fetch");
+        let sc = git_scratch!("git-slow-fetch");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a.txt", "one\n", "First");
         sc.git(
@@ -937,7 +867,7 @@ mod tests {
 
     #[test]
     fn a_pull_with_conflicts_can_be_aborted() {
-        let sc = scratch!("git-conflict");
+        let sc = git_scratch!("git-conflict");
         let (_, a) = remote_and_clone(&sc, "a");
         sc.commit_file(&a, "a.txt", "one\n", "First");
         sc.git(&a, &["push", "-q", "-u", "origin", "main"]);
@@ -946,7 +876,7 @@ mod tests {
         sc.git(&b, &["push", "-q"]);
         sc.commit_file(&a, "a.txt", "two-a\n", "A's change");
 
-        let w = sc.worker();
+        let w = worker(&sc);
         assert!(run(&w, &a, Op::Pull).is_err());
         let (s, _, progress) = status(&w, &a);
         assert_eq!(progress, Progress::Merge);
@@ -964,7 +894,7 @@ mod tests {
 
     #[test]
     fn a_conflicted_files_diff_shows_the_markers() {
-        let sc = scratch!("git-conflict-diff");
+        let sc = git_scratch!("git-conflict-diff");
         let (_, a) = remote_and_clone(&sc, "a");
         sc.commit_file(&a, "a.txt", "one\n", "First");
         sc.git(&a, &["push", "-q", "-u", "origin", "main"]);
@@ -972,7 +902,7 @@ mod tests {
         sc.commit_file(&b, "a.txt", "two-b\n", "B's change");
         sc.git(&b, &["push", "-q"]);
         sc.commit_file(&a, "a.txt", "two-a\n", "A's change");
-        let w = sc.worker();
+        let w = worker(&sc);
         assert!(run(&w, &a, Op::Pull).is_err());
 
         let d = diff(&w, &a, DiffOf::Conflict("a.txt".into()));
@@ -983,14 +913,14 @@ mod tests {
 
     #[test]
     fn diffs_of_each_kind() {
-        let sc = scratch!("git-diffs");
+        let sc = git_scratch!("git-diffs");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a.txt", "one\n", "First");
         fs::write(repo.join("a.txt"), "two\n").unwrap();
         sc.git(&repo, &["add", "--", "a.txt"]);
         fs::write(repo.join("a.txt"), "three\n").unwrap();
         fs::write(repo.join("n.txt"), "new\n").unwrap();
-        let w = sc.worker();
+        let w = worker(&sc);
 
         let staged = diff(
             &w,
@@ -1023,13 +953,13 @@ mod tests {
 
     #[test]
     fn a_staged_rename_diffs_against_the_old_name() {
-        let sc = scratch!("git-rename");
+        let sc = git_scratch!("git-rename");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a.txt", "one\ntwo\nthree\nfour\nfive\n", "First");
         sc.git(&repo, &["mv", "a.txt", "b.txt"]);
         fs::write(repo.join("b.txt"), "one\ntwo\nTHREE\nfour\nfive\n").unwrap();
         sc.git(&repo, &["add", "--", "b.txt"]);
-        let w = sc.worker();
+        let w = worker(&sc);
         let (s, ..) = status(&w, &repo);
         assert_eq!(s.staged[0].old_path.as_deref(), Some("a.txt"));
         let renamed = DiffOf::Staged {
@@ -1050,10 +980,10 @@ mod tests {
 
     #[test]
     fn a_commits_files_are_listed() {
-        let sc = scratch!("git-commit-files");
+        let sc = git_scratch!("git-commit-files");
         let repo = sc.repo("r");
         sc.commit_file(&repo, "a.txt", "one\n", "First");
-        let w = sc.worker();
+        let w = worker(&sc);
         let id = log(&w, &repo)[0].id.clone();
         w.tx.send(Cmd::CommitFiles {
             root: repo.clone(),

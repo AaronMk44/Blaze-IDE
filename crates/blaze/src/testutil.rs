@@ -1,7 +1,9 @@
 //! Helpers shared by unit tests.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A folder under the system temp dir, deleted when dropped.
@@ -201,3 +203,75 @@ pub fn tab_input() -> egui::RawInput {
         ..Default::default()
     }
 }
+
+/// A temp folder plus env that keeps git away from the owner's settings: its own global
+/// config file, no system config, and no repo search above the folder.
+pub struct GitScratch {
+    pub dir: TempDir,
+    pub env: Vec<(OsString, OsString)>,
+}
+
+impl GitScratch {
+    /// None when git isn't installed.
+    pub fn new(tag: &str) -> Option<Self> {
+        Command::new("git").arg("--version").output().ok()?;
+        let dir = TempDir::new(tag);
+        let config = dir.path().join("gitconfig");
+        fs::write(
+            &config,
+            "[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n\
+             [commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n[pull]\n\trebase = false\n",
+        )
+        .unwrap();
+        let env = vec![
+            ("GIT_CONFIG_GLOBAL".into(), config.into_os_string()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            (
+                "GIT_CEILING_DIRECTORIES".into(),
+                dir.path().as_os_str().to_owned(),
+            ),
+        ];
+        Some(Self { dir, env })
+    }
+
+    /// Runs real git; panics with git's message if it fails.
+    pub fn git(&self, cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A new repo in the scratch folder, as Blaze stores project folders.
+    pub fn repo(&self, name: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        fs::create_dir_all(&path).unwrap();
+        self.git(&path, &["init", "-q"]);
+        crate::project_info::canonical(&path).unwrap()
+    }
+
+    pub fn commit_file(&self, repo: &Path, file: &str, text: &str, message: &str) {
+        fs::write(repo.join(file), text).unwrap();
+        self.git(repo, &["add", "--", file]);
+        self.git(repo, &["commit", "-q", "-m", message]);
+    }
+}
+
+/// A [`GitScratch`], or the test returns early when git isn't installed.
+macro_rules! git_scratch {
+    ($tag:expr) => {
+        match $crate::testutil::GitScratch::new($tag) {
+            Some(s) => s,
+            None => return eprintln!("git isn't installed; skipped"),
+        }
+    };
+}
+pub(crate) use git_scratch;
