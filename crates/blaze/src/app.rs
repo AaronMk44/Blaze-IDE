@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use blaze_sessions::{HistoryFolder, SessionMeta, Usage};
 use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
-use crate::commands::{FrontFile, RunningSession, Situation};
+use crate::commands::{self, FrontFile, RunningSession, Situation};
 use crate::config::{self, Config, Mode, Project, Server, ThemeChoice};
 use crate::editor::{Editor, find_editor};
 use crate::external;
@@ -29,7 +29,7 @@ use crate::ssh::token::Token;
 use crate::ssh::{run_bytes, secret};
 use crate::status;
 use crate::stopper::{StopAction, Stopper};
-use crate::ui::quick_open::QuickOpen;
+use crate::ui::quick_open::{self, Page, QuickOpen};
 use crate::workers::config_writer::ConfigWriter;
 use crate::workers::files::{
     self as files_worker, Cmd as FilesCmd, Event as FilesEvent, FilesWorker,
@@ -259,6 +259,11 @@ pub enum Action {
     /// Show the next (true) or previous running session, across projects.
     StepRunning(bool),
     SetTheme(ThemeChoice),
+    /// A row picked in the command palette: close the box, remember it, run its actions.
+    RunCommand {
+        id: String,
+        actions: Vec<Action>,
+    },
 }
 
 pub struct App {
@@ -298,6 +303,8 @@ pub struct App {
     pub files: HashMap<String, ProjectFiles>,
     /// The Ctrl+P file finder, when open.
     pub quick_open: Option<QuickOpen>,
+    /// The palette's commands run last, newest first (this run only).
+    pub recent_commands: Vec<String>,
     /// SSH sessions, at most one per server.
     pub ssh: Vec<SshLive>,
     pub server_form: Option<ServerForm>,
@@ -380,6 +387,7 @@ impl App {
             keys_in_shell: false,
             files: HashMap::new(),
             quick_open: None,
+            recent_commands: Vec::new(),
             ssh: Vec::new(),
             server_form: None,
             snippet_form: None,
@@ -1181,6 +1189,16 @@ impl App {
                     pf.close_active_tab();
                 }
             }
+            Action::RunCommand { id, actions } => {
+                self.quick_open = None;
+                commands::remember(&mut self.recent_commands, &id);
+                // Back to the terminal that had the keyboard, unless the command opens a box
+                // of its own.
+                self.focus_terminal = !actions.iter().any(commands::takes_keyboard);
+                for action in actions {
+                    self.apply(ctx, action);
+                }
+            }
             Action::FindInTab => self.find_in_tab(),
             Action::FindInSession => self.find_in_session(),
             Action::StepRunning(forward) => self.step_running(forward),
@@ -1593,9 +1611,8 @@ impl App {
             }
             match shortcut {
                 Shortcut::NewSession => self.apply(ctx, Action::NewSession),
-                // The command list comes with the palette box (plan Task 3); until then
-                // Ctrl+Shift+P keeps today's job.
-                Shortcut::QuickOpen | Shortcut::Palette => self.toggle_quick_open(),
+                Shortcut::QuickOpen => self.palette_key(Page::Files),
+                Shortcut::Palette => self.palette_key(Page::Commands),
                 Shortcut::ToggleFiles => self.apply(ctx, Action::ToggleFiles),
                 Shortcut::CloseTab => self.apply(ctx, Action::CloseTab),
                 Shortcut::Project(i) => {
@@ -1751,20 +1768,27 @@ impl App {
         }
     }
 
-    fn toggle_quick_open(&mut self) {
-        if self.quick_open.take().is_some() {
-            self.focus_terminal = true;
+    /// Ctrl+P (files) or Ctrl+Shift+P (commands): open the box on that list, switch the open
+    /// box to it, or close the box when that list is already showing.
+    fn palette_key(&mut self, page: Page) {
+        if let Some(open) = self.quick_open.as_mut() {
+            if open.switch(page) {
+                self.quick_open = None;
+                self.focus_terminal = true;
+            }
             return;
         }
-        let Some(project) = self.active_project() else {
-            return;
-        };
-        let id = project.id.clone();
-        if !self.files.contains_key(&id) {
+        let mode = self.cfg.ui.mode;
+        let project = (self.active_project())
+            .map(|p| p.id.clone())
+            .filter(|id| mode == Mode::Code && self.files.contains_key(id));
+        if !quick_open::opens(page, mode, project.is_some()) {
             return;
         }
-        self.request_file_index(&id);
-        self.quick_open = Some(QuickOpen::new(id));
+        if let Some(id) = &project {
+            self.request_file_index(id);
+        }
+        self.quick_open = Some(QuickOpen::new(project, page));
     }
 
     /// Ask the files worker for project `id`'s file list, if it is missing or out of date.
@@ -1999,7 +2023,14 @@ impl eframe::App for App {
             ui::add_project::show(self, &ctx, &mut actions);
         }
         if self.quick_open.is_some() {
-            ui::quick_open::show(self, &ctx, &mut actions);
+            // Built only while the commands list shows: it reads the whole screen.
+            let entries = match self.quick_open.as_ref().map(QuickOpen::page) {
+                Some(Page::Commands) => {
+                    commands::ordered(commands::commands(&self.situation()), &self.recent_commands)
+                }
+                _ => Vec::new(),
+            };
+            ui::quick_open::show(self, &ctx, &entries, &mut actions);
         }
         for action in actions {
             self.apply(&ctx, action);
