@@ -1,0 +1,2 @@
+# Shell scripts run on macOS and Linux, where CRLF line ends break them.
+*.sh text eol=lf
