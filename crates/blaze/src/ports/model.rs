@@ -51,16 +51,26 @@ pub struct Group {
     pub rows: Vec<Row>,
 }
 
-/// One row per port, sorted by port. Processes sharing a port (a server and its workers)
-/// become one row led by the oldest of them.
+impl Row {
+    /// The leading process's id. With the port, it names the row.
+    pub fn pid(&self) -> u32 {
+        self.pids[0].0
+    }
+}
+
+/// One row per port and program, sorted by port. Processes of one program sharing a port
+/// (a server and its workers) become one row led by the oldest of them. Different programs
+/// on one port number (one on `127.0.0.1`, one on every address) stay apart: stopping one
+/// must never end the other.
 pub fn rows(listening: Vec<Listening>) -> Vec<Row> {
-    let mut by_port: BTreeMap<u16, Vec<Listening>> = BTreeMap::new();
+    let mut by_port: BTreeMap<(u16, String), Vec<Listening>> = BTreeMap::new();
     for l in listening {
-        by_port.entry(l.port).or_default().push(l);
+        let key = (l.port, l.proc.name.to_lowercase());
+        by_port.entry(key).or_default().push(l);
     }
     by_port
         .into_iter()
-        .map(|(port, mut holders)| {
+        .map(|((port, _), mut holders)| {
             // Oldest first; an unknown start time (0) goes last.
             holders.sort_by_key(|l| (l.proc.started == 0, l.proc.started, l.proc.pid));
             let lead = &holders[0].proc;
@@ -228,6 +238,31 @@ mod tests {
             ),
             ("node", "node server.js", "node server.js")
         );
+    }
+
+    /// macOS's AirPlay receiver on `*:5000` and a Flask server on `127.0.0.1:5000` are two
+    /// programs: Stop on one must never end the other.
+    #[test]
+    fn different_programs_on_one_port_number_stay_apart() {
+        let mut airplay = listening(5000, 40, 10, None, false);
+        airplay.proc.name = "ControlCenter".to_owned();
+        let r = rows(vec![
+            listening(5000, 90, 500, Some("/code/api"), true),
+            airplay,
+        ]);
+        let seen: Vec<_> = r
+            .iter()
+            .map(|r| (r.port, r.name.as_str(), r.pids.clone(), r.network))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (5000, "ControlCenter", vec![(40, 10)], true),
+                (5000, "node", vec![(90, 500)], false)
+            ]
+        );
+        assert_eq!((r[0].pid(), r[1].pid()), (40, 90));
+        assert_eq!(r[1].cwd, Some(PathBuf::from("/code/api")));
     }
 
     #[test]

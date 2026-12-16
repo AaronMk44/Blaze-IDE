@@ -56,6 +56,10 @@ prints a made-up conversation, not Claude Code itself.
   under *Other*. **Open** shows `http://localhost:<port>` in your browser. **Stop** asks
   first, then ends the program (on macOS and Linux it is asked to quit, and *Force stop* is
   offered if it stays). The list is read every 2 seconds, and only while the tab is showing.
+  On macOS and Linux only your own programs are listed (not another user's or root's, such
+  as a system database). On Linux a server that runs several worker processes shows as one
+  of them, and stopping it may only restart that worker: stop such servers where you
+  started them.
 - The footer shows how many sessions run, how many need you, and Blaze's own memory use.
 - Light and dark: the button at the right of the footer switches System → Light → Dark.
   System follows your Windows setting. The choice is saved as `theme` under `[ui]` in

@@ -22,8 +22,11 @@ pub enum Cmd {
 #[derive(Debug)]
 pub enum Event {
     Scanned(Result<Vec<Listening>, String>),
+    /// A `Stop` was run: its port, processes and `force`, and how it went.
     Stopped {
         port: u16,
+        pids: Vec<(u32, u64)>,
+        force: bool,
         /// The first process that couldn't be ended, if any.
         result: Result<(), String>,
     },
@@ -47,13 +50,18 @@ pub fn spawn(ctx: egui::Context) -> PortsWorker {
                     Cmd::Stop { port, pids, force } => {
                         let scanner = scanner.get_or_insert_with(Scanner::new);
                         let mut result = Ok(());
-                        for (pid, started) in pids {
+                        for &(pid, started) in &pids {
                             let stopped = scanner.stop(pid, started, force);
                             if result.is_ok() {
                                 result = stopped;
                             }
                         }
-                        Event::Stopped { port, result }
+                        Event::Stopped {
+                            port,
+                            pids,
+                            force,
+                            result,
+                        }
                     }
                     Cmd::Rest => {
                         scanner = None;
@@ -112,12 +120,16 @@ mod tests {
             force: false,
         };
         worker.tx.send(stop).unwrap();
-        let Event::Stopped { port, result } =
-            worker.rx.recv_timeout(Duration::from_secs(20)).unwrap()
+        let Event::Stopped {
+            port,
+            pids,
+            force,
+            result,
+        } = worker.rx.recv_timeout(Duration::from_secs(20)).unwrap()
         else {
             panic!("no answer")
         };
-        assert_eq!(port, 1234);
+        assert_eq!((port, pids, force), (1234, vec![(child.id(), 1)], false));
         assert_eq!(result, Err("That program has already ended.".to_owned()));
         let _ = child.kill();
         let _ = child.wait();

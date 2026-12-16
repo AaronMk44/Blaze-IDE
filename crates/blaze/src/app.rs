@@ -631,7 +631,7 @@ impl App {
 
     fn drain_port_events(&mut self) {
         while let Ok(event) = self.ports_worker.rx.try_recv() {
-            for cmd in self.ports.apply(event) {
+            for cmd in self.ports.apply(event, Instant::now()) {
                 let _ = self.ports_worker.tx.send(cmd);
             }
         }

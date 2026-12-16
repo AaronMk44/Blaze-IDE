@@ -11,8 +11,8 @@ pub const EVERY: Duration = Duration::from_secs(2);
 /// The tab counts as showing this long after it was last drawn. Longer than [`EVERY`]:
 /// an idle window is only drawn again when the next read is due.
 pub const SEEN_FOR: Duration = Duration::from_secs(3);
-/// A program asked to quit gets this many reads to leave before Force stop is offered.
-const READS_TO_QUIT: u8 = 2;
+/// A program asked to quit gets this long to leave before Force stop is offered.
+pub const QUIT_TIME: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortsAction {
@@ -20,7 +20,11 @@ pub enum PortsAction {
     Open,
     /// Open `http://localhost:<port>` in the browser.
     Browse(u16),
-    AskStop(u16),
+    /// Ask before stopping the row with this port and leading process.
+    AskStop {
+        port: u16,
+        pid: u32,
+    },
     Confirmed,
     Cancelled,
     /// Open or close the "Other" group.
@@ -38,6 +42,9 @@ pub struct StopQuestion {
     pub risky: String,
     pub focus_cancel: bool,
     pub port: u16,
+    /// The processes the question is about, as (process id, start time): exactly these are
+    /// ended, whatever holds the port by then.
+    pub pids: Vec<(u32, u64)>,
 }
 
 pub struct PortsPanel {
@@ -56,8 +63,9 @@ pub struct PortsPanel {
     waiting: bool,
     /// The worker has been told the tab is hidden (or was never asked to read).
     resting: bool,
-    /// Ports whose program was asked to quit, with the reads that still listed it since.
-    asked_to_quit: HashMap<u16, u8>,
+    /// Rows (port, leading process) whose program was asked to quit: when, and whether it
+    /// was still listed [`QUIT_TIME`] later.
+    asked_to_quit: HashMap<(u16, u32), (Instant, bool)>,
 }
 
 impl Default for PortsPanel {
@@ -113,24 +121,29 @@ impl PortsPanel {
     }
 
     /// When [`requests`](Self::requests) next has something to do; None while the tab is
-    /// hidden.
+    /// hidden, and while a read is on its way (its answer asks for a frame itself).
     pub fn next_due(&self, now: Instant) -> Option<Instant> {
-        if !self.showing(now) {
+        if !self.showing(now) || self.waiting {
             return None;
         }
         Some(self.last_asked.map_or(now, |asked| asked + EVERY))
     }
 
-    pub fn apply(&mut self, event: Event) -> Vec<Cmd> {
+    pub fn apply(&mut self, event: Event, now: Instant) -> Vec<Cmd> {
         match event {
             Event::Scanned(Ok(found)) => {
                 let rows = rows(found);
-                let listed = |port: u16| rows.iter().any(|r| r.port == port);
-                self.asked_to_quit.retain(|&port, _| listed(port));
-                for reads in self.asked_to_quit.values_mut() {
-                    *reads = reads.saturating_add(1);
+                let listed =
+                    |port: u16, pid: u32| rows.iter().any(|r| (r.port, r.pid()) == (port, pid));
+                self.asked_to_quit
+                    .retain(|&(port, pid), _| listed(port, pid));
+                for (asked, still_there) in self.asked_to_quit.values_mut() {
+                    *still_there = now.saturating_duration_since(*asked) >= QUIT_TIME;
                 }
-                if self.confirm.as_ref().is_some_and(|q| !listed(q.port)) {
+                // A question is about the processes it named: it goes when they change.
+                let still_asked =
+                    |q: &StopQuestion| rows.iter().any(|r| r.port == q.port && r.pids == q.pids);
+                if self.confirm.as_ref().is_some_and(|q| !still_asked(q)) {
                     self.confirm = None;
                 }
                 self.rows = Some(rows);
@@ -143,18 +156,26 @@ impl PortsPanel {
                 self.waiting = false;
                 Vec::new()
             }
-            Event::Stopped { port, result } => {
-                match result {
-                    // Windows ends programs the hard way at once: nothing to force later.
-                    Ok(()) if !cfg!(windows) => {
-                        self.asked_to_quit.insert(port, 0);
+            Event::Stopped {
+                port,
+                pids,
+                force,
+                result,
+            } => {
+                let row = pids.first().map(|&(pid, _)| (port, pid));
+                match (result, row) {
+                    // Asked to quit: Force stop is offered if it is still there after a
+                    // while. (Windows ends programs the hard way at once.)
+                    (Ok(()), Some(row)) if !force && !cfg!(windows) => {
+                        self.asked_to_quit.insert(row, (now, false));
                     }
-                    Ok(()) => {}
-                    Err(e) => self.stop_error = Some(e),
+                    (Ok(()), _) => {}
+                    (Err(e), _) => self.stop_error = Some(e),
                 }
                 // Show the result without waiting for the next turn.
                 self.waiting = true;
                 self.resting = false;
+                self.last_asked = Some(now);
                 vec![Cmd::Scan]
             }
         }
@@ -164,18 +185,19 @@ impl PortsPanel {
     pub fn act(&mut self, action: PortsAction) -> Vec<Cmd> {
         match action {
             PortsAction::Open | PortsAction::Browse(_) | PortsAction::Copy(_) => {}
-            PortsAction::AskStop(port) => self.ask_stop(port),
+            PortsAction::AskStop { port, pid } => self.ask_stop(port, pid),
             PortsAction::Confirmed => {
                 let Some(question) = self.confirm.take() else {
                     return Vec::new();
                 };
-                let Some(row) = self.row(question.port) else {
-                    return Vec::new();
-                };
+                let force = question
+                    .pids
+                    .first()
+                    .is_some_and(|&(pid, _)| self.force(question.port, pid));
                 return vec![Cmd::Stop {
-                    port: row.port,
-                    pids: row.pids.clone(),
-                    force: self.force(row.port),
+                    port: question.port,
+                    pids: question.pids,
+                    force,
                 }];
             }
             PortsAction::Cancelled => self.confirm = None,
@@ -185,28 +207,28 @@ impl PortsPanel {
         Vec::new()
     }
 
-    /// The row's button reads "Force stop": its program was asked to quit and is still
-    /// listed.
-    pub fn force(&self, port: u16) -> bool {
+    /// The button of the row with this port and leading process reads "Force stop": the
+    /// program was asked to quit and was still listed [`QUIT_TIME`] later.
+    pub fn force(&self, port: u16, pid: u32) -> bool {
         self.asked_to_quit
-            .get(&port)
-            .is_some_and(|&reads| reads >= READS_TO_QUIT)
+            .get(&(port, pid))
+            .is_some_and(|&(_, still_there)| still_there)
     }
 
-    fn row(&self, port: u16) -> Option<&Row> {
-        self.rows.as_ref()?.iter().find(|r| r.port == port)
+    fn row(&self, port: u16, pid: u32) -> Option<&Row> {
+        let rows = self.rows.as_ref()?;
+        rows.iter().find(|r| (r.port, r.pid()) == (port, pid))
     }
 
-    fn ask_stop(&mut self, port: u16) {
-        let Some(row) = self.row(port) else {
+    fn ask_stop(&mut self, port: u16, pid: u32) {
+        let Some(row) = self.row(port, pid) else {
             return;
         };
-        let verb = if self.force(port) {
+        let verb = if self.force(port, pid) {
             "Force stop"
         } else {
             "Stop"
         };
-        let (pid, _) = row.pids[0];
         let text = match row.pids.len() - 1 {
             0 => format!(
                 "{} (process {pid}) will be ended. Anything it hasn't saved is lost.",
@@ -223,6 +245,7 @@ impl PortsPanel {
             risky: verb.to_owned(),
             focus_cancel: true,
             port,
+            pids: row.pids.clone(),
         });
     }
 }
@@ -236,30 +259,43 @@ mod tests {
         Duration::from_millis(n)
     }
 
-    /// A scan that found "node" (process 7, started at 100) on each of `ports`.
-    fn scanned(ports: &[u16]) -> Event {
-        let found = ports
-            .iter()
-            .map(|&port| Listening {
-                port,
-                local_only: true,
-                proc: Proc {
-                    pid: 7,
-                    name: "node".to_owned(),
-                    cmd: vec!["node".to_owned(), "server.js".to_owned()],
-                    cwd: None,
-                    memory: 10,
-                    started: 100,
-                },
-            })
-            .collect();
-        Event::Scanned(Ok(found))
+    fn node(port: u16, pid: u32, started: u64) -> Listening {
+        Listening {
+            port,
+            local_only: true,
+            proc: Proc {
+                pid,
+                name: "node".to_owned(),
+                cmd: vec!["node".to_owned(), "server.js".to_owned()],
+                cwd: None,
+                memory: 10,
+                started,
+            },
+        }
     }
 
-    fn with_rows(ports: &[u16]) -> PortsPanel {
+    /// A scan that found "node" (process 7, started at 100) on each of `ports`.
+    fn scanned(ports: &[u16]) -> Event {
+        Event::Scanned(Ok(ports.iter().map(|&port| node(port, 7, 100)).collect()))
+    }
+
+    fn with_rows(ports: &[u16], now: Instant) -> PortsPanel {
         let mut p = PortsPanel::new();
-        p.apply(scanned(ports));
+        p.apply(scanned(ports), now);
         p
+    }
+
+    fn ask(port: u16) -> PortsAction {
+        PortsAction::AskStop { port, pid: 7 }
+    }
+
+    fn stopped(port: u16, force: bool, result: Result<(), &str>) -> Event {
+        Event::Stopped {
+            port,
+            pids: vec![(7, 100)],
+            force,
+            result: result.map_err(str::to_owned),
+        }
     }
 
     #[test]
@@ -270,16 +306,30 @@ mod tests {
         p.seen(t0);
         assert_eq!(p.requests(t0), [Cmd::Scan]);
         assert!(p.requests(t0 + ms(100)).is_empty(), "one read at a time");
-        p.apply(scanned(&[3000]));
+        p.apply(scanned(&[3000]), t0 + ms(150));
         assert!(p.requests(t0 + ms(1900)).is_empty());
         assert_eq!(p.next_due(t0 + ms(1900)), Some(t0 + EVERY));
         p.seen(t0 + ms(1900));
         assert_eq!(p.requests(t0 + ms(2000)), [Cmd::Scan]);
-        p.apply(scanned(&[3000]));
+        p.apply(scanned(&[3000]), t0 + ms(2100));
         // Hidden: one Rest, then silence.
         assert_eq!(p.requests(t0 + ms(6000)), [Cmd::Rest]);
         assert!(p.requests(t0 + ms(9000)).is_empty());
         assert_eq!(p.next_due(t0 + ms(9000)), None);
+    }
+
+    /// A read that takes long (or a worker that died) must not make Blaze redraw non-stop:
+    /// the answer itself asks for the next frame.
+    #[test]
+    fn nothing_is_due_while_a_read_is_on_its_way() {
+        let t0 = Instant::now();
+        let mut p = PortsPanel::new();
+        p.seen(t0);
+        assert_eq!(p.requests(t0), [Cmd::Scan]);
+        p.seen(t0 + ms(2500));
+        assert_eq!(p.next_due(t0 + ms(2500)), None);
+        p.apply(scanned(&[3000]), t0 + ms(2600));
+        assert_eq!(p.next_due(t0 + ms(2600)), Some(t0 + EVERY));
     }
 
     #[test]
@@ -288,24 +338,23 @@ mod tests {
         let mut p = PortsPanel::new();
         p.seen(t0);
         p.requests(t0);
-        p.apply(scanned(&[3000]));
+        p.apply(scanned(&[3000]), t0);
         p.seen(t0 + ms(2000));
         p.requests(t0 + ms(2000));
-        p.apply(Event::Scanned(
-            Err("Couldn't read the open ports: x".into()),
-        ));
+        let failed = Event::Scanned(Err("Couldn't read the open ports: x".into()));
+        p.apply(failed, t0 + ms(2000));
         assert_eq!(p.error.as_deref(), Some("Couldn't read the open ports: x"));
         assert_eq!(p.rows.as_ref().unwrap().len(), 1);
         p.seen(t0 + ms(4000));
         assert_eq!(p.requests(t0 + ms(4000)), [Cmd::Scan]);
-        p.apply(scanned(&[3000]));
+        p.apply(scanned(&[3000]), t0 + ms(4000));
         assert_eq!(p.error, None);
     }
 
     #[test]
     fn stop_asks_first_and_cancel_does_nothing() {
-        let mut p = with_rows(&[5173]);
-        assert!(p.act(PortsAction::AskStop(5173)).is_empty());
+        let mut p = with_rows(&[5173], Instant::now());
+        assert!(p.act(ask(5173)).is_empty());
         let q = p.confirm.clone().unwrap();
         assert_eq!(
             (q.title.as_str(), q.risky.as_str(), q.focus_cancel, q.port),
@@ -321,8 +370,9 @@ mod tests {
 
     #[test]
     fn confirmed_stops_the_ports_processes_then_reads_again() {
-        let mut p = with_rows(&[5173]);
-        p.act(PortsAction::AskStop(5173));
+        let t0 = Instant::now();
+        let mut p = with_rows(&[5173], t0);
+        p.act(ask(5173));
         assert_eq!(
             p.act(PortsAction::Confirmed),
             [Cmd::Stop {
@@ -332,46 +382,77 @@ mod tests {
             }]
         );
         assert_eq!(p.confirm, None);
-        let stopped = Event::Stopped {
-            port: 5173,
-            result: Ok(()),
-        };
-        assert_eq!(p.apply(stopped), [Cmd::Scan]);
+        assert_eq!(p.apply(stopped(5173, false, Ok(())), t0), [Cmd::Scan]);
+    }
+
+    /// The question named process 7. If the server restarted (or another program took the
+    /// port) while the question was open, Confirm must not end the newcomer.
+    #[test]
+    fn the_question_goes_when_its_processes_change() {
+        let t0 = Instant::now();
+        let mut p = with_rows(&[5173], t0);
+        p.act(ask(5173));
+        p.apply(Event::Scanned(Ok(vec![node(5173, 8, 900)])), t0);
+        assert_eq!(p.confirm, None);
+        assert!(p.act(PortsAction::Confirmed).is_empty());
+    }
+
+    /// Two programs on one port number are two rows: each is asked about by its own id.
+    #[test]
+    fn stop_ends_only_the_row_that_was_asked_about() {
+        let t0 = Instant::now();
+        let mut p = PortsPanel::new();
+        let mut airplay = node(5000, 40, 10);
+        airplay.proc.name = "ControlCenter".to_owned();
+        p.apply(Event::Scanned(Ok(vec![airplay, node(5000, 90, 500)])), t0);
+        p.act(PortsAction::AskStop {
+            port: 5000,
+            pid: 90,
+        });
+        assert_eq!(p.confirm.as_ref().unwrap().title, "Stop node on port 5000?");
+        assert_eq!(
+            p.act(PortsAction::Confirmed),
+            [Cmd::Stop {
+                port: 5000,
+                pids: vec![(90, 500)],
+                force: false
+            }]
+        );
     }
 
     #[test]
     fn a_failed_stop_is_shown_and_can_be_dismissed() {
-        let mut p = with_rows(&[80]);
-        p.act(PortsAction::AskStop(80));
+        let t0 = Instant::now();
+        let mut p = with_rows(&[80], t0);
+        p.act(ask(80));
         p.act(PortsAction::Confirmed);
-        p.apply(Event::Stopped {
-            port: 80,
-            result: Err("Blaze isn't allowed to stop node.".into()),
-        });
+        let failed = stopped(80, false, Err("Blaze isn't allowed to stop node."));
+        p.apply(failed, t0);
         assert_eq!(
             p.stop_error.as_deref(),
             Some("Blaze isn't allowed to stop node.")
         );
-        assert!(!p.force(80), "it was never asked to quit");
+        p.apply(scanned(&[80]), t0 + QUIT_TIME + ms(500));
+        assert!(!p.force(80, 7), "it was never asked to quit");
         p.act(PortsAction::DismissError);
         assert_eq!(p.stop_error, None);
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn a_server_that_ignores_quit_gets_force_stop() {
-        let mut p = with_rows(&[5173]);
-        p.act(PortsAction::AskStop(5173));
+    fn a_server_that_ignores_quit_gets_force_stop_after_a_while() {
+        let t0 = Instant::now();
+        let mut p = with_rows(&[5173], t0);
+        p.act(ask(5173));
         p.act(PortsAction::Confirmed);
-        p.apply(Event::Stopped {
-            port: 5173,
-            result: Ok(()),
-        });
-        p.apply(scanned(&[5173]));
-        assert!(!p.force(5173), "it may still be shutting down");
-        p.apply(scanned(&[5173]));
-        assert!(p.force(5173), "still listed two reads later");
-        p.act(PortsAction::AskStop(5173));
+        p.apply(stopped(5173, false, Ok(())), t0);
+        // However many reads come back, it gets time to shut down.
+        p.apply(scanned(&[5173]), t0 + ms(50));
+        p.apply(scanned(&[5173]), t0 + ms(2000));
+        assert!(!p.force(5173, 7), "it may still be shutting down");
+        p.apply(scanned(&[5173]), t0 + QUIT_TIME);
+        assert!(p.force(5173, 7), "still listed after the wait");
+        p.act(ask(5173));
         let q = p.confirm.clone().unwrap();
         assert_eq!(
             (q.title.as_str(), q.risky.as_str()),
@@ -385,50 +466,54 @@ mod tests {
                 force: true
             }]
         );
-        p.apply(Event::Stopped {
-            port: 5173,
-            result: Ok(()),
-        });
-        p.apply(scanned(&[]));
-        assert!(!p.force(5173));
+        p.apply(stopped(5173, true, Ok(())), t0 + QUIT_TIME);
+        p.apply(scanned(&[]), t0 + QUIT_TIME + ms(100));
+        assert!(!p.force(5173, 7));
+    }
+
+    /// Another program that takes the port right after is not offered Force stop.
+    #[cfg(not(windows))]
+    #[test]
+    fn force_stop_is_for_the_program_that_was_asked_to_quit() {
+        let t0 = Instant::now();
+        let mut p = with_rows(&[5173], t0);
+        p.act(ask(5173));
+        p.act(PortsAction::Confirmed);
+        p.apply(stopped(5173, false, Ok(())), t0);
+        p.apply(Event::Scanned(Ok(vec![node(5173, 8, 900)])), t0 + QUIT_TIME);
+        assert!(!p.force(5173, 8));
+        assert!(!p.force(5173, 7));
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_never_offers_force_stop() {
-        let mut p = with_rows(&[5173]);
-        p.act(PortsAction::AskStop(5173));
+        let t0 = Instant::now();
+        let mut p = with_rows(&[5173], t0);
+        p.act(ask(5173));
         p.act(PortsAction::Confirmed);
-        p.apply(Event::Stopped {
-            port: 5173,
-            result: Ok(()),
-        });
-        p.apply(scanned(&[5173]));
-        p.apply(scanned(&[5173]));
-        assert!(!p.force(5173));
+        p.apply(stopped(5173, false, Ok(())), t0);
+        p.apply(scanned(&[5173]), t0 + QUIT_TIME + ms(100));
+        assert!(!p.force(5173, 7));
     }
 
     #[test]
     fn a_port_that_left_the_list_is_not_stopped() {
-        let mut p = with_rows(&[5173]);
-        p.act(PortsAction::AskStop(5173));
-        p.apply(scanned(&[]));
+        let t0 = Instant::now();
+        let mut p = with_rows(&[5173], t0);
+        p.act(ask(5173));
+        p.apply(scanned(&[]), t0);
         assert_eq!(p.confirm, None, "the question goes with its row");
         assert!(p.act(PortsAction::Confirmed).is_empty());
     }
 
     #[test]
     fn several_processes_are_named_in_the_question() {
+        let t0 = Instant::now();
         let mut p = PortsPanel::new();
-        let Event::Scanned(Ok(mut found)) = scanned(&[3000]) else {
-            unreachable!()
-        };
-        let mut worker = found[0].clone();
-        worker.proc.pid = 8;
-        worker.proc.started = 150;
-        found.push(worker);
-        p.apply(Event::Scanned(Ok(found)));
-        p.act(PortsAction::AskStop(3000));
+        let found = vec![node(3000, 7, 100), node(3000, 8, 150)];
+        p.apply(Event::Scanned(Ok(found)), t0);
+        p.act(ask(3000));
         assert_eq!(
             p.confirm.as_ref().unwrap().text,
             "node server.js (process 7) and 1 more will be ended. Anything they haven't saved is lost."

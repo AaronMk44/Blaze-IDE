@@ -174,16 +174,19 @@ fn port_row(
 
     // From the right edge: Stop, Open, the running time, the memory, the network mark.
     let mut right = rect.right() - PAD + 6.0;
-    let stop = if panel.force(row.port) {
+    let stop = if panel.force(row.port, row.pid()) {
         "Force stop"
     } else {
         "Stop"
     };
-    if button_at(ui, rect, &mut right, row.port, stop, t.error).clicked() {
-        actions.push(PortsAction::AskStop(row.port));
+    if button_at(ui, rect, &mut right, row, stop, t.error).clicked() {
+        actions.push(PortsAction::AskStop {
+            port: row.port,
+            pid: row.pid(),
+        });
     }
     let address = format!("http://localhost:{}", row.port);
-    let open = button_at(ui, rect, &mut right, row.port, "Open", t.accent);
+    let open = button_at(ui, rect, &mut right, row, "Open", t.accent);
     if open.on_hover_text(format!("Open {address}")).clicked() {
         actions.push(PortsAction::Browse(row.port));
     }
@@ -211,8 +214,12 @@ fn port_row(
     if row.network {
         small("network".to_owned(), 44.0, t.needs_you);
         let at = Rect::from_min_max(pos2(right, rect.top()), pos2(right + 52.0, rect.bottom()));
-        ui.interact(at, Id::unique(("port_network", row.port)), Sense::hover())
-            .on_hover_text("Other machines on your network can reach this port.");
+        ui.interact(
+            at,
+            Id::unique(("port_network", row.port, row.pid())),
+            Sense::hover(),
+        )
+        .on_hover_text("Other machines on your network can reach this port.");
     }
 
     let command = match row.pids.len() - 1 {
@@ -265,14 +272,14 @@ fn button_at(
     ui: &mut Ui,
     row: Rect,
     right: &mut f32,
-    port: u16,
+    of: &Row,
     text: &str,
     color: Color32,
 ) -> Response {
     let width = if text.len() > 4 { 76.0 } else { 44.0 };
     let at = Rect::from_min_max(pos2(*right - width, row.top()), pos2(*right, row.bottom()));
     *right -= width;
-    let id = Id::unique(("port_button", port, text));
+    let id = Id::unique(("port_button", of.port, of.pid(), text));
     let response = ui
         .interact(at, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -472,7 +479,7 @@ mod tests {
         );
         assert_eq!(
             click(&panel, &groups, "Stop", 1),
-            [PortsAction::AskStop(8000)]
+            [PortsAction::AskStop { port: 8000, pid: 7 }]
         );
     }
 
