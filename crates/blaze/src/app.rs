@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use blaze_sessions::{HistoryFolder, SessionMeta};
+use blaze_sessions::{HistoryFolder, SessionMeta, Usage};
 use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
 use crate::config::{self, Config, Mode, Project, Server};
@@ -36,6 +36,7 @@ use crate::workers::folder_picker::FolderPicker;
 use crate::workers::git::{self as git_worker, GitWorker};
 use crate::workers::preview::{PreviewWorker, Timing, this_program};
 use crate::workers::sessions::{self, Cmd, Detected, Detection, Event, FolderInfo, SessionWorker};
+use crate::workers::usage::{self as usage_worker, UsageWorker};
 use crate::{theme, ui};
 
 /// Wait this long after the last keystroke in the Folder field before checking it.
@@ -49,6 +50,8 @@ pub struct ProjectSessions {
     pub loaded: bool,
     /// The project folder was deleted or moved.
     pub missing: bool,
+    /// A new number each time a list arrives.
+    pub stamp: u64,
 }
 
 /// A `claude` process Blaze started, running or ended.
@@ -254,6 +257,8 @@ pub struct App {
     pub font: TermFont,
     /// Per project id.
     pub sessions: HashMap<String, ProjectSessions>,
+    /// What each session used, by session id (filled in by the usage worker).
+    pub usage: HashMap<String, Usage>,
     pub live: Vec<Live>,
     pub search: String,
     pub add: Option<AddProject>,
@@ -296,6 +301,11 @@ pub struct App {
     pub memory: MemoryMeter,
     writer: ConfigWriter,
     worker: SessionWorker,
+    usage_worker: UsageWorker,
+    /// The project and list (by stamp) the usage worker was last asked to count.
+    usage_sent: Option<(String, u64)>,
+    /// The last stamp given to a session list.
+    stamps: u64,
     files_worker: FilesWorker,
     git_worker: GitWorker,
     /// Runs the helper process that decodes previews.
@@ -339,6 +349,7 @@ impl App {
             home: dirs::home_dir(),
             font,
             sessions: HashMap::new(),
+            usage: HashMap::new(),
             live: Vec::new(),
             search: String::new(),
             add: None,
@@ -364,6 +375,9 @@ impl App {
             memory: MemoryMeter::spawn(ctx.clone(), preview.helper_pid()),
             writer: ConfigWriter::spawn(cfg_path),
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
+            usage_worker: usage_worker::spawn(ctx.clone()),
+            usage_sent: None,
+            stamps: 0,
             files_worker: files_worker::spawn(ctx.clone()),
             git_worker: git_worker::spawn(ctx.clone()),
             preview,
@@ -513,11 +527,13 @@ impl App {
                     exists,
                 } => {
                     if let Some(p) = self.cfg.projects.iter().find(|p| p.path == project) {
+                        self.stamps += 1;
                         let entry = ProjectSessions {
                             list: sessions,
                             branch,
                             loaded: true,
                             missing: !exists,
+                            stamp: self.stamps,
                         };
                         self.sessions.insert(p.id.clone(), entry);
                     }
@@ -530,6 +546,31 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Take what the usage worker counted, then ask it to count the open project's sessions
+    /// when that project or its list changed.
+    fn tick_usage(&mut self) {
+        while let Ok(usage_worker::Event::Counted { id, usage }) = self.usage_worker.rx.try_recv() {
+            self.usage.insert(id, usage);
+        }
+        let Some(id) = self.cfg.ui.active_project.clone() else {
+            return;
+        };
+        let Some(ps) = self.sessions.get(&id) else {
+            return;
+        };
+        let key = (id, ps.stamp);
+        if self.usage_sent.as_ref() == Some(&key) {
+            return;
+        }
+        let list = ps
+            .list
+            .iter()
+            .map(|s| (s.id.clone(), s.file.clone()))
+            .collect();
+        let _ = self.usage_worker.tx.send(usage_worker::Cmd::Want(list));
+        self.usage_sent = Some(key);
     }
 
     /// Give each preview answer to the tabs showing that file.
@@ -1752,6 +1793,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events();
+        self.tick_usage();
         self.drain_file_events();
         self.drain_git_events();
         self.drain_preview_events();

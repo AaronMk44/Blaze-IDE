@@ -25,6 +25,7 @@ mod stopper;
 mod theme;
 mod timefmt;
 mod ui;
+mod usage_text;
 mod workers;
 
 #[cfg(test)]

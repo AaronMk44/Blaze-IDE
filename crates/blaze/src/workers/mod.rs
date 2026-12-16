@@ -8,3 +8,4 @@ pub mod git;
 pub mod preview;
 pub mod search;
 pub mod sessions;
+pub mod usage;
