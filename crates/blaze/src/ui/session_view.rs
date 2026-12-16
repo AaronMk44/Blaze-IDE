@@ -623,6 +623,10 @@ fn shortcut_hints(ui: &mut Ui) {
     let rows = [
         (format!("{ctrl}N"), "new session"),
         (format!("{ctrl}P"), "find a file"),
+        (
+            format!("{ctrl}Shift+P"),
+            "command palette: every action by name",
+        ),
         (format!("{ctrl}1…9"), "switch project"),
         (format!("{ctrl}B"), "show or hide files"),
         (format!("{ctrl}W"), "close the code tab"),
@@ -643,7 +647,7 @@ fn shortcut_hints(ui: &mut Ui) {
     if !cfg!(target_os = "macos") {
         ui.add_space(6.0);
         ui.label(
-            RichText::new("Inside a terminal add Shift (Ctrl+Shift+N, P, B, W, `): the terminal uses the Ctrl ones.")
+            RichText::new("Inside a terminal add Shift (Ctrl+Shift+N, B, W, `): the terminal uses the Ctrl ones. Ctrl+Shift+P works everywhere.")
                 .size(SMALL_SIZE)
                 .color(t.text_faint),
         );
@@ -735,6 +739,26 @@ mod tests {
     use super::*;
     use crate::testutil::{has_fill, has_text_color, shapes};
     use egui::ThemePreference;
+
+    #[test]
+    fn the_key_list_names_the_command_palette() {
+        let drawn = shapes(ThemePreference::Dark, shortcut_hints);
+        let texts: Vec<String> = crate::testutil::flat_shapes(&drawn)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.ends_with("command palette: every action by name")),
+            "{texts:?}"
+        );
+        // Ctrl+Shift+P no longer finds a file from a terminal.
+        assert!(!texts.iter().any(|t| t.contains("N, P, B")), "{texts:?}");
+    }
 
     /// A terminal whose program has already ended.
     fn ended_terminal(ctx: &egui::Context) -> Terminal {

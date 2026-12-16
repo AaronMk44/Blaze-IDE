@@ -44,8 +44,8 @@ pub struct QuickOpen {
     pub command_hits: Vec<Hit>,
     /// The query and list `hits` came from, to rank again only when one changes.
     ranked: Option<(String, Arc<AllFiles>)>,
-    /// The query and labels `command_hits` came from.
-    ranked_commands: Option<(String, Vec<String>)>,
+    /// The query, labels and ids `command_hits` came from.
+    ranked_commands: Option<Ranked>,
     /// The list ranked last, to start at the top when it changes.
     shown: Page,
     /// The query was set here, not typed: put the text cursor at its end.
@@ -117,30 +117,37 @@ impl QuickOpen {
         self.ranked = Some((self.query.clone(), index.clone()));
     }
 
-    /// Rank the commands by the text after `>`. A new query starts at the top; a changed
-    /// list (a session ended, Git got busy) keeps the selection, inside the list.
+    /// Rank the commands by the text after `>`. A new query starts at the top. When only the
+    /// list changed (a session ended, Git got busy), the selection stays on the command it
+    /// was on, or inside the list if that command is gone.
     pub fn refresh_commands(&mut self, entries: &[Entry]) {
         let labels: Vec<String> = entries.iter().map(|e| e.label.clone()).collect();
-        let same_query = self
-            .ranked_commands
-            .as_ref()
-            .is_some_and(|(q, _)| *q == self.query);
-        if same_query
-            && self
-                .ranked_commands
-                .as_ref()
-                .is_some_and(|(_, l)| *l == labels)
-        {
+        let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+        let last = self.ranked_commands.as_ref();
+        let same_query = last.is_some_and(|r| r.query == self.query);
+        if same_query && last.is_some_and(|r| r.labels == labels && r.ids == ids) {
             return;
         }
+        let was_on = last
+            .filter(|_| same_query)
+            .and_then(|r| {
+                let hit = self.command_hits.get(self.selected)?;
+                r.ids.get(hit.index)
+            })
+            .cloned();
         let typed = self.query.strip_prefix(SIGN).unwrap_or(&self.query).trim();
         self.command_hits = rank(typed, &labels, COMMAND_LIMIT);
-        self.selected = if same_query {
-            self.selected.min(self.command_hits.len().saturating_sub(1))
-        } else {
-            0
+        self.selected = match was_on {
+            None => 0,
+            Some(id) => (self.command_hits.iter())
+                .position(|h| ids[h.index] == id)
+                .unwrap_or_else(|| self.selected.min(self.command_hits.len().saturating_sub(1))),
         };
-        self.ranked_commands = Some((self.query.clone(), labels));
+        self.ranked_commands = Some(Ranked {
+            query: self.query.clone(),
+            labels,
+            ids,
+        });
     }
 
     fn step(&mut self, down: bool) {
@@ -158,6 +165,13 @@ impl QuickOpen {
         };
         self.moved = true;
     }
+}
+
+/// What a ranking of the commands was made from.
+struct Ranked {
+    query: String,
+    labels: Vec<String>,
+    ids: Vec<String>,
 }
 
 fn start_query(page: Page) -> String {
@@ -628,6 +642,33 @@ mod tests {
         q.step(true);
         q.refresh_commands(&three[..1]);
         assert_eq!(q.selected, 0);
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_command_when_rows_move() {
+        let three = [
+            entry("a", None, false),
+            entry("b", None, false),
+            entry("c", None, false),
+        ];
+        let mut q = QuickOpen::new(None, Page::Commands);
+        q.refresh_commands(&three);
+        q.step(true);
+        q.step(true);
+        // A row comes in above it (a session started, Git came back from busy).
+        let four = [
+            entry("x", None, false),
+            entry("a", None, false),
+            entry("b", None, false),
+            entry("c", None, false),
+        ];
+        q.refresh_commands(&four);
+        assert_eq!(q.command_hits[q.selected].index, 3);
+        // Renamed but the same command ("Connect to server" becomes "Go to server").
+        let mut renamed = four;
+        renamed[3].label = "c, now connected".into();
+        q.refresh_commands(&renamed);
+        assert_eq!(q.command_hits[q.selected].index, 3);
     }
 
     #[test]

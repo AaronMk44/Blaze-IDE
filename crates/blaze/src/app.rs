@@ -501,10 +501,20 @@ impl App {
     /// What the command palette needs to know about the screen.
     pub fn situation(&mut self) -> Situation {
         let project = self.active_project().map(|p| p.id.clone());
-        let session = self.shown_session().map(str::to_owned);
-        let session_terminal = session
-            .as_deref()
-            .is_some_and(|id| self.live_index(id).is_some());
+        // As the screen shows it: a remembered session with no terminal and no history (its
+        // file was deleted) isn't on screen, nor is any session on the "folder is gone" screen.
+        let (mut session, mut session_terminal, mut session_saved) = (None, false, false);
+        if let Some(p) = project.as_deref()
+            && let Some(id) = self.shown_session()
+        {
+            let live = self.live_index(id).is_some();
+            let saved = self.meta(p, id).is_some();
+            if live || (saved && !self.is_missing(p)) {
+                session = Some(id.to_owned());
+                session_terminal = live;
+                session_saved = saved;
+            }
+        }
         // The same order as Ctrl+Shift+[ and ]: by project, newest started first.
         let mut running = Vec::new();
         for p in &self.cfg.projects {
@@ -565,6 +575,7 @@ impl App {
             project,
             session,
             session_terminal,
+            session_saved,
             running,
             front_tab,
             front_file,

@@ -24,6 +24,8 @@ pub struct Situation {
     pub session: Option<String>,
     /// That session has a terminal in Blaze (running or ended).
     pub session_terminal: bool,
+    /// That session has history on disk, so it can be forked.
+    pub session_saved: bool,
     /// Its `claude` runs, so Add to Claude can type into it.
     pub claude_ready: bool,
     /// Running sessions of every project, in sidebar order.
@@ -94,12 +96,11 @@ pub fn commands(s: &Situation) -> Vec<Entry> {
         );
     }
     if let Some(session) = s.session.as_deref().filter(|_| code) {
-        list.add(
-            "session-fork",
-            "Session: Fork",
-            None,
-            vec![Action::Fork(session.into())],
-        );
+        // Forking needs the session's history on disk.
+        if s.session_saved {
+            let fork = vec![Action::Fork(session.into())];
+            list.add("session-fork", "Session: Fork", None, fork);
+        }
         list.add(
             "session-copy-id",
             "Session: Copy ID",
@@ -420,6 +421,7 @@ mod tests {
             project: Some("p1".into()),
             session: Some("s1".into()),
             session_terminal: true,
+            session_saved: true,
             claude_ready: true,
             running: vec![RunningSession {
                 project: "p2".into(),
@@ -599,6 +601,12 @@ mod tests {
             ..full()
         };
         assert!(!has(&no_session, "Session:"));
+        // Just started, nothing sent yet: no history to fork from.
+        let fresh = Situation {
+            session_saved: false,
+            ..full()
+        };
+        assert!(!has(&fresh, "Session: Fork") && has(&fresh, "Session: Copy ID"));
         assert!(!has(
             &Situation {
                 git: None,
