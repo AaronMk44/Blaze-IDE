@@ -17,6 +17,7 @@ use crate::files::project::{ProjectFiles, Refresh, Tab};
 use crate::git::state::{GitAction, RepoState};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
+use crate::message_search::MessageSearch;
 use crate::notify::{self, Notifier};
 use crate::project_info;
 use crate::shells::Tabs;
@@ -261,6 +262,8 @@ pub struct App {
     pub usage: HashMap<String, Usage>,
     pub live: Vec<Live>,
     pub search: String,
+    /// The search box's search through every message of the active project's sessions.
+    pub message_search: MessageSearch,
     pub add: Option<AddProject>,
     pub history: Vec<HistoryFolder>,
     /// Project being renamed, and the text so far.
@@ -352,6 +355,7 @@ impl App {
             usage: HashMap::new(),
             live: Vec::new(),
             search: String::new(),
+            message_search: MessageSearch::default(),
             add: None,
             history: Vec::new(),
             renaming: None,
@@ -697,6 +701,36 @@ impl App {
         }
     }
 
+    /// Empty the sessions search box and stop its message search.
+    fn clear_search(&mut self) {
+        self.search.clear();
+        self.message_search.clear();
+    }
+
+    /// Take what the message search found, and start it once typing pauses, over the
+    /// active project's sessions, newest first.
+    fn tick_message_search(&mut self, ctx: &egui::Context) {
+        self.message_search.poll();
+        let project = self.cfg.ui.active_project.clone();
+        let sessions = &self.sessions;
+        let files = || {
+            let Some(ps) = project.and_then(|id| sessions.get(&id)) else {
+                return Vec::new();
+            };
+            let mut list: Vec<&SessionMeta> = ps.list.iter().collect();
+            list.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+            list.into_iter()
+                .map(|s| (s.id.clone(), s.file.clone()))
+                .collect()
+        };
+        if let Some(wait) = self
+            .message_search
+            .tick(&self.search, files, Instant::now(), ctx)
+        {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
     /// Show the active project's Search tab (opening the right panel), ready to type in.
     fn find_in_files(&mut self) {
         if !self.cfg.ui.right_open {
@@ -939,7 +973,7 @@ impl App {
         match action {
             Action::SelectProject(id) => {
                 if self.cfg.ui.active_project.as_deref() != Some(id.as_str()) {
-                    self.search.clear();
+                    self.clear_search();
                 }
                 self.cfg.ui.active_project = Some(id);
                 self.cfg_dirty = true;
@@ -1150,7 +1184,7 @@ impl App {
                     self.quick_open = None;
                 }
                 if self.cfg.ui.active_project.as_deref() != Some(project.as_str()) {
-                    self.search.clear();
+                    self.clear_search();
                     self.quick_open = None;
                     self.cfg.ui.active_project = Some(project.clone());
                 }
@@ -1662,7 +1696,7 @@ impl App {
         };
         let (project, session) = order.swap_remove(next);
         if self.cfg.ui.active_project.as_deref() != Some(project.as_str()) {
-            self.search.clear();
+            self.clear_search();
             self.cfg.ui.active_project = Some(project.clone());
         }
         self.select_session(&project, &session);
@@ -1756,7 +1790,7 @@ impl App {
         };
         self.cfg.ui.active_project = Some(id.clone());
         self.cfg_dirty = true;
-        self.search.clear();
+        self.clear_search();
         self.add = None;
         let _ = self.worker.tx.send(Cmd::WatchHistory(false));
         self.track();
@@ -1800,6 +1834,7 @@ impl eframe::App for App {
         self.prepare_files();
         self.tick_git(&ctx);
         self.tick_search(&ctx);
+        self.tick_message_search(&ctx);
         self.prune_term_find();
         self.poll_picker();
         self.tick_detect(&ctx);

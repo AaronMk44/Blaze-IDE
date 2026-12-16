@@ -418,7 +418,9 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.add_space(12.0);
         let new_width = 70.0;
         let search_width = ui.available_width() - new_width - 12.0 - ui.spacing().item_spacing.x;
-        search_field(ui, &mut app.search, search_width);
+        if search_field(ui, &mut app.search, search_width).changed() {
+            app.message_search.edited(std::time::Instant::now());
+        }
         let new =
             accent_button(ui, "+ New").on_hover_text("Start a new Claude session in this project");
         if new.clicked() {
@@ -446,6 +448,7 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         &live,
         &app.search,
         data.and_then(|d| d.branch.as_deref()),
+        &app.message_search.found,
     );
     let loaded = data.is_some_and(|d| d.loaded);
     let selected = app.selected_session(&project.id).map(str::to_owned);
@@ -474,7 +477,36 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
                 ui.add_space(10.0);
             }
-            if rows.running.is_empty() && rows.earlier.is_empty() {
+            if !rows.in_messages.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(section_label("In messages", t));
+                });
+                ui.add_space(2.0);
+                for row in &rows.in_messages {
+                    let cost = app.usage.get(&row.id).and_then(crate::usage_text::short);
+                    session_row(
+                        ui,
+                        row,
+                        selected.as_deref() == Some(row.id.as_str()),
+                        cost.as_deref(),
+                        actions,
+                    );
+                }
+                ui.add_space(10.0);
+            }
+            let searching = app.message_search.searching;
+            if searching {
+                let line = progress_text(app.message_search.done, app.message_search.of);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new(line).size(SMALL_SIZE).color(t.text_faint));
+                });
+                ui.add_space(6.0);
+            }
+            let nothing =
+                rows.running.is_empty() && rows.earlier.is_empty() && rows.in_messages.is_empty();
+            if nothing && !searching {
                 let text = if !loaded {
                     "Loading sessions…".to_owned()
                 } else if !app.search.trim().is_empty() {
@@ -503,7 +535,11 @@ fn session_row(
         .preview
         .as_deref()
         .filter(|p| row.running && !p.is_empty());
-    let height = if preview.is_some() { 70.0 } else { 52.0 };
+    let height = if preview.is_some() || row.snippet.is_some() {
+        70.0
+    } else {
+        52.0
+    };
     let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let rect = outer.shrink2(vec2(8.0, 2.0));
     let response = ui.interact(
@@ -554,15 +590,16 @@ fn session_row(
             t.text_muted,
         );
         y += 18.0;
+    } else if let Some((text, ranges)) = &row.snippet {
+        let job = snippet_job(text, ranges, t, width);
+        painter.galley(pos2(x, y), ui.painter().layout_job(job), t.text_muted);
+        y += 18.0;
     }
     let when = match row.when {
         When::Started(at) => started(local(at)),
         When::LastActive(at) => session_when(local(at), local(SystemTime::now())),
     };
-    let meta = match &row.branch {
-        Some(branch) => format!("{branch} · {when}"),
-        None => when,
-    };
+    let meta = meta_text(row.branch.as_deref(), &when, row.matches);
     let mut meta_width = width;
     if let Some(cost) = cost {
         let galley = painter.layout_no_wrap(cost.to_owned(), ui_font(SMALL_SIZE), t.text_faint);
@@ -602,6 +639,60 @@ fn session_row(
             ui.close();
         }
     });
+}
+
+/// A row's grey line: "main · today 11:05", with " · 3 matches" when a message search
+/// found it.
+fn meta_text(branch: Option<&str>, when: &str, matches: usize) -> String {
+    let mut meta = match branch {
+        Some(branch) => format!("{branch} · {when}"),
+        None => when.to_owned(),
+    };
+    match matches {
+        0 => {}
+        1 => meta.push_str(" · 1 match"),
+        n => meta.push_str(&format!(" · {n} matches")),
+    }
+    meta
+}
+
+/// The line under the session groups while messages are being searched.
+fn progress_text(done: usize, of: usize) -> String {
+    format!("Searching messages… {done} of {of}")
+}
+
+/// A message snippet on one line: the matches in bold, the rest muted.
+fn snippet_job(
+    text: &str,
+    ranges: &[std::ops::Range<usize>],
+    t: &Colors,
+    width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let plain = egui::TextFormat::simple(ui_font(12.0), t.text_muted);
+    let bold = egui::TextFormat::simple(strong_font(12.0), t.text);
+    let mut at = 0;
+    for r in ranges {
+        let fits = at <= r.start
+            && r.start < r.end
+            && r.end <= text.len()
+            && text.is_char_boundary(r.start)
+            && text.is_char_boundary(r.end);
+        if !fits {
+            continue;
+        }
+        job.append(&text[at..r.start], 0.0, plain.clone());
+        job.append(&text[r.clone()], 0.0, bold.clone());
+        at = r.end;
+    }
+    job.append(&text[at..], 0.0, plain);
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    job
 }
 
 /// The footer button's text for each setting.
@@ -667,6 +758,8 @@ mod tests {
                 running: true,
                 needs_you: false,
                 finished,
+                matches: 0,
+                snippet: None,
             };
             let mut t = None;
             let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
@@ -802,6 +895,8 @@ mod tests {
             running: false,
             needs_you: false,
             finished: false,
+            matches: 0,
+            snippet: None,
         };
         let mut right = 0.0;
         let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
@@ -841,5 +936,20 @@ mod tests {
     fn no_cost_draws_no_cost_text() {
         let (texts, _) = earlier_row_texts(None);
         assert!(texts.iter().all(|(t, _)| !t.starts_with('$')), "{texts:?}");
+    }
+
+    #[test]
+    fn the_progress_line_shows_while_searching() {
+        assert_eq!(progress_text(40, 120), "Searching messages… 40 of 120");
+    }
+
+    #[test]
+    fn a_message_row_names_its_match_count() {
+        assert_eq!(
+            meta_text(Some("main"), "today 11:05", 3),
+            "main · today 11:05 · 3 matches"
+        );
+        assert!(meta_text(Some("main"), "today 11:05", 1).ends_with("· 1 match"));
+        assert_eq!(meta_text(None, "today 11:05", 0), "today 11:05");
     }
 }

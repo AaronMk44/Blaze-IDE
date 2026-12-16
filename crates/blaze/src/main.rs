@@ -12,6 +12,7 @@ mod git;
 mod launch;
 mod logo;
 mod memory;
+mod message_search;
 mod model;
 mod notify;
 mod preview;

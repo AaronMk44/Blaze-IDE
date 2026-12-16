@@ -1,8 +1,18 @@
 //! What the session list shows, worked out from the session files and the live terminals.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::time::SystemTime;
 
 use blaze_sessions::SessionMeta;
+use blaze_sessions::messages::FileMatches;
+
+use crate::files::find::excerpt;
+
+/// Characters kept before a snippet's match, so it shows in a narrow sidebar.
+const SNIPPET_LEAD: usize = 15;
+/// A snippet is cut to about this many characters.
+pub const SNIPPET_CHARS: usize = 120;
 
 /// A live terminal, as far as the session list cares.
 #[derive(Clone, Copy, Debug)]
@@ -38,15 +48,23 @@ pub struct Row {
     pub needs_you: bool,
     /// Running, and finished its work while the user wasn't looking (a green check).
     pub finished: bool,
+    /// Messages matching the search (0 when not found by a message search).
+    pub matches: usize,
+    /// The first matching message, cut to one line, with where the matches are.
+    pub snippet: Option<(String, Vec<Range<usize>>)>,
 }
 
 #[derive(Debug, Default)]
 pub struct Rows {
     pub running: Vec<Row>,
     pub earlier: Vec<Row>,
+    /// Sessions whose title and first prompt don't match but some message does.
+    pub in_messages: Vec<Row>,
 }
 
-/// RUNNING (newest start first) and EARLIER (newest activity first), filtered by `query`.
+/// RUNNING (newest start first) and EARLIER (newest activity first), filtered by `query`,
+/// then IN MESSAGES (newest activity first): the sessions not shown above that the message
+/// search `found`.
 ///
 /// A running terminal whose session file doesn't exist yet (a new session before its
 /// first prompt) still gets a row, titled from `LiveRef::title`.
@@ -55,6 +73,7 @@ pub fn session_rows(
     live: &[LiveRef<'_>],
     query: &str,
     project_branch: Option<&str>,
+    found: &HashMap<String, FileMatches>,
 ) -> Rows {
     let q = query.trim().to_lowercase();
     let branch = project_branch.map(str::to_owned);
@@ -71,6 +90,8 @@ pub fn session_rows(
                 running: true,
                 needs_you: l.needs_you,
                 finished: l.finished,
+                matches: 0,
+                snippet: None,
             },
             Some(_) => continue,
             None if q.is_empty() || l.title.to_lowercase().contains(&q) => Row {
@@ -82,6 +103,8 @@ pub fn session_rows(
                 running: true,
                 needs_you: l.needs_you,
                 finished: l.finished,
+                matches: 0,
+                snippet: None,
             },
             None => continue,
         };
@@ -101,8 +124,38 @@ pub fn session_rows(
             running: false,
             needs_you: false,
             finished: false,
+            matches: 0,
+            snippet: None,
         })
         .collect();
+
+    let shown = |id: &str| running.iter().any(|r| r.id == id) || earlier.iter().any(|r| r.id == id);
+    let mut in_messages: Vec<Row> = Vec::new();
+    if !query.trim().is_empty() {
+        for s in sessions {
+            let Some(m) = found.get(&s.id).filter(|m| m.total > 0) else {
+                continue;
+            };
+            if shown(&s.id) {
+                continue;
+            }
+            in_messages.push(Row {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                preview: None,
+                branch: s.git_branch.clone(),
+                when: When::LastActive(s.last_activity),
+                running: is_running(&s.id),
+                needs_you: false,
+                finished: false,
+                matches: m.total,
+                snippet: m
+                    .hits
+                    .first()
+                    .map(|h| snippet(&h.text, &h.ranges, SNIPPET_CHARS)),
+            });
+        }
+    }
 
     let newest_first = |a: &Row, b: &Row| {
         b.when
@@ -112,7 +165,56 @@ pub fn session_rows(
     };
     running.sort_by(newest_first);
     earlier.sort_by(newest_first);
-    Rows { running, earlier }
+    in_messages.sort_by(|a, b| {
+        let at = |r: &Row| {
+            sessions
+                .iter()
+                .find(|s| s.id == r.id)
+                .map(|s| s.last_activity)
+        };
+        at(b).cmp(&at(a)).then_with(|| a.id.cmp(&b.id))
+    });
+    Rows {
+        running,
+        earlier,
+        in_messages,
+    }
+}
+
+/// A message cut to one line for a list: newlines become spaces, and the text starts a
+/// little before the first match (with "…" where cut). `ranges` (byte ranges in `text`) come
+/// back moved to match.
+pub fn snippet(
+    text: &str,
+    ranges: &[Range<usize>],
+    max_chars: usize,
+) -> (String, Vec<Range<usize>>) {
+    // Same length in bytes, so the ranges still fit.
+    let flat: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let first = ranges.first().map_or(0, |r| r.start.min(flat.len()));
+    let first = (0..=first)
+        .rev()
+        .find(|&i| flat.is_char_boundary(i))
+        .unwrap_or(0);
+    let before = flat[..first].chars().count();
+    if before <= SNIPPET_LEAD {
+        return excerpt(&flat, ranges, max_chars);
+    }
+    let from = flat
+        .char_indices()
+        .nth(before - SNIPPET_LEAD)
+        .map_or(0, |(i, _)| i);
+    let lead = "…";
+    let shifted: Vec<Range<usize>> = ranges
+        .iter()
+        .filter(|r| r.start >= from)
+        .map(|r| r.start - from + lead.len()..r.end - from + lead.len())
+        .collect();
+    let cut = format!("{lead}{}", &flat[from..]);
+    excerpt(&cut, &shifted, max_chars)
 }
 
 impl When {
@@ -126,6 +228,7 @@ impl When {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -158,7 +261,7 @@ mod tests {
             meta("b", "B", "b", 5),
             meta("c", "C", "c", 60),
         ];
-        let rows = session_rows(&s, &[], "", None);
+        let rows = session_rows(&s, &[], "", None, &HashMap::new());
         assert!(rows.running.is_empty());
         assert_eq!(ids(&rows.earlier), ["b", "a", "c"]);
         assert_eq!(rows.earlier[0].when, When::LastActive(s[1].last_activity));
@@ -180,7 +283,7 @@ mod tests {
             started,
             title: "ignored",
         }];
-        let rows = session_rows(&s, &live, "", None);
+        let rows = session_rows(&s, &live, "", None, &HashMap::new());
         assert_eq!(ids(&rows.running), ["a"]);
         assert_eq!(ids(&rows.earlier), ["b"]);
         let r = &rows.running[0];
@@ -211,7 +314,7 @@ mod tests {
                 title: "",
             },
         ];
-        let rows = session_rows(&s, &live, "", None);
+        let rows = session_rows(&s, &live, "", None, &HashMap::new());
         assert!(rows.running[0].finished);
         assert_eq!(ids(&rows.earlier), ["b"]);
         assert!(rows.earlier.iter().all(|r| !r.finished));
@@ -238,7 +341,7 @@ mod tests {
                 title: "New session",
             },
         ];
-        let rows = session_rows(&s, &live, "", None);
+        let rows = session_rows(&s, &live, "", None, &HashMap::new());
         assert!(rows.running.iter().all(|r| r.needs_you), "{rows:?}");
     }
 
@@ -252,7 +355,7 @@ mod tests {
             started: ago(0),
             title: "New session",
         }];
-        let rows = session_rows(&[], &live, "", Some("dev"));
+        let rows = session_rows(&[], &live, "", Some("dev"), &HashMap::new());
         assert_eq!(rows.running[0].title, "New session");
         assert_eq!(rows.running[0].branch.as_deref(), Some("dev"));
         assert_eq!(rows.running[0].preview, None);
@@ -279,7 +382,7 @@ mod tests {
                 title: "New session",
             },
         ];
-        let rows = session_rows(&s, &live, "", None);
+        let rows = session_rows(&s, &live, "", None, &HashMap::new());
         assert!(rows.running.is_empty());
         assert_eq!(ids(&rows.earlier), ["a"]);
         assert!(!rows.earlier[0].running);
@@ -305,7 +408,7 @@ mod tests {
                 title: "New",
             },
         ];
-        let rows = session_rows(&[], &live, "", None);
+        let rows = session_rows(&[], &live, "", None, &HashMap::new());
         assert_eq!(ids(&rows.running), ["new", "old"]);
     }
 
@@ -333,13 +436,94 @@ mod tests {
                 title: "New session",
             },
         ];
-        let rows = session_rows(&s, &live, "SQLX", None);
+        let rows = session_rows(&s, &live, "SQLX", None, &HashMap::new());
         assert_eq!(ids(&rows.running), ["a"]);
         assert!(rows.earlier.is_empty());
-        let rows = session_rows(&s, &live, "refunds", None);
+        let rows = session_rows(&s, &live, "refunds", None, &HashMap::new());
         assert!(rows.running.is_empty());
         assert_eq!(ids(&rows.earlier), ["b"]);
-        let rows = session_rows(&s, &live, "new sess", None);
+        let rows = session_rows(&s, &live, "new sess", None, &HashMap::new());
         assert_eq!(ids(&rows.running), ["n"]);
+    }
+
+    fn found(entries: &[(&str, usize, &str)]) -> HashMap<String, FileMatches> {
+        use blaze_sessions::messages::{MessageHit, Who};
+        entries
+            .iter()
+            .map(|(id, total, text)| {
+                let at = text.find("bug").unwrap_or(0);
+                let hit = MessageHit {
+                    who: Who::You,
+                    at_ms: None,
+                    text: (*text).to_owned(),
+                    ranges: vec![at..at + 3],
+                };
+                let m = FileMatches {
+                    hits: vec![hit],
+                    total: *total,
+                };
+                ((*id).to_owned(), m)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sessions_found_only_in_messages_get_their_own_group() {
+        let s = [
+            meta("a", "Login page", "a", 30),
+            meta("b", "Tidy CSS", "b", 5),
+        ];
+        let f = found(&[("b", 3, "there is a bug in the footer")]);
+        let rows = session_rows(&s, &[], "bug", None, &f);
+        assert!(rows.earlier.is_empty());
+        assert_eq!(ids(&rows.in_messages), ["b"]);
+        let b = &rows.in_messages[0];
+        assert_eq!(b.matches, 3);
+        let (text, ranges) = b.snippet.clone().expect("a snippet");
+        assert!(text.contains("bug"), "{text}");
+        assert_eq!(&text[ranges[0].clone()], "bug");
+    }
+
+    #[test]
+    fn a_title_match_stays_in_its_group_even_with_message_hits() {
+        let s = [meta("a", "Login page", "a", 30)];
+        let f = found(&[("a", 2, "the login bug")]);
+        let rows = session_rows(&s, &[], "login", None, &f);
+        assert_eq!(ids(&rows.earlier), ["a"]);
+        assert!(rows.in_messages.is_empty());
+    }
+
+    #[test]
+    fn the_message_group_is_newest_first() {
+        let s = [
+            meta("a", "A", "a", 30),
+            meta("b", "B", "b", 1),
+            meta("c", "C", "c", 5),
+        ];
+        let f = found(&[("a", 1, "bug"), ("c", 1, "bug")]);
+        let rows = session_rows(&s, &[], "bug", None, &f);
+        assert_eq!(ids(&rows.in_messages), ["c", "a"]);
+    }
+
+    #[test]
+    fn snippet_of_accented_text_keeps_whole_characters() {
+        let text = format!("{} bug", "é".repeat(400));
+        let at = text.find("bug").unwrap();
+        let (cut, ranges) = snippet(&text, &[at..at + 3], 200);
+        assert!(cut.contains("bug"), "{cut}");
+        for r in &ranges {
+            assert!(cut.is_char_boundary(r.start) && cut.is_char_boundary(r.end));
+        }
+        assert_eq!(&cut[ranges[0].clone()], "bug");
+    }
+
+    #[test]
+    fn a_snippet_is_one_line_with_its_match_near_the_start() {
+        let text = format!("first line\n{}needle and more", "word ".repeat(30));
+        let at = text.find("needle").unwrap();
+        let (cut, ranges) = snippet(&text, &[at..at + 6], 120);
+        assert!(!cut.contains('\n'), "{cut:?}");
+        assert_eq!(&cut[ranges[0].clone()], "needle");
+        assert!(cut[..ranges[0].start].chars().count() <= 20, "{cut:?}");
     }
 }
