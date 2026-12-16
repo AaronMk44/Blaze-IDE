@@ -1601,8 +1601,12 @@ impl App {
             // SSH mode shows no projects, Claude sessions or code tabs: only the right
             // panel's toggle applies there.
             if self.cfg.ui.mode == Mode::Ssh {
-                if shortcut == Shortcut::ToggleFiles {
-                    self.apply(ctx, Action::ToggleFiles);
+                match shortcut {
+                    Shortcut::ToggleFiles => self.apply(ctx, Action::ToggleFiles),
+                    Shortcut::Palette => self.palette_key(Page::Commands),
+                    // Never opens the box here (no files); switches an open one to its note.
+                    Shortcut::QuickOpen => self.palette_key(Page::Files),
+                    _ => {}
                 }
                 continue;
             }

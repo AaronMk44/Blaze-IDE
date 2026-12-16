@@ -110,7 +110,11 @@ fn body(app: &mut App, ui: &mut Ui, server: &Server, i: usize, actions: &mut Vec
             let modal = app.modal_open();
             let term = &mut app.ssh[i].term;
             let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
-            if wants_focus && !modal && app.server_form.is_none() && app.snippet_form.is_none() {
+            let busy = modal
+                || app.server_form.is_some()
+                || app.snippet_form.is_some()
+                || app.quick_open.is_some();
+            if wants_focus && !busy {
                 ui.ctx()
                     .memory_mut(|m| m.request_focus(TerminalView::id(term)));
                 app.focus_terminal = false;

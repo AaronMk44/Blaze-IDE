@@ -79,6 +79,11 @@ prints a made-up conversation, not Claude Code itself.
   and the session. Click it to show that session. A finished session keeps a green check until
   you look at it.
 - The footer shows how many sessions run, how many need you, and Blaze's own memory use.
+- Command palette: Ctrl+Shift+P lists every Blaze action that can run right now (sessions,
+  projects, the file in front, terminals, Git, theme, servers and snippets), with its shortcut.
+  Type a few letters, press Enter. It works while a terminal has the keyboard and in SSH mode.
+  Delete the `>` to find a file instead. It never stops a session or removes anything; those
+  stay in the right-click menus.
 - Light and dark: the button at the right of the footer switches System → Light → Dark.
   System follows your Windows setting. The choice is saved as `theme` under `[ui]` in
   `config.toml`. The terminal stays dark in both.
@@ -144,6 +149,7 @@ Ctrl is Cmd on macOS.
 | Keys | Does |
 | --- | --- |
 | Ctrl+N | New session in the current project |
+| Ctrl+Shift+P | Command palette: every action by name (delete the `>` to find a file) |
 | Ctrl+P | Find a file by typing part of its name (↑↓, Enter, Esc) |
 | Ctrl+1 … Ctrl+9 | Switch to project 1 … 9 |
 | Ctrl+B | Show or hide the files panel (the snippets panel in SSH mode) |
@@ -154,9 +160,10 @@ Ctrl is Cmd on macOS.
 | Ctrl+click | Open the web link or project file under the mouse in a session (Cmd+click on macOS) |
 
 Claude Code itself uses Ctrl+N, P, B and W, so while a session's terminal has the keyboard
-those keys go to Claude Code. Add Shift (Ctrl+Shift+N, P, B, W) to reach Blaze instead.
-(On macOS, Cmd never goes to the terminal.) In SSH mode only Ctrl+B works; the others are for
-the Code side.
+those keys go to Claude Code. Add Shift (Ctrl+Shift+N, B, W) to reach Blaze instead;
+Ctrl+Shift+P opens the command palette, where Backspace switches to files. (On macOS, Cmd
+never goes to the terminal.) In SSH mode only Ctrl+B and Ctrl+Shift+P work; the others are
+for the Code side.
 
 ## Download
 
