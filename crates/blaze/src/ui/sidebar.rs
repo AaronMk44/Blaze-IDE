@@ -12,6 +12,7 @@ use blaze_sessions::paths::same_path;
 
 use crate::app::{Action, App};
 use crate::config::{Mode, Project, ThemeChoice};
+use crate::git::worktree::CantBranch;
 use crate::memory::format_memory;
 use crate::model::{LiveRef, Row, When, session_rows};
 use crate::project_info::display_path;
@@ -385,6 +386,19 @@ fn project_row(
             actions.push(Action::RevealProject(project.id.clone()));
             ui.close();
         }
+        let can_branch = branch_check(app, &project.id);
+        let branch = ui.add_enabled(
+            can_branch.is_ok(),
+            Button::new("New session on its own branch…"),
+        );
+        let branch = match can_branch {
+            Ok(()) => branch.on_hover_text(NEW_BRANCH_HOVER),
+            Err(why) => branch.on_disabled_hover_text(why.reason()),
+        };
+        if branch.clicked() {
+            actions.push(Action::OpenNewBranch(project.id.clone()));
+            ui.close();
+        }
         let remove = ui
             .add_enabled(running == 0, Button::new("Remove from Blaze"))
             .on_disabled_hover_text("Stop its running sessions first")
@@ -395,6 +409,16 @@ fn project_row(
         }
     });
     response.on_hover_text(display_path(&project.path, app.home.as_deref()));
+}
+
+/// Hover text of the buttons that start a session on its own branch.
+pub const NEW_BRANCH_HOVER: &str = "New session on its own branch: its own folder and branch (a git worktree), so it can't overwrite another session's files";
+
+/// Whether the project can have branch folders (as of its last listing).
+pub fn branch_check(app: &App, project_id: &str) -> Result<(), CantBranch> {
+    app.sessions
+        .get(project_id)
+        .map_or(Err(CantBranch::NotARepo), |s| s.can_branch)
 }
 
 fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -416,10 +440,16 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.label(label);
     });
     ui.add_space(8.0);
+    let can_branch = branch_check(app, &project.id);
     ui.horizontal(|ui| {
         ui.add_space(12.0);
         let new_width = 70.0;
-        let search_width = ui.available_width() - new_width - 12.0 - ui.spacing().item_spacing.x;
+        let branch_width = 36.0;
+        let search_width = ui.available_width()
+            - new_width
+            - branch_width
+            - 12.0
+            - 2.0 * ui.spacing().item_spacing.x;
         if search_field(ui, &mut app.search, search_width).changed() {
             app.message_search.edited(std::time::Instant::now());
         }
@@ -427,6 +457,16 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             accent_button(ui, "+ New").on_hover_text("Start a new Claude session in this project");
         if new.clicked() {
             actions.push(Action::NewSession);
+        }
+        let branch = ui
+            .add_enabled_ui(can_branch.is_ok(), |ui| outlined_button(ui, "⎇+"))
+            .inner;
+        let branch = match can_branch {
+            Ok(()) => branch.on_hover_text(NEW_BRANCH_HOVER),
+            Err(why) => branch.on_disabled_hover_text(why.reason()),
+        };
+        if branch.clicked() {
+            actions.push(Action::OpenNewBranch(project.id.clone()));
         }
     });
     ui.add_space(10.0);

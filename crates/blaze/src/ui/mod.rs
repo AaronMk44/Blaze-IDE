@@ -1,6 +1,7 @@
 //! The panels. Each one draws from `App` and pushes `Action`s.
 
 pub mod add_project;
+pub mod branch_dialogs;
 pub mod close_prompt;
 pub mod confirm;
 pub mod diff_view;

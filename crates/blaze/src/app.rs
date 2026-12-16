@@ -31,7 +31,11 @@ use crate::ssh::token::Token;
 use crate::ssh::{run_bytes, secret};
 use crate::status;
 use crate::stopper::{StopAction, Stopper};
+use crate::ui::branch_dialogs::NewBranch;
 use crate::ui::quick_open::{self, Page, QuickOpen};
+use crate::workers::branches::{
+    self as branches_worker, BranchWorker, Cmd as BranchCmd, Event as BranchEvent,
+};
 use crate::workers::config_writer::ConfigWriter;
 use crate::workers::files::{
     self as files_worker, Cmd as FilesCmd, Event as FilesEvent, FilesWorker,
@@ -256,6 +260,19 @@ pub enum Action {
     OpenServerForm(Option<String>),
     SaveServer,
     CloseServerForm,
+    /// Open "New session on its own branch" for this project id.
+    OpenNewBranch(String),
+    CloseNewBranch,
+    /// Make the branch and its folder, then start a session there.
+    StartBranch {
+        project: String,
+        branch: String,
+    },
+    /// A new session in this folder (one of the project's branch folders).
+    NewSessionIn {
+        project: String,
+        folder: PathBuf,
+    },
     RemoveServer(String),
     /// The snippet form: none to add, else the snippet to edit.
     OpenSnippetForm(Option<String>),
@@ -329,6 +346,8 @@ pub struct App {
     /// SSH sessions, at most one per server.
     pub ssh: Vec<SshLive>,
     pub server_form: Option<ServerForm>,
+    /// The "New session on its own branch" dialog, while open.
+    pub new_branch: Option<NewBranch>,
     pub snippet_form: Option<SnippetForm>,
     /// "Close Blaze?" is showing.
     pub close_prompt: bool,
@@ -352,6 +371,7 @@ pub struct App {
     stamps: u64,
     files_worker: FilesWorker,
     git_worker: GitWorker,
+    branch_worker: BranchWorker,
     /// Runs the helper process that decodes previews.
     preview: PreviewWorker,
     picker: FolderPicker,
@@ -411,6 +431,7 @@ impl App {
             recent_commands: Vec::new(),
             ssh: Vec::new(),
             server_form: None,
+            new_branch: None,
             snippet_form: None,
             close_prompt: false,
             focus_keep_working: false,
@@ -426,6 +447,7 @@ impl App {
             stamps: 0,
             files_worker: files_worker::spawn(ctx.clone()),
             git_worker: git_worker::spawn(ctx.clone()),
+            branch_worker: branches_worker::spawn(ctx.clone()),
             preview,
             picker: FolderPicker::default(),
             title_bar: theme::TitleBar::default(),
@@ -1013,6 +1035,7 @@ impl App {
     /// A dialog that holds the keyboard is open: "Close Blaze?" or a Git tab question.
     pub fn modal_open(&self) -> bool {
         self.close_prompt
+            || self.new_branch.is_some()
             || self
                 .shown_files()
                 .is_some_and(|pf| pf.git.confirm.is_some())
@@ -1472,6 +1495,36 @@ impl App {
             Action::CloseServerForm => {
                 self.server_form = None;
                 self.focus_terminal = true;
+            }
+            Action::OpenNewBranch(project) => {
+                let Some(path) = self.cfg.project(&project).map(|p| p.path.clone()) else {
+                    return;
+                };
+                self.new_branch = Some(NewBranch::new(project));
+                let _ = self
+                    .branch_worker
+                    .tx
+                    .send(BranchCmd::Check { project: path });
+            }
+            Action::CloseNewBranch => {
+                self.new_branch = None;
+                self.focus_terminal = true;
+            }
+            Action::StartBranch { project, branch } => {
+                let Some(path) = self.cfg.project(&project).map(|p| p.path.clone()) else {
+                    return;
+                };
+                if let Some(dialog) = self.new_branch.as_mut() {
+                    dialog.busy = true;
+                    dialog.error = None;
+                }
+                let _ = self.branch_worker.tx.send(BranchCmd::Add {
+                    project: path,
+                    branch,
+                });
+            }
+            Action::NewSessionIn { project, folder } => {
+                self.start_in(ctx, &project, folder, Launch::new_session());
             }
             Action::RemoveServer(id) => self.remove_server(&id),
             Action::OpenSnippetForm(id) => {
@@ -2118,6 +2171,54 @@ impl App {
     }
 
     /// Tell the worker which folders to keep listed.
+    /// What the branches worker did: fill the dialog, start the new branch's session.
+    fn drain_branch_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.branch_worker.rx.try_recv() {
+            match event {
+                BranchEvent::Checked { project, result } => {
+                    if let Some(dialog) = self.new_branch.as_mut()
+                        && self
+                            .cfg
+                            .project(&dialog.project)
+                            .is_some_and(|p| p.path == project)
+                    {
+                        dialog.start = Some(result);
+                    }
+                }
+                BranchEvent::Added { project, result } => {
+                    let Some(id) = self.project_at(&project) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(folder) => {
+                            self.new_branch = None;
+                            self.track();
+                            self.cfg.ui.active_project = Some(id.clone());
+                            self.cfg_dirty = true;
+                            self.start_in(ctx, &id, folder, Launch::new_session());
+                        }
+                        Err(e) => {
+                            if let Some(dialog) = self.new_branch.as_mut() {
+                                dialog.busy = false;
+                                dialog.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                BranchEvent::Counted { .. }
+                | BranchEvent::Merged { .. }
+                | BranchEvent::Removed { .. } => {}
+            }
+        }
+    }
+
+    /// The id of the project in folder `path`.
+    fn project_at(&self, path: &Path) -> Option<String> {
+        (self.cfg.projects.iter())
+            .find(|p| p.path == path)
+            .map(|p| p.id.clone())
+    }
+
     fn track(&self) {
         let paths = self.cfg.projects.iter().map(|p| p.path.clone()).collect();
         let _ = self.worker.tx.send(Cmd::Track(paths));
@@ -2131,6 +2232,7 @@ impl eframe::App for App {
         self.tick_usage();
         self.drain_file_events();
         self.drain_git_events();
+        self.drain_branch_events(&ctx);
         self.drain_preview_events();
         self.prepare_files();
         self.tick_git(&ctx);
@@ -2163,10 +2265,11 @@ impl eframe::App for App {
             ui::session_view::show(self, ui, &mut actions);
         }
         ui::server_form::show(self, &ctx, &mut actions);
+        ui::branch_dialogs::show_new_branch(self, &ctx, &mut actions);
         ui::snippet_form::show(self, &ctx, &mut actions);
         ui::close_prompt::show(self, &ctx, &mut actions);
         if !self.close_prompt
-            && let Some(id) = self.cfg.ui.active_project.clone()
+            && let Some(id) = self.shown_files_key()
             && let Some(confirm) = self
                 .files
                 .get_mut(&id)
