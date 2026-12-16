@@ -37,6 +37,9 @@ prints a made-up conversation, not Claude Code itself.
 - Left: your projects, then the sessions of the selected project (running ones first).
 - Center: the selected session's terminal. `+ New` starts `claude`; click an old session to resume it.
   Right-click a session to fork it, copy its ID or stop it.
+- Sessions on their own branch: `⎇+` next to `+ New` starts a session in its own folder and
+  branch (a git worktree), so two sessions can work on one project without overwriting each
+  other's files. See [below](#sessions-on-their-own-branch).
 - Cost: each session shows what it cost at API prices: at the right of its row, in the grey
   line under its title, and (with tokens by kind and cost by model) in the pane of a session
   that isn't running. The project screen adds up all its sessions. Blaze reads the token counts
@@ -113,6 +116,31 @@ they do in a terminal.
   branch. Never a force push. Blaze checks the remote when the tab opens.
 - The tab stays current on its own: commits, pulls and switches Claude makes in its terminal
   show up within about a second.
+
+### Sessions on their own branch
+
+Two Claude sessions in one folder edit the same files. To keep them apart, click `⎇+` next to
+`+ New` (or right-click the project, or use the command palette) and type a branch name. Blaze
+makes the branch from the project folder's last commit (`git worktree add`) in a folder next to
+the project, `shop-app.worktrees\fix-login` (a `/` in the name becomes `-`), and starts the
+session there.
+
+- The session's row shows `⎇ fix-login`. While it is on screen, the files panel, the Git tab,
+  Find in files, Ctrl+P and new terminals all use its folder.
+- Uncommitted changes in the project folder stay there: the branch starts from the last commit.
+- Files git ignores (like `.env`) aren't copied. List the ones a branch needs in a
+  `.worktreeinclude` file in the project's top folder (same patterns as `.gitignore`); Blaze
+  copies the ignored files that match.
+- Click the open project in the sidebar to see its project screen. **Branches with their own
+  folder** lists each one: its sessions, commits not in the project's branch, and uncommitted
+  changes. From there, the `⎇ fix-login ▾` menu in the session header, or a session's
+  right-click menu: **New session here**, **Merge into main…** (`git merge` in the project
+  folder; fix any conflicts in the project's Git tab) and **Remove…**.
+- Remove deletes the folder. The branch goes too only when all its commits are merged;
+  otherwise it stays, so no commit is lost. A folder with uncommitted changes asks with a red
+  **Remove and lose changes** button. Remove waits until no session or terminal runs there.
+- The project must be the top folder of a git repository, checked out the normal way (not
+  itself a worktree or a submodule).
 
 ### SSH mode
 

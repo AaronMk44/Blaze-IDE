@@ -619,7 +619,7 @@ fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Actio
             shortcut_hints(ui);
             ui.add_space(14.0);
             ui.label(
-                RichText::new("Right-click a session to fork it or copy its ID. Running sessions keep running when you switch.")
+                RichText::new("Right-click a session to fork it or copy its ID. Running sessions keep running when you switch. Use ⎇+ to give a session its own branch and folder.")
                     .size(SMALL_SIZE)
                     .color(t.text_faint),
             );

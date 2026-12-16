@@ -625,6 +625,11 @@ impl App {
     /// What the command palette needs to know about the screen.
     pub fn situation(&mut self) -> Situation {
         let project = self.active_project().map(|p| p.id.clone());
+        let can_branch = project.as_deref().is_some_and(|p| {
+            self.cfg.ui.mode == Mode::Code
+                && !self.is_missing(p)
+                && self.sessions.get(p).is_some_and(|s| s.can_branch.is_ok())
+        });
         // As the screen shows it: a remembered session with no terminal and no history (its
         // file was deleted) isn't on screen, nor is any session on the "folder is gone" screen.
         let (mut session, mut session_terminal, mut session_saved) = (None, false, false);
@@ -711,6 +716,7 @@ impl App {
                 .map(|s| (s.id.clone(), s.name.clone(), self.ssh_running(&s.id)))
                 .collect(),
             snippets,
+            can_branch,
         }
     }
 

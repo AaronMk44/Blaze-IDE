@@ -96,6 +96,8 @@ pub fn folder_of(
 }
 
 /// Why a project can't have branch folders.
+// "CantBranch::NotARepo" reads as a sentence; the shared "Not" is the point.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CantBranch {
     NotARepo,
@@ -507,7 +509,7 @@ mod tests {
         let recorded = Path::new("d:/work/shop-app.worktrees/fix-login/");
         let project = Path::new(r"D:\Work\shop-app");
         assert_eq!(
-            folder_of(project, &[f.clone()], None, Some(recorded)),
+            folder_of(project, std::slice::from_ref(&f), None, Some(recorded)),
             f.path
         );
     }

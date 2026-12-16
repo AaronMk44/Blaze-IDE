@@ -43,6 +43,8 @@ pub struct Situation {
     pub servers: Vec<(String, String, bool)>,
     /// The snippets Run works for now: (id, name).
     pub snippets: Vec<(String, String)>,
+    /// The project on screen can have branch folders (Code mode, its folder is there).
+    pub can_branch: bool,
 }
 
 pub struct RunningSession {
@@ -93,6 +95,14 @@ pub fn commands(s: &Situation) -> Vec<Entry> {
             "New session",
             key(Shortcut::NewSession),
             vec![Action::NewSession],
+        );
+    }
+    if let Some(project) = project.filter(|_| s.can_branch) {
+        list.add(
+            "session-new-branch",
+            "Session: New on its own branch…",
+            None,
+            vec![Action::OpenNewBranch(project.into())],
         );
     }
     if let Some(session) = s.session.as_deref().filter(|_| code) {
@@ -408,6 +418,7 @@ pub fn takes_keyboard(action: &Action) -> bool {
             | Action::FindInSession
             | Action::OpenServerForm(_)
             | Action::OpenSnippetForm(_)
+            | Action::OpenNewBranch(_)
     )
 }
 
@@ -438,8 +449,29 @@ mod tests {
             editor: Some("VS Code".into()),
             git: Some(true),
             servers: vec![("v1".into(), "web".into(), false)],
+            can_branch: true,
             ..Default::default()
         }
+    }
+
+    fn has(s: &Situation, label: &str) -> bool {
+        labels(s).iter().any(|l| l == label)
+    }
+
+    #[test]
+    fn a_branch_session_can_start_from_the_palette_only_where_allowed() {
+        let label = "Session: New on its own branch…";
+        assert!(has(&full(), label));
+        let cant = Situation {
+            can_branch: false,
+            ..full()
+        };
+        assert!(!has(&cant, label));
+        assert_eq!(
+            find(&full(), label).run,
+            Run::Actions(vec![Action::OpenNewBranch("p1".into())])
+        );
+        assert!(takes_keyboard(&Action::OpenNewBranch("p1".into())));
     }
 
     fn labels(s: &Situation) -> Vec<String> {
@@ -460,6 +492,7 @@ mod tests {
             labels(&full()),
             [
                 "New session",
+                "Session: New on its own branch…",
                 "Session: Fork",
                 "Session: Copy ID",
                 "Session: Find in output",
@@ -600,7 +633,12 @@ mod tests {
             session_terminal: false,
             ..full()
         };
-        assert!(!has(&no_session, "Session:"));
+        // Starting one on its own branch is about the project, not the shown session.
+        let session_rows: Vec<String> = labels(&no_session)
+            .into_iter()
+            .filter(|l| l.starts_with("Session:"))
+            .collect();
+        assert_eq!(session_rows, ["Session: New on its own branch…"]);
         // Just started, nothing sent yet: no history to fork from.
         let fresh = Situation {
             session_saved: false,
@@ -731,7 +769,14 @@ mod tests {
         assert_eq!(recent, ["theme:dark", "new-session"]);
         let list = ordered(commands(&full()), &recent);
         let first: Vec<&str> = list.iter().take(3).map(|e| e.label.as_str()).collect();
-        assert_eq!(first, ["Theme: Dark", "New session", "Session: Fork"]);
+        assert_eq!(
+            first,
+            [
+                "Theme: Dark",
+                "New session",
+                "Session: New on its own branch…"
+            ]
+        );
         assert_eq!(list.len(), commands(&full()).len());
     }
 
