@@ -12,6 +12,7 @@
 
 mod index;
 pub mod paths;
+pub mod prices;
 mod session;
 pub mod time;
 
