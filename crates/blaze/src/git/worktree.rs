@@ -8,6 +8,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use blaze_sessions::paths::same_path;
+
 use crate::git::command::git_command;
 use crate::project_info::canonical;
 
@@ -75,6 +77,22 @@ pub fn branch_folders(project: &Path) -> Vec<BranchFolder> {
         .collect();
     folders.sort_by(|a, b| a.label().cmp(b.label()).then_with(|| a.path.cmp(&b.path)));
     folders
+}
+
+/// The folder a session works in: where Blaze started it, else its recorded folder when that
+/// is one of the branch folders, else the project folder.
+pub fn folder_of(
+    project: &Path,
+    folders: &[BranchFolder],
+    started_in: Option<&Path>,
+    recorded: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = started_in {
+        return dir.to_path_buf();
+    }
+    recorded
+        .and_then(|r| folders.iter().find(|f| same_path(&f.path, r)))
+        .map_or_else(|| project.to_path_buf(), |f| f.path.clone())
 }
 
 /// Why a project can't have branch folders.
@@ -457,6 +475,41 @@ mod tests {
         let mut list = branch_folders(repo);
         assert_eq!(list.len(), 1, "{list:?}");
         list.remove(0)
+    }
+
+    #[test]
+    fn a_session_runs_where_it_started_else_where_it_was_recorded() {
+        let project = Path::new("/w/shop-app");
+        let f = BranchFolder {
+            path: PathBuf::from("/w/shop-app.worktrees/fix-login"),
+            branch: Some("fix-login".into()),
+            locked: false,
+            gone: false,
+        };
+        let folders = [f.clone()];
+        let x = Path::new("/elsewhere");
+        assert_eq!(folder_of(project, &folders, Some(x), Some(&f.path)), x);
+        assert_eq!(folder_of(project, &folders, None, Some(&f.path)), f.path);
+        let other = Path::new("/w/other");
+        assert_eq!(folder_of(project, &folders, None, Some(other)), project);
+        assert_eq!(folder_of(project, &folders, None, None), project);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_session_is_matched_to_its_folder_however_the_path_is_spelled() {
+        let f = BranchFolder {
+            path: PathBuf::from(r"D:\Work\shop-app.worktrees\fix-login"),
+            branch: Some("fix-login".into()),
+            locked: false,
+            gone: false,
+        };
+        let recorded = Path::new("d:/work/shop-app.worktrees/fix-login/");
+        let project = Path::new(r"D:\Work\shop-app");
+        assert_eq!(
+            folder_of(project, &[f.clone()], None, Some(recorded)),
+            f.path
+        );
     }
 
     #[test]

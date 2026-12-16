@@ -8,6 +8,8 @@ use egui::{
     Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
 
+use blaze_sessions::paths::same_path;
+
 use crate::app::{Action, App};
 use crate::config::{Mode, Project, ThemeChoice};
 use crate::memory::format_memory;
@@ -441,6 +443,9 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             finished: l.finished_unseen,
             started: l.started,
             title: &l.title,
+            folder_branch: data
+                .and_then(|d| d.folders.iter().find(|f| same_path(&f.path, &l.folder)))
+                .map(|f| f.label()),
         })
         .collect();
     let rows = session_rows(

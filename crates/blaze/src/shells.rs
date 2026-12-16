@@ -6,10 +6,16 @@ pub const MIN_HEIGHT: f32 = 100.0;
 pub const DEFAULT_HEIGHT: f32 = 260.0;
 const ROOM_FOR_CLAUDE: f32 = 160.0;
 
-/// One terminal tab: "Terminal {number}".
+use std::path::PathBuf;
+
+/// One terminal tab: "Terminal {number}", plus "⎇ branch" when it runs in a branch folder.
 pub struct Tab<T> {
     pub number: usize,
     pub term: T,
+    /// The folder it started in.
+    pub folder: PathBuf,
+    /// The branch of that folder when it is a branch folder (None: the project folder).
+    pub branch: Option<String>,
 }
 
 /// A project's terminal tabs, and whether its panel is shown.
@@ -31,11 +37,16 @@ impl<T> Default for Tabs<T> {
 
 impl<T> Tabs<T> {
     /// Add a tab with the lowest free number, show it and open the panel. Returns the number.
-    pub fn add(&mut self, term: T) -> usize {
+    pub fn add(&mut self, term: T, folder: PathBuf, branch: Option<String>) -> usize {
         let number = (1..)
             .find(|n| self.tabs.iter().all(|t| t.number != *n))
             .unwrap_or(1);
-        self.tabs.push(Tab { number, term });
+        self.tabs.push(Tab {
+            number,
+            term,
+            folder,
+            branch,
+        });
         self.active = self.tabs.len() - 1;
         self.open = true;
         number
@@ -63,8 +74,15 @@ impl<T> Tabs<T> {
     }
 
     pub fn label(&self, index: usize) -> String {
-        let number = self.tabs.get(index).map_or(0, |t| t.number);
-        format!("Terminal {number}")
+        match self.tabs.get(index) {
+            Some(Tab {
+                number,
+                branch: Some(branch),
+                ..
+            }) => format!("Terminal {number} ⎇ {branch}"),
+            Some(tab) => format!("Terminal {}", tab.number),
+            None => "Terminal 0".to_owned(),
+        }
     }
 
     pub fn active_mut(&mut self) -> Option<&mut Tab<T>> {
@@ -89,19 +107,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tabs_remember_their_folder_and_branch() {
+        let mut tabs = Tabs::default();
+        let branch_folder = PathBuf::from("/w/shop-app.worktrees/fix-login");
+        tabs.add('a', PathBuf::from("/w/shop-app"), None);
+        tabs.add('b', branch_folder.clone(), Some("fix-login".into()));
+        assert_eq!(tabs.tabs[1].folder, branch_folder);
+        assert_eq!(tabs.tabs[1].branch.as_deref(), Some("fix-login"));
+        assert_eq!(tabs.label(0), "Terminal 1");
+        assert_eq!(tabs.label(1), "Terminal 2 ⎇ fix-login");
+    }
+
+    #[test]
     fn tabs_are_numbered_from_one_and_reuse_free_numbers() {
         let mut tabs = Tabs::default();
-        assert_eq!((tabs.add('a'), tabs.add('b'), tabs.add('c')), (1, 2, 3));
+        assert_eq!(
+            (
+                tabs.add('a', PathBuf::new(), None),
+                tabs.add('b', PathBuf::new(), None),
+                tabs.add('c', PathBuf::new(), None)
+            ),
+            (1, 2, 3)
+        );
         assert_eq!(tabs.close(0), Some('a'));
-        assert_eq!(tabs.add('d'), 1);
+        assert_eq!(tabs.add('d', PathBuf::new(), None), 1);
         assert_eq!(tabs.label(tabs.active), "Terminal 1");
     }
 
     #[test]
     fn closing_moves_left_and_the_last_close_hides_the_panel() {
         let mut tabs = Tabs::default();
-        tabs.add('a');
-        tabs.add('b');
+        tabs.add('a', PathBuf::new(), None);
+        tabs.add('b', PathBuf::new(), None);
         assert!(tabs.open);
         assert_eq!(tabs.active, 1);
         tabs.close(1);
@@ -115,8 +152,8 @@ mod tests {
     #[test]
     fn restart_keeps_the_tab_number() {
         let mut tabs = Tabs::default();
-        tabs.add('a');
-        tabs.add('b');
+        tabs.add('a', PathBuf::new(), None);
+        tabs.add('b', PathBuf::new(), None);
         assert_eq!(tabs.replace(1, 'c'), Some('b'));
         assert_eq!(tabs.label(1), "Terminal 2");
     }

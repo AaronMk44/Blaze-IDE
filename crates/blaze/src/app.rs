@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use blaze_sessions::paths::same_path;
 use blaze_sessions::{HistoryFolder, SessionMeta, Usage};
 use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
@@ -16,7 +17,7 @@ use crate::external;
 use crate::files::find::FindBar;
 use crate::files::project::{ProjectFiles, Refresh, Tab};
 use crate::git::state::{GitAction, RepoState};
-use crate::git::worktree::{BranchFolder, CantBranch};
+use crate::git::worktree::{BranchFolder, CantBranch, folder_of};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
 use crate::message_search::MessageSearch;
@@ -77,6 +78,8 @@ impl Default for ProjectSessions {
 /// A `claude` process Blaze started, running or ended.
 pub struct Live {
     pub project: String,
+    /// The folder it runs in: the project folder or one of its branch folders.
+    pub folder: PathBuf,
     pub launch: Launch,
     /// Shown until the session file has a title.
     pub title: String,
@@ -470,6 +473,64 @@ impl App {
 
     pub fn live_index(&self, session_id: &str) -> Option<usize> {
         self.live.iter().position(|l| l.id() == session_id)
+    }
+
+    /// The folder a session works in (see [`folder_of`]).
+    pub fn session_folder(&self, project_id: &str, session_id: &str) -> PathBuf {
+        let project = self
+            .cfg
+            .project(project_id)
+            .map(|p| p.path.clone())
+            .unwrap_or_default();
+        let folders = self
+            .sessions
+            .get(project_id)
+            .map(|s| s.folders.as_slice())
+            .unwrap_or(&[]);
+        let started_in = self
+            .live_index(session_id)
+            .map(|i| self.live[i].folder.as_path());
+        let recorded = self.meta(project_id, session_id).map(|m| m.cwd.as_path());
+        folder_of(&project, folders, started_in, recorded)
+    }
+
+    /// The folder the files panel and new terminals work on: the shown session's folder, or
+    /// the project folder.
+    pub fn shown_folder(&self) -> Option<PathBuf> {
+        let project = self.active_project()?;
+        Some(match self.selected_session(&project.id) {
+            Some(session) => self.session_folder(&project.id, session),
+            None => project.path.clone(),
+        })
+    }
+
+    /// The branch of `folder` when it is one of the project's branch folders.
+    pub fn folder_branch(&self, project_id: &str, folder: &Path) -> Option<String> {
+        self.sessions
+            .get(project_id)?
+            .folders
+            .iter()
+            .find(|f| same_path(&f.path, folder))
+            .map(|f| f.label().to_owned())
+    }
+
+    /// Claude sessions and terminals running in `folder`.
+    pub fn running_in_folder(&self, folder: &Path) -> usize {
+        let claude = self
+            .live
+            .iter()
+            .filter(|l| l.running() && same_path(&l.folder, folder))
+            .count();
+        let terminals: usize = self
+            .shells
+            .values()
+            .map(|tabs| {
+                (tabs.tabs.iter())
+                    .filter(|t| t.term.is_running() && same_path(&t.folder, folder))
+                    .count()
+            })
+            .sum();
+        claude + terminals
     }
 
     pub fn running_in(&self, project_id: &str) -> usize {
@@ -1299,8 +1360,12 @@ impl App {
                 let Some(id) = self.active_project().map(|p| p.id.clone()) else {
                     return;
                 };
-                if let Some(term) = self.spawn_shell(ctx) {
-                    self.shells.entry(id).or_default().add(term);
+                let Some(folder) = self.shown_folder() else {
+                    return;
+                };
+                let branch = self.folder_branch(&id, &folder);
+                if let Some(term) = self.spawn_shell(ctx, folder.clone()) {
+                    self.shells.entry(id).or_default().add(term, folder, branch);
                     self.focus_terminal = false;
                     self.focus_shell = true;
                 }
@@ -1327,7 +1392,13 @@ impl App {
                 }
             }
             Action::RestartShell(i) => {
-                if let Some(term) = self.spawn_shell(ctx)
+                let folder = self
+                    .active_project()
+                    .and_then(|p| self.shells.get(&p.id))
+                    .and_then(|tabs| tabs.tabs.get(i))
+                    .map(|tab| tab.folder.clone());
+                if let Some(folder) = folder
+                    && let Some(term) = self.spawn_shell(ctx, folder)
                     && let Some(tabs) = self.active_shells()
                 {
                     if let Some(mut old) = tabs.replace(i, term) {
@@ -1788,9 +1859,8 @@ impl App {
         tabs.open.then_some(&tab.term)
     }
 
-    /// Start the default shell in the active project's folder.
-    fn spawn_shell(&mut self, ctx: &egui::Context) -> Option<Terminal> {
-        let cwd = self.active_project()?.path.clone();
+    /// Start the default shell in `cwd`.
+    fn spawn_shell(&mut self, ctx: &egui::Context, cwd: PathBuf) -> Option<Terminal> {
         let options = TerminalOptions {
             program: None,
             cwd: Some(cwd),
@@ -1893,8 +1963,27 @@ impl App {
         self.cfg_dirty = true;
     }
 
-    /// Start `claude` for a session in a new terminal and show it.
+    /// Start `claude` for a session in a new terminal and show it: a new session in the
+    /// project folder, a resumed one in its own folder, a fork in its source's folder.
     fn start(&mut self, ctx: &egui::Context, project_id: &str, launch: Launch) {
+        let Some(project) = self.cfg.project(project_id).map(|p| p.path.clone()) else {
+            return;
+        };
+        let folder = match (launch.mode, launch.source.as_deref()) {
+            (LaunchMode::New, _) | (_, None) => project,
+            (_, Some(source)) => self.session_folder(project_id, source),
+        };
+        self.start_in(ctx, project_id, folder, launch);
+    }
+
+    /// Start `claude` in `folder` (the project folder or a branch folder) and show it.
+    pub(crate) fn start_in(
+        &mut self,
+        ctx: &egui::Context,
+        project_id: &str,
+        folder: PathBuf,
+        launch: Launch,
+    ) {
         let claude = match &self.claude {
             Ok(path) => path.clone(),
             Err(e) => {
@@ -1902,9 +1991,7 @@ impl App {
                 return;
             }
         };
-        let Some(cwd) = self.cfg.project(project_id).map(|p| p.path.clone()) else {
-            return;
-        };
+        let cwd = folder;
         let title_of = |id: &str| self.meta(project_id, id).map(|m| m.title.clone());
         let title = match launch.mode {
             LaunchMode::New => "New session".to_owned(),
@@ -1929,6 +2016,7 @@ impl App {
                 self.live.retain(|l| l.id() != id);
                 self.live.push(Live {
                     project: project_id.to_owned(),
+                    folder: cwd.clone(),
                     launch,
                     title,
                     started: SystemTime::now(),

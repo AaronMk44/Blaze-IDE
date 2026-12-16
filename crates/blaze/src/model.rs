@@ -29,6 +29,8 @@ pub struct LiveRef<'a> {
     pub started: SystemTime,
     /// Shown until the session file has a title ("New session", "Fork of …").
     pub title: &'a str,
+    /// The branch of the branch folder it runs in (None: the project folder).
+    pub folder_branch: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,14 +115,17 @@ pub fn session_rows(
                 id: l.id.to_owned(),
                 title: l.title.to_owned(),
                 preview: None,
-                branch: branch.clone(),
+                branch: l
+                    .folder_branch
+                    .map(str::to_owned)
+                    .or_else(|| branch.clone()),
                 when: When::Started(l.started),
                 running: true,
                 needs_you: l.needs_you,
                 finished: l.finished,
                 matches: 0,
                 snippet: None,
-                folder_branch: None,
+                folder_branch: l.folder_branch.map(str::to_owned),
             },
             None => continue,
         };
@@ -271,6 +276,22 @@ mod tests {
     }
 
     #[test]
+    fn a_new_session_in_a_branch_folder_is_marked_before_its_first_prompt() {
+        let live = [LiveRef {
+            id: "n",
+            running: true,
+            needs_you: false,
+            finished: false,
+            started: ago(1),
+            title: "New session",
+            folder_branch: Some("fix-login"),
+        }];
+        let rows = session_rows(&[], &live, "", Some("main"), &HashMap::new(), &[]);
+        assert_eq!(rows.running[0].folder_branch.as_deref(), Some("fix-login"));
+        assert_eq!(rows.running[0].branch.as_deref(), Some("fix-login"));
+    }
+
+    #[test]
     fn rows_mark_sessions_in_a_branch_folder() {
         let mut b = meta("b", "B", "b", 5);
         b.cwd = PathBuf::from("/code/app.worktrees/fix-login");
@@ -315,6 +336,7 @@ mod tests {
             finished: false,
             started,
             title: "ignored",
+            folder_branch: None,
         }];
         let rows = session_rows(&s, &live, "", None, &HashMap::new(), &[]);
         assert_eq!(ids(&rows.running), ["a"]);
@@ -337,6 +359,7 @@ mod tests {
                 finished: true,
                 started: ago(3),
                 title: "",
+                folder_branch: None,
             },
             LiveRef {
                 id: "b",
@@ -345,6 +368,7 @@ mod tests {
                 finished: true,
                 started: ago(9),
                 title: "",
+                folder_branch: None,
             },
         ];
         let rows = session_rows(&s, &live, "", None, &HashMap::new(), &[]);
@@ -364,6 +388,7 @@ mod tests {
                 finished: false,
                 started: ago(3),
                 title: "",
+                folder_branch: None,
             },
             LiveRef {
                 id: "n",
@@ -372,6 +397,7 @@ mod tests {
                 finished: false,
                 started: ago(0),
                 title: "New session",
+                folder_branch: None,
             },
         ];
         let rows = session_rows(&s, &live, "", None, &HashMap::new(), &[]);
@@ -387,6 +413,7 @@ mod tests {
             finished: false,
             started: ago(0),
             title: "New session",
+            folder_branch: None,
         }];
         let rows = session_rows(&[], &live, "", Some("dev"), &HashMap::new(), &[]);
         assert_eq!(rows.running[0].title, "New session");
@@ -405,6 +432,7 @@ mod tests {
                 finished: false,
                 started: ago(5),
                 title: "x",
+                folder_branch: None,
             },
             LiveRef {
                 id: "gone",
@@ -413,6 +441,7 @@ mod tests {
                 finished: false,
                 started: ago(5),
                 title: "New session",
+                folder_branch: None,
             },
         ];
         let rows = session_rows(&s, &live, "", None, &HashMap::new(), &[]);
@@ -431,6 +460,7 @@ mod tests {
                 finished: false,
                 started: ago(30),
                 title: "Old",
+                folder_branch: None,
             },
             LiveRef {
                 id: "new",
@@ -439,6 +469,7 @@ mod tests {
                 finished: false,
                 started: ago(1),
                 title: "New",
+                folder_branch: None,
             },
         ];
         let rows = session_rows(&[], &live, "", None, &HashMap::new(), &[]);
@@ -459,6 +490,7 @@ mod tests {
                 finished: false,
                 started: ago(1),
                 title: "",
+                folder_branch: None,
             },
             LiveRef {
                 id: "n",
@@ -467,6 +499,7 @@ mod tests {
                 finished: false,
                 started: ago(0),
                 title: "New session",
+                folder_branch: None,
             },
         ];
         let rows = session_rows(&s, &live, "SQLX", None, &HashMap::new(), &[]);
