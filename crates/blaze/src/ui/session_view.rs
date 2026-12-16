@@ -13,7 +13,9 @@ use crate::files::find::{FindBar, pattern};
 use crate::files::listing::from_relative;
 use crate::files::project::{ProjectFiles, root_text};
 use crate::theme::*;
+use crate::ui::branch_dialogs::{folder_buttons, folder_line};
 use crate::ui::find_bar::{self, BarEvent, count_text};
+use crate::ui::sidebar::{NEW_BRANCH_HOVER, branch_check};
 use crate::ui::widgets::*;
 use crate::usage_text::{hover, lines, project_line, short};
 use blaze_sessions::messages::{FileMatches, MessageHit, Who};
@@ -103,6 +105,7 @@ fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec
     let usage = app.usage.get(id).filter(|u| !u.is_empty());
     let cost = usage.and_then(short);
     let sub = header_sub(branch.as_deref(), &short_id, mode, cost.as_deref());
+    let folder_menu = app.folder_menu(&project.id, &app.session_folder(&project.id, id));
 
     Panel::top("session_header")
         .exact_size(52.0)
@@ -138,6 +141,16 @@ fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec
                     .clicked()
                 {
                     actions.push(Action::ToggleShells);
+                }
+                if let Some(menu) = &folder_menu {
+                    let text = format!("⎇ {} ▾", menu.folder.label());
+                    ui.menu_button(text, |ui| {
+                        if folder_buttons(ui, menu, "Remove folder…", actions) {
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text("This session works in its own branch folder");
                 }
 
                 let rest = ui.available_rect_before_wrap();
@@ -601,6 +614,7 @@ fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Actio
                 ui.add_space(10.0);
                 ui.label(RichText::new(e).color(t.error));
             }
+            branch_folders(app, ui, project, actions);
             ui.add_space(22.0);
             shortcut_hints(ui);
             ui.add_space(14.0);
@@ -611,6 +625,66 @@ fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Actio
             );
         });
     });
+}
+
+/// The project screen's "Branches with their own folder" section, then the button that
+/// makes one.
+fn branch_folders(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Action>) {
+    let t = colors(ui);
+    let Some(ps) = app.sessions.get(&project.id) else {
+        return;
+    };
+    if !ps.folders.is_empty() {
+        ui.add_space(22.0);
+        ui.label(section_label("Branches with their own folder", t));
+        ui.add_space(6.0);
+        for folder in &ps.folders {
+            let Some(menu) = app.folder_menu(&project.id, &folder.path) else {
+                continue;
+            };
+            let line = folder_line(
+                app.sessions_in_folder(&project.id, &folder.path),
+                app.branch_counts.get(&folder.path),
+                ps.branch.as_deref(),
+                folder.gone,
+            );
+            Frame::new()
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(RADIUS)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("⎇ {}", folder.label()))
+                                .font(mono_font(MONO_SIZE))
+                                .color(t.text),
+                        );
+                        let color = if folder.gone { t.error } else { t.text_faint };
+                        ui.label(RichText::new(line).size(SMALL_SIZE).color(color));
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        folder_buttons(ui, &menu, "Remove…", actions);
+                    });
+                });
+            ui.add_space(6.0);
+        }
+    }
+    ui.add_space(10.0);
+    let can_branch = branch_check(app, &project.id);
+    let button = ui
+        .add_enabled_ui(can_branch.is_ok(), |ui| {
+            outlined_button(ui, "+ New session on its own branch…")
+        })
+        .inner;
+    let button = match can_branch {
+        Ok(()) => button.on_hover_text(NEW_BRANCH_HOVER),
+        Err(why) => button.on_disabled_hover_text(why.reason()),
+    };
+    if button.clicked() {
+        actions.push(Action::OpenNewBranch(project.id.clone()));
+    }
 }
 
 /// The keyboard shortcuts, one per line.

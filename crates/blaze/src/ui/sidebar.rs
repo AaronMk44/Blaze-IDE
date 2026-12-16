@@ -18,6 +18,7 @@ use crate::model::{LiveRef, Row, When, session_rows};
 use crate::project_info::display_path;
 use crate::theme::*;
 use crate::timefmt::{ago_short, local, secs_since, session_when, started};
+use crate::ui::branch_dialogs::{FolderMenu, folder_buttons};
 use crate::ui::widgets::*;
 
 pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -375,7 +376,7 @@ fn project_row(
     );
 
     if response.clicked() {
-        actions.push(Action::SelectProject(project.id.clone()));
+        actions.push(project_click(&project.id, active));
     }
     response.context_menu(|ui| {
         if ui.button("Rename").clicked() {
@@ -409,6 +410,16 @@ fn project_row(
         }
     });
     response.on_hover_text(display_path(&project.path, app.home.as_deref()));
+}
+
+/// A click on a project row: the open project's row shows its project screen, another
+/// row opens that project.
+fn project_click(id: &str, active: bool) -> Action {
+    if active {
+        Action::ShowProjectScreen(id.to_owned())
+    } else {
+        Action::SelectProject(id.to_owned())
+    }
 }
 
 /// Hover text of the buttons that start a session on its own branch.
@@ -512,11 +523,15 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 });
                 ui.add_space(2.0);
                 for row in group {
+                    let menu = row.folder_branch.as_ref().and_then(|_| {
+                        app.folder_menu(&project.id, &app.session_folder(&project.id, &row.id))
+                    });
                     session_row(
                         ui,
                         row,
                         selected.as_deref() == Some(row.id.as_str()),
                         app.usage.get(&row.id),
+                        menu.as_ref(),
                         actions,
                     );
                 }
@@ -529,11 +544,15 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 });
                 ui.add_space(2.0);
                 for row in &rows.in_messages {
+                    let menu = row.folder_branch.as_ref().and_then(|_| {
+                        app.folder_menu(&project.id, &app.session_folder(&project.id, &row.id))
+                    });
                     session_row(
                         ui,
                         row,
                         selected.as_deref() == Some(row.id.as_str()),
                         app.usage.get(&row.id),
+                        menu.as_ref(),
                         actions,
                     );
                 }
@@ -573,6 +592,7 @@ fn session_row(
     row: &Row,
     selected: bool,
     usage: Option<&blaze_sessions::Usage>,
+    folder_menu: Option<&FolderMenu>,
     actions: &mut Vec<Action>,
 ) {
     let t = colors(ui);
@@ -697,6 +717,12 @@ fn session_row(
             actions.push(Action::Stop(row.id.clone()));
             ui.close();
         }
+        if let Some(menu) = folder_menu {
+            ui.separator();
+            if folder_buttons(ui, menu, "Remove folder…", actions) {
+                ui.close();
+            }
+        }
     });
 }
 
@@ -782,6 +808,18 @@ mod tests {
 
     /// Each half has a painted icon (`</>` and `>_`) in its label's color.
     #[test]
+    fn clicking_the_open_project_shows_its_project_screen() {
+        assert_eq!(
+            project_click("p1", true),
+            Action::ShowProjectScreen("p1".into())
+        );
+        assert_eq!(
+            project_click("p2", false),
+            Action::SelectProject("p2".into())
+        );
+    }
+
+    #[test]
     fn a_branch_folder_row_shows_the_branch_mark() {
         assert_eq!(
             meta_text(Some("fix-login"), true, "today 11:05", 0),
@@ -841,7 +879,7 @@ mod tests {
             let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
                 t = Some(colors(ui));
                 ui.set_width(276.0);
-                session_row(ui, &row, false, None, &mut Vec::new());
+                session_row(ui, &row, false, None, None, &mut Vec::new());
             });
             let t = t.unwrap();
             assert_eq!(circle_count(&shapes, t.running), want_dots, "{finished}");
@@ -1001,7 +1039,7 @@ mod tests {
         let (ctx, _) = crate::testutil::ready_ctx();
         let mut draw = |ui: &mut Ui| {
             ui.set_width(276.0);
-            session_row(ui, &row, false, Some(&u), &mut Vec::new());
+            session_row(ui, &row, false, Some(&u), None, &mut Vec::new());
         };
         let shown = crate::testutil::frame_at(&ctx, 1.0, Vec::new(), &mut draw);
         let at = crate::testutil::text_center(&shown, "$4.10").expect("the cost");
@@ -1034,7 +1072,7 @@ mod tests {
         let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
             ui.set_width(276.0);
             right = ui.max_rect().right() - 8.0;
-            session_row(ui, &row, false, usage, &mut Vec::new());
+            session_row(ui, &row, false, usage, None, &mut Vec::new());
         });
         let texts = shapes
             .iter()

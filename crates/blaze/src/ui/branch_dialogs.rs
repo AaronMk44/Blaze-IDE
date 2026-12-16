@@ -4,12 +4,122 @@
 use egui::{Align, Button, Frame, Id, Key, Layout, Modal, RichText, Stroke, Ui, vec2};
 
 use crate::app::{Action, App};
-use crate::git::worktree::{StartPoint, folder_for, valid_branch_name};
+use crate::git::worktree::{BranchFolder, Counts, StartPoint, folder_for, valid_branch_name};
 use crate::project_info::display_path;
 use crate::theme::*;
 use crate::ui::widgets::*;
 
 const WIDTH: f32 = 440.0;
+
+/// The grey line of a branch folder on the project screen: "2 sessions · 3 commits not in
+/// main · 2 uncommitted". `counts` is None until git has counted; `target` is the project
+/// folder's branch.
+pub fn folder_line(
+    sessions: usize,
+    counts: Option<&Counts>,
+    target: Option<&str>,
+    gone: bool,
+) -> String {
+    if gone {
+        return "folder is gone".to_owned();
+    }
+    let mut parts = vec![match sessions {
+        0 => "no sessions".to_owned(),
+        1 => "1 session".to_owned(),
+        n => format!("{n} sessions"),
+    }];
+    if let Some(c) = counts {
+        let target = target.unwrap_or("the project folder");
+        match c.ahead {
+            0 => {}
+            1 => parts.push(format!("1 commit not in {target}")),
+            n => parts.push(format!("{n} commits not in {target}")),
+        }
+        if c.uncommitted > 0 {
+            parts.push(format!("{} uncommitted", c.uncommitted));
+        }
+        if c.ahead == 0 && c.uncommitted == 0 {
+            parts.push("nothing new".to_owned());
+        }
+    }
+    parts.join(" · ")
+}
+
+/// How a menu item is offered.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Offer {
+    Hidden,
+    Enabled(String),
+    /// Shown greyed, with why on hover.
+    Disabled(String, &'static str),
+}
+
+/// The Merge item of a branch folder: shown when its branch has commits the project
+/// folder's branch (`target`) lacks, or while that isn't counted yet.
+pub fn merge_offer(folder: &BranchFolder, counts: Option<&Counts>, target: Option<&str>) -> Offer {
+    if folder.gone || folder.branch.is_none() || counts.is_some_and(|c| c.ahead == 0) {
+        return Offer::Hidden;
+    }
+    match target {
+        Some(target) => Offer::Enabled(format!("Merge into {target}…")),
+        None => Offer::Disabled("Merge…".to_owned(), "The project folder isn't on a branch."),
+    }
+}
+
+/// What a branch folder's buttons and menu items need.
+pub struct FolderMenu {
+    /// Project id.
+    pub project: String,
+    pub folder: BranchFolder,
+    pub merge: Offer,
+    /// Sessions and terminals running in the folder (Remove waits for them).
+    pub running: usize,
+}
+
+/// "New session here", "Merge into main…" and `remove` ("Remove…" or "Remove folder…"),
+/// as buttons or menu items. Returns true when one was clicked.
+pub fn folder_buttons(
+    ui: &mut Ui,
+    menu: &FolderMenu,
+    remove: &str,
+    actions: &mut Vec<Action>,
+) -> bool {
+    let mut clicked = false;
+    let ask = |folder: &BranchFolder| (menu.project.clone(), folder.path.clone());
+    if !menu.folder.gone
+        && ui
+            .button("New session here")
+            .on_hover_text("A new Claude session in this branch's folder")
+            .clicked()
+    {
+        let (project, folder) = ask(&menu.folder);
+        actions.push(Action::NewSessionIn { project, folder });
+        clicked = true;
+    }
+    let merge = match &menu.merge {
+        Offer::Hidden => None,
+        Offer::Enabled(text) => Some(ui.button(text)),
+        Offer::Disabled(text, why) => Some(
+            ui.add_enabled(false, Button::new(text.as_str()))
+                .on_disabled_hover_text(*why),
+        ),
+    };
+    if merge.is_some_and(|m| m.clicked()) {
+        let (project, folder) = ask(&menu.folder);
+        actions.push(Action::AskMerge { project, folder });
+        clicked = true;
+    }
+    if ui
+        .add_enabled(menu.running == 0, Button::new(remove))
+        .on_disabled_hover_text("Stop it first")
+        .clicked()
+    {
+        let (project, folder) = ask(&menu.folder);
+        actions.push(Action::AskRemove { project, folder });
+        clicked = true;
+    }
+    clicked
+}
 
 /// The "New session on its own branch" dialog.
 pub struct NewBranch {
@@ -240,6 +350,7 @@ fn footer(ui: &mut Ui, dialog: &NewBranch, actions: &mut Vec<Action>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn start(uncommitted: usize, has_include: bool) -> StartPoint {
         StartPoint {
@@ -248,6 +359,75 @@ mod tests {
             uncommitted,
             has_include,
         }
+    }
+
+    #[test]
+    fn a_folder_row_says_what_is_in_it() {
+        let c = Counts {
+            ahead: 3,
+            uncommitted: 2,
+            merged: false,
+        };
+        assert_eq!(
+            folder_line(2, Some(&c), Some("main"), false),
+            "2 sessions · 3 commits not in main · 2 uncommitted"
+        );
+        let nothing = Counts {
+            merged: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            folder_line(0, Some(&nothing), Some("main"), false),
+            "no sessions · nothing new"
+        );
+        let one = Counts {
+            ahead: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            folder_line(1, Some(&one), Some("main"), false),
+            "1 session · 1 commit not in main"
+        );
+        assert_eq!(folder_line(2, None, Some("main"), false), "2 sessions");
+        assert_eq!(folder_line(2, None, Some("main"), true), "folder is gone");
+    }
+
+    #[test]
+    fn merge_is_offered_only_when_there_is_something_to_merge() {
+        let folder = BranchFolder {
+            path: PathBuf::from("/w/shop-app.worktrees/fix-login"),
+            branch: Some("fix-login".into()),
+            locked: false,
+            gone: false,
+        };
+        let ahead = Counts {
+            ahead: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_offer(&folder, Some(&ahead), Some("main")),
+            Offer::Enabled("Merge into main…".into())
+        );
+        assert_eq!(
+            merge_offer(&folder, Some(&Counts::default()), Some("main")),
+            Offer::Hidden
+        );
+        assert_eq!(
+            merge_offer(&folder, Some(&ahead), None),
+            Offer::Disabled("Merge…".into(), "The project folder isn't on a branch.")
+        );
+        let detached = BranchFolder {
+            branch: None,
+            ..folder.clone()
+        };
+        assert_eq!(
+            merge_offer(&detached, Some(&ahead), Some("main")),
+            Offer::Hidden
+        );
+        assert_eq!(
+            merge_offer(&folder, None, Some("main")),
+            Offer::Enabled("Merge into main…".into())
+        );
     }
 
     #[test]

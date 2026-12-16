@@ -17,7 +17,7 @@ use crate::external;
 use crate::files::find::FindBar;
 use crate::files::project::{ProjectFiles, Refresh, Tab};
 use crate::git::state::{GitAction, RepoState};
-use crate::git::worktree::{BranchFolder, CantBranch, folder_of};
+use crate::git::worktree::{BranchFolder, CantBranch, Counts, folder_of};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
 use crate::message_search::MessageSearch;
@@ -32,6 +32,7 @@ use crate::ssh::{run_bytes, secret};
 use crate::status;
 use crate::stopper::{StopAction, Stopper};
 use crate::ui::branch_dialogs::NewBranch;
+use crate::ui::branch_dialogs::{FolderMenu, merge_offer};
 use crate::ui::quick_open::{self, Page, QuickOpen};
 use crate::workers::branches::{
     self as branches_worker, BranchWorker, Cmd as BranchCmd, Event as BranchEvent,
@@ -273,6 +274,18 @@ pub enum Action {
         project: String,
         folder: PathBuf,
     },
+    /// Show the project screen (no session picked); running sessions keep running.
+    ShowProjectScreen(String),
+    /// Ask before merging the branch of this branch folder into the project folder's.
+    AskMerge {
+        project: String,
+        folder: PathBuf,
+    },
+    /// Ask before removing this branch folder.
+    AskRemove {
+        project: String,
+        folder: PathBuf,
+    },
     RemoveServer(String),
     /// The snippet form: none to add, else the snippet to edit.
     OpenSnippetForm(Option<String>),
@@ -367,6 +380,10 @@ pub struct App {
     usage_worker: UsageWorker,
     /// The project and list (by stamp) the usage worker was last asked to count.
     usage_sent: Option<(String, u64)>,
+    /// What git counted in each branch folder (by folder path), for the project screen.
+    pub branch_counts: HashMap<PathBuf, Counts>,
+    /// The project and list (by stamp) whose branch folders were last counted.
+    counts_sent: Option<(String, u64)>,
     /// The last stamp given to a session list.
     stamps: u64,
     files_worker: FilesWorker,
@@ -444,6 +461,8 @@ impl App {
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
             usage_worker: usage_worker::spawn(ctx.clone()),
             usage_sent: None,
+            branch_counts: HashMap::new(),
+            counts_sent: None,
             stamps: 0,
             files_worker: files_worker::spawn(ctx.clone()),
             git_worker: git_worker::spawn(ctx.clone()),
@@ -775,6 +794,64 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Ask git to count the open project's branch folders while its project screen shows,
+    /// when that project or its list changed.
+    fn tick_branch_counts(&mut self) {
+        let Some(project) = self.active_project() else {
+            return;
+        };
+        if self.selected_session(&project.id).is_some() {
+            return;
+        }
+        let Some(ps) = self.sessions.get(&project.id) else {
+            return;
+        };
+        let key = (project.id.clone(), ps.stamp);
+        if ps.folders.is_empty() || self.counts_sent.as_ref() == Some(&key) {
+            return;
+        }
+        let _ = self.branch_worker.tx.send(BranchCmd::Counts {
+            project: project.path.clone(),
+            folders: ps.folders.clone(),
+        });
+        self.counts_sent = Some(key);
+    }
+
+    /// The buttons of branch folder `folder` of project `project_id`, when it is one.
+    pub fn folder_menu(&self, project_id: &str, folder: &Path) -> Option<FolderMenu> {
+        let ps = self.sessions.get(project_id)?;
+        let folder = ps.folders.iter().find(|f| same_path(&f.path, folder))?;
+        Some(FolderMenu {
+            project: project_id.to_owned(),
+            merge: merge_offer(
+                folder,
+                self.branch_counts.get(&folder.path),
+                ps.branch.as_deref(),
+            ),
+            running: self.running_in_folder(&folder.path),
+            folder: folder.clone(),
+        })
+    }
+
+    /// Sessions of project `project_id` that work in `folder` (listed, or new and running).
+    pub fn sessions_in_folder(&self, project_id: &str, folder: &Path) -> usize {
+        let listed = self
+            .sessions
+            .get(project_id)
+            .map_or(&[][..], |s| &s.list[..]);
+        let mut ids: Vec<&str> = listed
+            .iter()
+            .filter(|s| same_path(&s.cwd, folder))
+            .map(|s| s.id.as_str())
+            .collect();
+        for l in self.live.iter().filter(|l| l.project == project_id) {
+            if l.running() && same_path(&l.folder, folder) && !ids.contains(&l.id()) {
+                ids.push(l.id());
+            }
+        }
+        ids.len()
     }
 
     /// Take what the usage worker counted, then ask it to count the open project's sessions
@@ -1526,6 +1603,20 @@ impl App {
             Action::NewSessionIn { project, folder } => {
                 self.start_in(ctx, &project, folder, Launch::new_session());
             }
+            Action::ShowProjectScreen(id) => {
+                // Count the branch folders again: commits made in a terminal don't change
+                // the session list.
+                self.counts_sent = None;
+                if self.cfg.ui.active_session.remove(&id).is_some() {
+                    self.cfg_dirty = true;
+                }
+                if self.cfg.ui.active_project.as_deref() != Some(id.as_str()) {
+                    self.clear_search();
+                    self.cfg.ui.active_project = Some(id);
+                    self.cfg_dirty = true;
+                }
+            }
+            Action::AskMerge { .. } | Action::AskRemove { .. } => {}
             Action::RemoveServer(id) => self.remove_server(&id),
             Action::OpenSnippetForm(id) => {
                 self.snippet_form = match id {
@@ -2205,9 +2296,8 @@ impl App {
                         }
                     }
                 }
-                BranchEvent::Counted { .. }
-                | BranchEvent::Merged { .. }
-                | BranchEvent::Removed { .. } => {}
+                BranchEvent::Counted { counts, .. } => self.branch_counts.extend(counts),
+                BranchEvent::Merged { .. } | BranchEvent::Removed { .. } => {}
             }
         }
     }
@@ -2230,6 +2320,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drain_events();
         self.tick_usage();
+        self.tick_branch_counts();
         self.drain_file_events();
         self.drain_git_events();
         self.drain_branch_events(&ctx);
