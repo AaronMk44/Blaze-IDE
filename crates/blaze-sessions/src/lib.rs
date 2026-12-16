@@ -15,6 +15,8 @@ pub mod paths;
 pub mod prices;
 mod session;
 pub mod time;
+pub mod usage;
 
 pub use index::{HistoryFolder, SessionIndex, default_projects_dir};
 pub use session::{SessionMeta, read_session};
+pub use usage::{SessionCount, Usage};

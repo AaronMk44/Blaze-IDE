@@ -280,6 +280,7 @@ name = "blaze-sessions"
 version = "0.2.0"
 dependencies = [
  "dirs",
+ "regex",
  "serde",
  "serde_json",
 ]

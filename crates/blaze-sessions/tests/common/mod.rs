@@ -84,3 +84,13 @@ pub fn big_tool_result(cwd: &str, bytes: usize) -> String {
         "timestamp": "2026-12-05T10:00:00.000Z", "cwd": cwd, "sessionId": "s", "gitBranch": "main"
     }))
 }
+
+/// A reply from Claude with a `usage` record (and a short text).
+pub fn reply(id: &str, model: &str, usage: serde_json::Value) -> String {
+    line(serde_json::json!({
+        "type": "assistant", "isSidechain": false,
+        "message": {"id": id, "model": model, "role": "assistant",
+                    "content": [{"type": "text", "text": "ok"}], "usage": usage},
+        "timestamp": "2026-12-05T10:00:00.000Z", "cwd": "C:\\work\\demo-app", "sessionId": "s"
+    }))
+}
