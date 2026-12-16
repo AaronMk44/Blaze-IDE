@@ -3,4 +3,5 @@
 // Until the tab uses these (the next commits).
 #![allow(dead_code)]
 
+pub mod model;
 pub mod scan;
