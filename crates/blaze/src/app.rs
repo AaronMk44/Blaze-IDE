@@ -718,7 +718,7 @@ impl App {
                 return Vec::new();
             };
             let mut list: Vec<&SessionMeta> = ps.list.iter().collect();
-            list.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+            list.sort_by_key(|s| std::cmp::Reverse(s.last_activity));
             list.into_iter()
                 .map(|s| (s.id.clone(), s.file.clone()))
                 .collect()

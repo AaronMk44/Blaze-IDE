@@ -37,6 +37,16 @@ prints a made-up conversation, not Claude Code itself.
 - Left: your projects, then the sessions of the selected project (running ones first).
 - Center: the selected session's terminal. `+ New` starts `claude`; click an old session to resume it.
   Right-click a session to fork it, copy its ID or stop it.
+- Cost: each session shows what it cost at API prices: at the right of its row, in the grey
+  line under its title, and (with tokens by kind and cost by model) in the pane of a session
+  that isn't running. The project screen adds up all its sessions. Blaze reads the token counts
+  Claude Code writes in its session files, subagents included. On a Claude plan (Pro, Max)
+  tokens aren't billed one by one, so read it as a size, not a bill. A `+` means some model had
+  no price in Blaze: its tokens are counted, its cost isn't.
+- Message search: the sessions search box also looks through every prompt you typed and every
+  reply Claude wrote (not tool output or thinking). Sessions found only that way show under
+  **In messages**, with the first match and how many there are. Select one that isn't running
+  to list its matching messages; click a message to read all of it.
 - Terminal panel: Ctrl+Shift+` (or Ctrl+` when no terminal has the keyboard, or the `>_` button in
   the session header) opens plain terminals under Claude's, in the project folder: PowerShell on
   Windows, your login shell on macOS and Linux. `+` adds a tab, `×` closes one. They keep running

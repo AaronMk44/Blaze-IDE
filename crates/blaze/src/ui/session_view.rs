@@ -3,8 +3,8 @@
 
 use blaze_term::{FileLinks, LinkTarget, TermFont, Terminal, TerminalView};
 use egui::{
-    Align, CentralPanel, Frame, Id, Layout, Margin, Panel, Rect, Response, RichText, Sense, Stroke,
-    Ui, UiBuilder, pos2, vec2,
+    Align, CentralPanel, Frame, Id, Layout, Margin, Panel, Rect, Response, RichText, ScrollArea,
+    Sense, Stroke, Ui, UiBuilder, pos2, vec2,
 };
 
 use crate::app::{Action, App};
@@ -16,6 +16,7 @@ use crate::theme::*;
 use crate::ui::find_bar::{self, BarEvent, count_text};
 use crate::ui::widgets::*;
 use crate::usage_text::{hover, lines, project_line, short};
+use blaze_sessions::messages::{FileMatches, MessageHit, Who};
 
 /// The find bar floating over a terminal's top-right corner, this far in.
 const BAR_INSET: f32 = 8.0;
@@ -182,8 +183,10 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
     CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
         terminal_frame_ui(ui, |ui| {
             let Some(i) = app.live_index(id) else {
+                let searching = !app.search.trim().is_empty();
                 let extra = PaneExtra {
                     usage: app.usage.get(id),
+                    matches: app.message_search.found.get(id).filter(|_| searching),
                 };
                 not_running(ui, id, has_meta, &extra, actions);
                 return;
@@ -385,6 +388,8 @@ fn ended_banner(
 pub(crate) struct PaneExtra<'a> {
     /// What the session used.
     pub usage: Option<&'a blaze_sessions::Usage>,
+    /// Its messages that match the sessions search.
+    pub matches: Option<&'a FileMatches>,
 }
 
 fn not_running(
@@ -394,8 +399,34 @@ fn not_running(
     extra: &PaneExtra<'_>,
     actions: &mut Vec<Action>,
 ) {
+    let top = (ui.available_height() * 0.33 - 60.0).max(24.0);
+    let mut list = |ui: &mut Ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(top);
+            ui.set_max_width(460.0);
+            pane_content(ui, id, has_meta, extra, actions);
+            ui.add_space(24.0);
+        });
+    };
+    if extra.matches.is_some_and(|m| !m.hits.is_empty()) {
+        ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, list);
+    } else {
+        list(ui);
+    }
+}
+
+/// The pane's text, buttons, usage block and matching messages.
+fn pane_content(
+    ui: &mut Ui,
+    id: &str,
+    has_meta: bool,
+    extra: &PaneExtra<'_>,
+    actions: &mut Vec<Action>,
+) {
     let t = colors(ui);
-    centered(ui, |ui| {
+    {
         ui.label(
             RichText::new("This session isn't running.")
                 .font(strong_font(15.0))
@@ -420,7 +451,86 @@ fn not_running(
             ui.add_space(14.0);
             usage_block(ui, u);
         }
+        if let Some(m) = extra.matches.filter(|m| !m.hits.is_empty()) {
+            ui.add_space(18.0);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.label(section_label("Matches", t));
+                ui.add_space(4.0);
+                for (i, hit) in m.hits.iter().enumerate() {
+                    match_item(ui, id, i, hit);
+                }
+                let more = m.total.saturating_sub(m.hits.len());
+                if more > 0 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("and {more} more"))
+                            .size(SMALL_SIZE)
+                            .color(t.text_faint),
+                    );
+                }
+            });
+        }
+    }
+}
+
+/// One matching message: who and when, then two lines around the match. A click shows the
+/// whole message (as kept by the search); another click folds it again.
+fn match_item(ui: &mut Ui, session: &str, index: usize, hit: &MessageHit) {
+    let t = colors(ui);
+    let key = Id::unique(("blaze_match_open", session, index));
+    let open = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let width = ui.available_width();
+    let pad = 8.0;
+
+    let who = match hit.who {
+        Who::You => "You",
+        Who::Claude => "Claude",
+    };
+    let when = hit.at_ms.filter(|ms| *ms >= 0).map(|ms| {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64);
+        crate::timefmt::message_when(
+            crate::timefmt::local(at),
+            crate::timefmt::local(std::time::SystemTime::now()),
+        )
     });
+    let head = match when {
+        Some(w) => format!("{who} · {w}"),
+        None => who.to_owned(),
+    };
+    let head = ui
+        .painter()
+        .layout_no_wrap(head, ui_font(SMALL_SIZE), t.text_faint);
+
+    let (text, ranges, rows) = if open {
+        (hit.text.clone(), hit.ranges.clone(), usize::MAX)
+    } else {
+        let (cut, moved) = crate::model::snippet(&hit.text, &hit.ranges, 200);
+        (cut, moved, 2)
+    };
+    let mut job =
+        egui::text::LayoutJob::simple(text, ui_font(12.5), t.text_secondary, width - pad * 2.0);
+    job.wrap.max_rows = rows;
+    job.wrap.overflow_character = Some('…');
+    let marks: Vec<_> = ranges.into_iter().map(|r| (r, t.find_match)).collect();
+    crate::ui::files_panel::highlight(&mut job, &marks);
+    let body = ui.painter().layout_job(job);
+
+    let height = pad + head.size().y + 3.0 + body.size().y + pad;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let painter = ui.painter();
+    row_background(painter, rect, false, response.hovered(), t);
+    let x = rect.left() + pad;
+    let y = rect.top() + pad;
+    painter.galley(pos2(x, y), head.clone(), t.text_faint);
+    painter.galley(pos2(x, y + head.size().y + 3.0), body, t.text_secondary);
+    let response = response.on_hover_text(if open {
+        "Click to fold"
+    } else {
+        "Click to show the whole message"
+    });
+    if response.clicked() {
+        ui.data_mut(|d| d.insert_temp(key, !open));
+    }
 }
 
 /// The usage block: cost and tokens, tokens by kind, cost by model. Hover explains the price.
@@ -613,6 +723,8 @@ pub(crate) fn terminal_frame_ui(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 #[cfg(test)]
+// One match in a line is the usual case here, not a mistaken range.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use crate::testutil::{has_fill, has_text_color, shapes};
@@ -796,7 +908,10 @@ mod tests {
     #[test]
     fn the_pane_shows_the_usage_block() {
         let u = some_usage();
-        let texts = pane_texts(&PaneExtra { usage: Some(&u) });
+        let texts = pane_texts(&PaneExtra {
+            usage: Some(&u),
+            matches: None,
+        });
         let want = crate::usage_text::lines(&u);
         assert!(texts.contains(&want[0]), "{texts:?}");
         assert!(texts.contains(&want[1]), "{texts:?}");
@@ -824,6 +939,121 @@ mod tests {
         assert_eq!(
             header_sub(Some("main"), "1a2b3c4d", "running", None),
             "⎇ main · 1a2b3c4d · running"
+        );
+    }
+
+    fn hit(who: blaze_sessions::messages::Who, text: &str) -> blaze_sessions::messages::MessageHit {
+        let at = text.find("bug").expect("a bug in the text");
+        blaze_sessions::messages::MessageHit {
+            who,
+            at_ms: None,
+            text: text.to_owned(),
+            ranges: vec![at..at + 3],
+        }
+    }
+
+    fn texts_of(shapes: &[egui::Shape]) -> Vec<String> {
+        crate::testutil::flat_shapes(shapes)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pane_with(m: &FileMatches) -> impl FnMut(&mut Ui) + '_ {
+        move |ui: &mut Ui| {
+            let extra = PaneExtra {
+                usage: None,
+                matches: Some(m),
+            };
+            terminal_frame_ui(ui, |ui| {
+                not_running(ui, "id", true, &extra, &mut Vec::new())
+            });
+        }
+    }
+
+    #[test]
+    fn the_pane_lists_matching_messages() {
+        use blaze_sessions::messages::Who;
+        let m = FileMatches {
+            hits: vec![
+                hit(Who::You, "please fix the bug"),
+                hit(Who::Claude, "found the bug in retry"),
+            ],
+            total: 2,
+        };
+        let s = shapes(ThemePreference::Dark, pane_with(&m));
+        let texts = texts_of(&s);
+        assert!(texts.iter().any(|t| t == "You"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Claude"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "MATCHES"), "{texts:?}");
+        let mut find_match = None;
+        let _ = shapes(ThemePreference::Dark, |ui| {
+            terminal_frame_ui(ui, |ui| find_match = Some(colors(ui).find_match));
+        });
+        let marked = crate::testutil::flat_shapes(&s)
+            .into_iter()
+            .any(|s| match s {
+                egui::Shape::Text(t) => t
+                    .galley
+                    .job
+                    .sections
+                    .iter()
+                    .any(|sec| sec.format.background == find_match.unwrap()),
+                _ => false,
+            });
+        assert!(marked, "a match is highlighted");
+    }
+
+    #[test]
+    fn more_than_fifty_matches_says_how_many_more() {
+        use blaze_sessions::messages::Who;
+        let m = FileMatches {
+            hits: (0..50)
+                .map(|i| hit(Who::You, &format!("bug {i}")))
+                .collect(),
+            total: 62,
+        };
+        // The whole list, unclipped (in the pane it scrolls; the end is below the fold).
+        let extra = PaneExtra {
+            usage: None,
+            matches: Some(&m),
+        };
+        let s = shapes(ThemePreference::Dark, |ui| {
+            ui.set_clip_rect(Rect::EVERYTHING);
+            pane_content(ui, "id", true, &extra, &mut Vec::new());
+        });
+        let texts = texts_of(&s);
+        assert!(texts.iter().any(|t| t == "and 12 more"), "{texts:?}");
+    }
+
+    #[test]
+    fn clicking_a_match_opens_the_whole_message() {
+        use blaze_sessions::messages::Who;
+        let whole = "first line\nsecond line with the bug in it";
+        let m = FileMatches {
+            hits: vec![hit(Who::Claude, whole)],
+            total: 1,
+        };
+        let (ctx, _) = crate::testutil::ready_ctx();
+        let mut draw = pane_with(&m);
+        let before = crate::testutil::frame_at(&ctx, 1.0, Vec::new(), &mut draw);
+        assert!(!texts_of(&before).iter().any(|t| t == whole));
+        let (cut, _) = crate::model::snippet(whole, &m.hits[0].ranges, 200);
+        let at = crate::testutil::text_center(&before, &cut).expect("the snippet");
+
+        crate::testutil::click(&ctx, at, &mut draw);
+        let open = crate::testutil::frame_at(&ctx, 5.0, Vec::new(), &mut draw);
+        assert!(texts_of(&open).iter().any(|t| t == whole), "opened");
+
+        let at = crate::testutil::text_center(&open, whole).unwrap();
+        crate::testutil::click(&ctx, at, &mut draw);
+        let closed = crate::testutil::frame_at(&ctx, 9.0, Vec::new(), &mut draw);
+        assert!(
+            !texts_of(&closed).iter().any(|t| t == whole),
+            "closed again"
         );
     }
 }

@@ -59,6 +59,22 @@ pub fn session_when(then: NaiveDateTime, now: NaiveDateTime) -> String {
     }
 }
 
+/// When a message was written: "today 11:05", "yesterday 09:30", "4 Dec 10:00",
+/// "30 Dec 2025 10:00".
+pub fn message_when(then: NaiveDateTime, now: NaiveDateTime) -> String {
+    let (day, today) = (then.date(), now.date());
+    let clock = then.format("%H:%M");
+    if day >= today {
+        format!("today {clock}")
+    } else if today.pred_opt() == Some(day) {
+        format!("yesterday {clock}")
+    } else if day.year() == today.year() {
+        format!("{} {} {clock}", day.day(), day.format("%b"))
+    } else {
+        format!("{} {} {} {clock}", day.day(), day.format("%b"), day.year())
+    }
+}
+
 /// "started 14:32", for running sessions.
 pub fn started(then: NaiveDateTime) -> String {
     format!("started {}", then.format("%H:%M"))
@@ -159,5 +175,17 @@ mod tests {
     fn started_shows_the_clock_time() {
         assert_eq!(started(at(2026, 12, 6, 14, 32)), "started 14:32");
         assert_eq!(started(at(2026, 12, 6, 9, 5)), "started 09:05");
+    }
+
+    #[test]
+    fn message_when_has_the_clock_time() {
+        let now = at(2026, 12, 6, 15, 0);
+        assert_eq!(message_when(at(2026, 12, 6, 11, 5), now), "today 11:05");
+        assert_eq!(message_when(at(2026, 12, 5, 9, 30), now), "yesterday 09:30");
+        assert_eq!(message_when(at(2026, 12, 4, 10, 0), now), "4 Dec 10:00");
+        assert_eq!(
+            message_when(at(2025, 12, 30, 10, 0), now),
+            "30 Dec 2025 10:00"
+        );
     }
 }

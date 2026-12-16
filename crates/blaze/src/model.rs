@@ -226,6 +226,8 @@ impl When {
 }
 
 #[cfg(test)]
+// One match in a line is the usual case here, not a mistaken range.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
