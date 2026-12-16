@@ -463,10 +463,12 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 });
                 ui.add_space(2.0);
                 for row in group {
+                    let cost = app.usage.get(&row.id).and_then(crate::usage_text::short);
                     session_row(
                         ui,
                         row,
                         selected.as_deref() == Some(row.id.as_str()),
+                        cost.as_deref(),
                         actions,
                     );
                 }
@@ -488,7 +490,14 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         });
 }
 
-fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>) {
+/// One session in the list. `cost` ("$4.10") goes at the right end of the meta line.
+fn session_row(
+    ui: &mut Ui,
+    row: &Row,
+    selected: bool,
+    cost: Option<&str>,
+    actions: &mut Vec<Action>,
+) {
     let t = colors(ui);
     let preview = row
         .preview
@@ -554,9 +563,16 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
         Some(branch) => format!("{branch} · {when}"),
         None => when,
     };
+    let mut meta_width = width;
+    if let Some(cost) = cost {
+        let galley = painter.layout_no_wrap(cost.to_owned(), ui_font(SMALL_SIZE), t.text_faint);
+        let right = x + width;
+        meta_width = (width - galley.size().x - 8.0).max(0.0);
+        painter.galley(pos2(right - galley.size().x, y + 1.0), galley, t.text_faint);
+    }
     painter.galley(
         pos2(x, y + 1.0),
-        one_line(ui, &meta, ui_font(SMALL_SIZE), t.text_faint, width),
+        one_line(ui, &meta, ui_font(SMALL_SIZE), t.text_faint, meta_width),
         t.text_faint,
     );
 
@@ -656,7 +672,7 @@ mod tests {
             let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
                 t = Some(colors(ui));
                 ui.set_width(276.0);
-                session_row(ui, &row, false, &mut Vec::new());
+                session_row(ui, &row, false, None, &mut Vec::new());
             });
             let t = t.unwrap();
             assert_eq!(circle_count(&shapes, t.running), want_dots, "{finished}");
@@ -772,5 +788,58 @@ mod tests {
         };
         let texts = footer_texts(&ssh, 208.0);
         assert!(texts.iter().any(|(t, _)| t == "12 connected"), "{texts:?}");
+    }
+
+    /// An Earlier row with branch "main", drawn 276 wide. Returns the painted texts (text,
+    /// ink bounds) and the row's right edge.
+    fn earlier_row_texts(cost: Option<&str>) -> (Vec<(String, egui::Rect)>, f32) {
+        let row = Row {
+            id: "a".into(),
+            title: "Fix retries".into(),
+            preview: None,
+            branch: Some("main".into()),
+            when: When::LastActive(std::time::SystemTime::now()),
+            running: false,
+            needs_you: false,
+            finished: false,
+        };
+        let mut right = 0.0;
+        let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
+            ui.set_width(276.0);
+            right = ui.max_rect().right() - 8.0;
+            session_row(ui, &row, false, cost, &mut Vec::new());
+        });
+        let texts = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        (texts, right)
+    }
+
+    #[test]
+    fn the_cost_sits_right_aligned_on_the_meta_line() {
+        let (texts, right) = earlier_row_texts(Some("$4.10"));
+        let (_, cost) = texts.iter().find(|(t, _)| t == "$4.10").expect("the cost");
+        let (_, meta) = texts
+            .iter()
+            .find(|(t, _)| t.starts_with("main · "))
+            .expect("the meta line");
+        assert!(right - cost.right() <= 12.0, "{cost:?} vs {right}");
+        assert!(
+            (cost.center().y - meta.center().y).abs() <= 2.0,
+            "{cost:?} {meta:?}"
+        );
+        assert!(meta.right() < cost.left(), "{meta:?} runs into {cost:?}");
+    }
+
+    #[test]
+    fn no_cost_draws_no_cost_text() {
+        let (texts, _) = earlier_row_texts(None);
+        assert!(texts.iter().all(|(t, _)| !t.starts_with('$')), "{texts:?}");
     }
 }

@@ -15,6 +15,7 @@ use crate::files::project::{ProjectFiles, root_text};
 use crate::theme::*;
 use crate::ui::find_bar::{self, BarEvent, count_text};
 use crate::ui::widgets::*;
+use crate::usage_text::{hover, lines, project_line, short};
 
 /// The find bar floating over a terminal's top-right corner, this far in.
 const BAR_INSET: f32 = 8.0;
@@ -98,10 +99,9 @@ fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec
         _ => "not running",
     };
     let short_id: String = id.chars().take(8).collect();
-    let sub = match branch {
-        Some(b) => format!("⎇ {b} · {short_id} · {mode}"),
-        None => format!("{short_id} · {mode}"),
-    };
+    let usage = app.usage.get(id).filter(|u| !u.is_empty());
+    let cost = usage.and_then(short);
+    let sub = header_sub(branch.as_deref(), &short_id, mode, cost.as_deref());
 
     Panel::top("session_header")
         .exact_size(52.0)
@@ -152,9 +152,29 @@ fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec
                 let title = one_line(ui, &title, strong_font(14.0), t.text, width);
                 painter.galley(pos2(x, rest.center().y - 17.0), title, t.text);
                 let sub = one_line(ui, &sub, mono_font(11.5), t.text_faint, width);
-                painter.galley(pos2(x, rest.center().y + 3.0), sub, t.text_faint);
+                let sub_rect = Rect::from_min_size(pos2(x, rest.center().y + 3.0), sub.size());
+                painter.galley(sub_rect.min, sub, t.text_faint);
+                if let Some(u) = usage {
+                    ui.interact(sub_rect, ui.scope_id().with("session_cost"), Sense::hover())
+                        .on_hover_text(hover(u));
+                }
             });
         });
+}
+
+/// The header's grey line: "⎇ main · 1a2b3c4d · running · ≈ $4.10". `cost` is what
+/// [`short`] gives: a cost gets "≈", a token count doesn't.
+fn header_sub(branch: Option<&str>, short_id: &str, mode: &str, cost: Option<&str>) -> String {
+    let mut sub = match branch {
+        Some(b) => format!("⎇ {b} · {short_id} · {mode}"),
+        None => format!("{short_id} · {mode}"),
+    };
+    match cost {
+        Some(c) if c.contains('$') => sub.push_str(&format!(" · ≈ {c}")),
+        Some(c) => sub.push_str(&format!(" · {c}")),
+        None => {}
+    }
+    sub
 }
 
 fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec<Action>) {
@@ -162,7 +182,10 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
     CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
         terminal_frame_ui(ui, |ui| {
             let Some(i) = app.live_index(id) else {
-                not_running(ui, id, has_meta, actions);
+                let extra = PaneExtra {
+                    usage: app.usage.get(id),
+                };
+                not_running(ui, id, has_meta, &extra, actions);
                 return;
             };
             if !app.live[i].running() {
@@ -357,7 +380,20 @@ fn ended_banner(
     ui.add_space(6.0);
 }
 
-fn not_running(ui: &mut Ui, id: &str, has_meta: bool, actions: &mut Vec<Action>) {
+/// What the "isn't running" pane shows besides its buttons.
+#[derive(Default)]
+pub(crate) struct PaneExtra<'a> {
+    /// What the session used.
+    pub usage: Option<&'a blaze_sessions::Usage>,
+}
+
+fn not_running(
+    ui: &mut Ui,
+    id: &str,
+    has_meta: bool,
+    extra: &PaneExtra<'_>,
+    actions: &mut Vec<Action>,
+) {
     let t = colors(ui);
     centered(ui, |ui| {
         ui.label(
@@ -380,7 +416,36 @@ fn not_running(ui: &mut Ui, id: &str, has_meta: bool, actions: &mut Vec<Action>)
                 actions.push(Action::Fork(id.to_owned()));
             }
         }
+        if let Some(u) = extra.usage.filter(|u| !u.is_empty()) {
+            ui.add_space(14.0);
+            usage_block(ui, u);
+        }
     });
+}
+
+/// The usage block: cost and tokens, tokens by kind, cost by model. Hover explains the price.
+fn usage_block(ui: &mut Ui, u: &blaze_sessions::Usage) {
+    let t = colors(ui);
+    let block = ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (i, line) in lines(u).into_iter().enumerate() {
+            let color = if i == 0 {
+                t.text_secondary
+            } else {
+                t.text_faint
+            };
+            ui.add(
+                egui::Label::new(RichText::new(line).size(SMALL_SIZE).color(color))
+                    .selectable(false),
+            );
+        }
+    });
+    ui.interact(
+        block.response.rect,
+        ui.scope_id().with("usage_block"),
+        Sense::hover(),
+    )
+    .on_hover_text(hover(u));
 }
 
 fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Action>) {
@@ -396,6 +461,21 @@ fn no_session(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<Actio
                 n => format!("Pick one of the {n} sessions on the left to resume it, or start a new one."),
             };
             ui.label(RichText::new(hint).color(t.text_faint));
+            if let Some(ps) = app.sessions.get(&project.id) {
+                let mut total = blaze_sessions::Usage::default();
+                let mut counted = 0;
+                for u in ps.list.iter().filter_map(|s| app.usage.get(&s.id)) {
+                    total.add(u);
+                    counted += 1;
+                }
+                if let Some(line) = project_line(ps.list.len(), counted, &total) {
+                    ui.add_space(6.0);
+                    let label = ui.label(RichText::new(line).size(SMALL_SIZE).color(t.text_faint));
+                    if counted == ps.list.len() && !total.is_empty() {
+                        label.on_hover_text(hover(&total));
+                    }
+                }
+            }
             ui.add_space(14.0);
             if accent_button(ui, "+ New session").clicked() {
                 actions.push(Action::NewSession);
@@ -666,7 +746,9 @@ mod tests {
     #[test]
     fn the_terminal_frame_stays_dark_in_a_light_window() {
         let s = shapes(ThemePreference::Light, |ui| {
-            terminal_frame_ui(ui, |ui| not_running(ui, "id", true, &mut Vec::new()));
+            terminal_frame_ui(ui, |ui| {
+                not_running(ui, "id", true, &PaneExtra::default(), &mut Vec::new())
+            });
         });
         assert!(has_fill(&s, DARK.bg_terminal));
         assert!(has_text_color(&s, DARK.text)); // "This session isn't running."
@@ -674,6 +756,74 @@ mod tests {
         assert!(
             !has_text_color(&s, LIGHT.text),
             "light text inside the dark frame"
+        );
+    }
+
+    /// Opus 5.5 at $4.10, 2.4M tokens.
+    fn some_usage() -> blaze_sessions::Usage {
+        use blaze_sessions::prices::Tokens;
+        use blaze_sessions::usage::ModelTotals;
+        let totals = ModelTotals {
+            tokens: Tokens {
+                input: 120_000,
+                output: 80_000,
+                cache_write_5m: 300_000,
+                cache_write_1h: 0,
+                cache_read: 1_900_000,
+                web_searches: 0,
+            },
+            cost: 4.10,
+            priced: true,
+        };
+        blaze_sessions::Usage {
+            models: [("Opus 5.5".to_owned(), totals)].into(),
+        }
+    }
+
+    fn pane_texts(extra: &PaneExtra<'_>) -> Vec<String> {
+        let s = shapes(ThemePreference::Light, |ui| {
+            terminal_frame_ui(ui, |ui| not_running(ui, "id", true, extra, &mut Vec::new()));
+        });
+        crate::testutil::flat_shapes(&s)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_pane_shows_the_usage_block() {
+        let u = some_usage();
+        let texts = pane_texts(&PaneExtra { usage: Some(&u) });
+        let want = crate::usage_text::lines(&u);
+        assert!(texts.contains(&want[0]), "{texts:?}");
+        assert!(texts.contains(&want[1]), "{texts:?}");
+    }
+
+    #[test]
+    fn the_pane_without_usage_shows_no_block() {
+        let texts = pane_texts(&PaneExtra::default());
+        assert!(
+            texts.iter().all(|t| !t.contains("at API prices")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_header_line_names_the_cost() {
+        assert_eq!(
+            header_sub(Some("main"), "1a2b3c4d", "running", Some("$4.10")),
+            "⎇ main · 1a2b3c4d · running · ≈ $4.10"
+        );
+        assert_eq!(
+            header_sub(None, "1a2b3c4d", "not running", Some("2.4M tokens")),
+            "1a2b3c4d · not running · 2.4M tokens"
+        );
+        assert_eq!(
+            header_sub(Some("main"), "1a2b3c4d", "running", None),
+            "⎇ main · 1a2b3c4d · running"
         );
     }
 }
