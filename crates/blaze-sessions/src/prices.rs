@@ -167,14 +167,21 @@ const WEB_SEARCH: f64 = 0.01;
 /// old ids that put the version first (`claude-3-5-haiku-…`).
 fn parse(id: &str) -> Option<(&str, String)> {
     let start = id.rfind("claude-")? + "claude-".len();
-    let mut parts = id[start..].split('-');
+    // Parts end at "-", and at "@" (a date), "[" (a context size) or ":" (a revision).
+    let mut parts = id[start..].split(['-', '@', '[', ':']).peekable();
     let family = parts
         .next()
         .filter(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphabetic()))?;
-    let version: Vec<&str> = parts
-        .take_while(|p| (1..=2).contains(&p.len()) && p.chars().all(|c| c.is_ascii_digit()))
-        .collect();
-    if version.is_empty() {
+    let digits = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    let mut version = Vec::new();
+    while let Some(p) = parts.next_if(|p| p.len() <= 2 && digits(p)) {
+        version.push(p);
+    }
+    // "5x" is no version part; a date ("20251101") or a tag ("v1", "1m]") ends the version.
+    let odd = parts.peek().is_some_and(|p| {
+        p.starts_with(|c: char| c.is_ascii_digit()) && !digits(p) && !p.ends_with(']')
+    });
+    if version.is_empty() || odd {
         return None;
     }
     Some((family, version.join(".")))
@@ -245,6 +252,26 @@ mod tests {
 
     fn cost(model: &str, reply: Reply) -> f64 {
         reply_cost(model, &reply).unwrap()
+    }
+
+    #[test]
+    fn ids_with_a_date_or_context_suffix_get_the_right_price() {
+        let name = |id: &str| model_name(id);
+        assert_eq!(
+            name("claude-opus-4-5@20251101").as_deref(),
+            Some("Opus 4.5")
+        );
+        assert_eq!(
+            name("claude-haiku-4-5@20251001").as_deref(),
+            Some("Haiku 4.5")
+        );
+        assert_eq!(name("claude-opus-4-6[1m]").as_deref(), Some("Opus 4.6"));
+        assert_eq!(
+            name("us.anthropic.claude-opus-4-5-20251101-v1:0").as_deref(),
+            Some("Opus 4.5")
+        );
+        // A version part with letters after its digits is not a version.
+        assert_eq!(name("claude-opus-4-5x"), None);
     }
 
     #[test]

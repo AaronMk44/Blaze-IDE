@@ -410,6 +410,7 @@ fn not_running(
     };
     if extra.matches.is_some_and(|m| !m.hits.is_empty()) {
         ScrollArea::vertical()
+            .id_salt(("not_running_pane", id))
             .auto_shrink([false; 2])
             .show(ui, list);
     } else {
@@ -460,13 +461,16 @@ fn pane_content(
                     match_item(ui, id, i, hit);
                 }
                 let more = m.total.saturating_sub(m.hits.len());
+                // Fewer kept than the search keeps: a broad search was trimmed to save memory.
+                let trimmed = m.hits.len() < m.total.min(blaze_sessions::messages::HITS_KEPT);
                 if more > 0 {
+                    let text = if trimmed {
+                        format!("and {more} more. Search for something longer to list them.")
+                    } else {
+                        format!("and {more} more")
+                    };
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!("and {more} more"))
-                            .size(SMALL_SIZE)
-                            .color(t.text_faint),
-                    );
+                    ui.label(RichText::new(text).size(SMALL_SIZE).color(t.text_faint));
                 }
             });
         }
@@ -477,7 +481,9 @@ fn pane_content(
 /// whole message (as kept by the search); another click folds it again.
 fn match_item(ui: &mut Ui, session: &str, index: usize, hit: &MessageHit) {
     let t = colors(ui);
-    let key = Id::unique(("blaze_match_open", session, index));
+    // The message's own text is in the key, so a new search that puts another message at
+    // this place in the list doesn't find it open.
+    let key = Id::unique(("blaze_match_open", session, index, &hit.text));
     let open = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
     let width = ui.available_width();
     let pad = 8.0;
@@ -1027,6 +1033,70 @@ mod tests {
         });
         let texts = texts_of(&s);
         assert!(texts.iter().any(|t| t == "and 12 more"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_session_trimmed_for_memory_says_to_narrow_the_search() {
+        use blaze_sessions::messages::Who;
+        let m = FileMatches {
+            hits: vec![hit(Who::You, "bug 0")],
+            total: 30,
+        };
+        let texts = texts_of(&shapes(ThemePreference::Dark, pane_with(&m)));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "and 29 more. Search for something longer to list them."),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn each_session_pane_scrolls_on_its_own() {
+        use blaze_sessions::messages::Who;
+        let m = FileMatches {
+            hits: vec![hit(Who::You, "a bug")],
+            total: 1,
+        };
+        let (ctx, _) = crate::testutil::ready_ctx();
+        for (i, id) in ["a", "b"].into_iter().enumerate() {
+            crate::testutil::frame_at(&ctx, 1.0 + i as f64, Vec::new(), |ui| {
+                let extra = PaneExtra {
+                    usage: None,
+                    matches: Some(&m),
+                };
+                terminal_frame_ui(ui, |ui| not_running(ui, id, true, &extra, &mut Vec::new()));
+            });
+        }
+        let states = ctx.data(|d| d.count::<egui::containers::scroll_area::State>());
+        assert_eq!(states, 2, "one scroll position per session");
+    }
+
+    #[test]
+    fn an_opened_match_does_not_open_another_message_in_its_place() {
+        use blaze_sessions::messages::Who;
+        let first = "first line\nthe old bug";
+        let other = "other line\na new bug";
+        let old = FileMatches {
+            hits: vec![hit(Who::You, first)],
+            total: 1,
+        };
+        let new = FileMatches {
+            hits: vec![hit(Who::You, other)],
+            total: 1,
+        };
+        let (ctx, _) = crate::testutil::ready_ctx();
+        let mut draw = pane_with(&old);
+        let shown = crate::testutil::frame_at(&ctx, 1.0, Vec::new(), &mut draw);
+        let (cut, _) = crate::model::snippet(first, &old.hits[0].ranges, 200);
+        let at = crate::testutil::text_center(&shown, &cut).expect("the snippet");
+        crate::testutil::click(&ctx, at, &mut draw);
+        let open = crate::testutil::frame_at(&ctx, 5.0, Vec::new(), &mut draw);
+        assert!(texts_of(&open).iter().any(|t| t == first), "opened");
+
+        // A new search puts another message at the same place in the list.
+        let after = crate::testutil::frame_at(&ctx, 6.0, Vec::new(), pane_with(&new));
+        assert!(!texts_of(&after).iter().any(|t| t == other), "not opened");
     }
 
     #[test]

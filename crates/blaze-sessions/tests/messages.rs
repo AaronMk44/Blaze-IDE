@@ -172,3 +172,20 @@ fn a_cancelled_search_stops() {
     let m = search_file(&f, &needle, &AtomicBool::new(true)).unwrap();
     assert_eq!(m.total, 0);
 }
+
+#[test]
+fn a_prompt_typed_after_an_ide_note_is_found() {
+    let dir = TempDir::new("msg-ide");
+    let body = line(json!({
+        "type": "user", "isSidechain": false, "timestamp": TS, "cwd": CWD,
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "<ide_opened_file>The user opened src/a.rs</ide_opened_file>"},
+            {"type": "text", "text": "rename the login helper"}
+        ]}
+    }));
+    let m = search(&dir, &body, "login helper");
+    assert_eq!(m.total, 1);
+    assert_eq!(m.hits[0].text, "rename the login helper");
+    // The note itself is not searched.
+    assert_eq!(search(&dir, &body, "opened src").total, 0);
+}

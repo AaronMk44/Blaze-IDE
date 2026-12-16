@@ -466,12 +466,11 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 });
                 ui.add_space(2.0);
                 for row in group {
-                    let cost = app.usage.get(&row.id).and_then(crate::usage_text::short);
                     session_row(
                         ui,
                         row,
                         selected.as_deref() == Some(row.id.as_str()),
-                        cost.as_deref(),
+                        app.usage.get(&row.id),
                         actions,
                     );
                 }
@@ -484,18 +483,17 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 });
                 ui.add_space(2.0);
                 for row in &rows.in_messages {
-                    let cost = app.usage.get(&row.id).and_then(crate::usage_text::short);
                     session_row(
                         ui,
                         row,
                         selected.as_deref() == Some(row.id.as_str()),
-                        cost.as_deref(),
+                        app.usage.get(&row.id),
                         actions,
                     );
                 }
                 ui.add_space(10.0);
             }
-            let searching = app.message_search.searching;
+            let searching = app.message_search.busy(&app.search);
             if searching {
                 let line = progress_text(app.message_search.done, app.message_search.of);
                 ui.horizontal_wrapped(|ui| {
@@ -522,12 +520,13 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         });
 }
 
-/// One session in the list. `cost` ("$4.10") goes at the right end of the meta line.
+/// One session in the list. Its cost ("$4.10", from `usage`) goes at the right end of the
+/// meta line; hovering it shows the breakdown and what the price means.
 fn session_row(
     ui: &mut Ui,
     row: &Row,
     selected: bool,
-    cost: Option<&str>,
+    usage: Option<&blaze_sessions::Usage>,
     actions: &mut Vec<Action>,
 ) {
     let t = colors(ui);
@@ -601,17 +600,26 @@ fn session_row(
     };
     let meta = meta_text(row.branch.as_deref(), &when, row.matches);
     let mut meta_width = width;
-    if let Some(cost) = cost {
-        let galley = painter.layout_no_wrap(cost.to_owned(), ui_font(SMALL_SIZE), t.text_faint);
+    let mut cost_rect = None;
+    if let Some((u, cost)) = usage.and_then(|u| Some((u, crate::usage_text::short(u)?))) {
+        let galley = painter.layout_no_wrap(cost, ui_font(SMALL_SIZE), t.text_faint);
         let right = x + width;
         meta_width = (width - galley.size().x - 8.0).max(0.0);
-        painter.galley(pos2(right - galley.size().x, y + 1.0), galley, t.text_faint);
+        let at = pos2(right - galley.size().x, y + 1.0);
+        cost_rect = Some((u, Rect::from_min_size(at, galley.size())));
+        painter.galley(at, galley, t.text_faint);
     }
     painter.galley(
         pos2(x, y + 1.0),
         one_line(ui, &meta, ui_font(SMALL_SIZE), t.text_faint, meta_width),
         t.text_faint,
     );
+
+    if let Some((u, rect)) = cost_rect {
+        let id = ui.scope_id().with(("session_cost", &row.id));
+        ui.interact(rect, id, Sense::hover())
+            .on_hover_text(crate::usage_text::hover(u));
+    }
 
     if response.clicked() {
         actions.push(Action::SelectSession(row.id.clone()));
@@ -658,6 +666,9 @@ fn meta_text(branch: Option<&str>, when: &str, matches: usize) -> String {
 
 /// The line under the session groups while messages are being searched.
 fn progress_text(done: usize, of: usize) -> String {
+    if of == 0 {
+        return "Searching messages…".to_owned();
+    }
     format!("Searching messages… {done} of {of}")
 }
 
@@ -885,7 +896,61 @@ mod tests {
 
     /// An Earlier row with branch "main", drawn 276 wide. Returns the painted texts (text,
     /// ink bounds) and the row's right edge.
-    fn earlier_row_texts(cost: Option<&str>) -> (Vec<(String, egui::Rect)>, f32) {
+    /// Opus 5.5 at $4.10.
+    fn some_usage() -> blaze_sessions::Usage {
+        use blaze_sessions::prices::Tokens;
+        use blaze_sessions::usage::ModelTotals;
+        let totals = ModelTotals {
+            tokens: Tokens {
+                input: 1_000,
+                ..Tokens::default()
+            },
+            cost: 4.10,
+            priced: true,
+        };
+        blaze_sessions::Usage {
+            models: [("Opus 5.5".to_owned(), totals)].into(),
+        }
+    }
+
+    fn earlier_row() -> Row {
+        Row {
+            id: "a".into(),
+            title: "Fix retries".into(),
+            preview: None,
+            branch: Some("main".into()),
+            when: When::LastActive(std::time::SystemTime::now()),
+            running: false,
+            needs_you: false,
+            finished: false,
+            matches: 0,
+            snippet: None,
+        }
+    }
+
+    #[test]
+    fn the_row_cost_says_on_hover_what_the_price_means() {
+        let u = some_usage();
+        let row = earlier_row();
+        let (ctx, _) = crate::testutil::ready_ctx();
+        let mut draw = |ui: &mut Ui| {
+            ui.set_width(276.0);
+            session_row(ui, &row, false, Some(&u), &mut Vec::new());
+        };
+        let shown = crate::testutil::frame_at(&ctx, 1.0, Vec::new(), &mut draw);
+        let at = crate::testutil::text_center(&shown, "$4.10").expect("the cost");
+        crate::testutil::frame_at(&ctx, 2.0, vec![egui::Event::PointerMoved(at)], &mut draw);
+        crate::testutil::frame_at(&ctx, 4.0, Vec::new(), &mut draw);
+        let hovered = crate::testutil::frame_at(&ctx, 6.0, Vec::new(), &mut draw);
+        let tip = crate::testutil::flat_shapes(&hovered).into_iter().any(
+            |s| matches!(s, egui::Shape::Text(t) if t.galley.text().contains("at API prices")),
+        );
+        assert!(tip, "a tooltip explains the cost");
+    }
+
+    fn earlier_row_texts(
+        usage: Option<&blaze_sessions::Usage>,
+    ) -> (Vec<(String, egui::Rect)>, f32) {
         let row = Row {
             id: "a".into(),
             title: "Fix retries".into(),
@@ -902,7 +967,7 @@ mod tests {
         let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
             ui.set_width(276.0);
             right = ui.max_rect().right() - 8.0;
-            session_row(ui, &row, false, cost, &mut Vec::new());
+            session_row(ui, &row, false, usage, &mut Vec::new());
         });
         let texts = shapes
             .iter()
@@ -918,7 +983,8 @@ mod tests {
 
     #[test]
     fn the_cost_sits_right_aligned_on_the_meta_line() {
-        let (texts, right) = earlier_row_texts(Some("$4.10"));
+        let u = some_usage();
+        let (texts, right) = earlier_row_texts(Some(&u));
         let (_, cost) = texts.iter().find(|(t, _)| t == "$4.10").expect("the cost");
         let (_, meta) = texts
             .iter()
@@ -941,6 +1007,8 @@ mod tests {
     #[test]
     fn the_progress_line_shows_while_searching() {
         assert_eq!(progress_text(40, 120), "Searching messages… 40 of 120");
+        // Before the search starts (typing pause), no count.
+        assert_eq!(progress_text(0, 0), "Searching messages…");
     }
 
     #[test]

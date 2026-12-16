@@ -165,15 +165,7 @@ pub fn session_rows(
     };
     running.sort_by(newest_first);
     earlier.sort_by(newest_first);
-    in_messages.sort_by(|a, b| {
-        let at = |r: &Row| {
-            sessions
-                .iter()
-                .find(|s| s.id == r.id)
-                .map(|s| s.last_activity)
-        };
-        at(b).cmp(&at(a)).then_with(|| a.id.cmp(&b.id))
-    });
+    in_messages.sort_by(newest_first);
     Rows {
         running,
         earlier,
@@ -182,39 +174,43 @@ pub fn session_rows(
 }
 
 /// A message cut to one line for a list: newlines become spaces, and the text starts a
-/// little before the first match (with "…" where cut). `ranges` (byte ranges in `text`) come
-/// back moved to match.
+/// little before the first match (with "…" where cut). Only the text near the match is
+/// looked at, so a long message costs no more than a short one. `ranges` (byte ranges in
+/// `text`) come back moved to match.
 pub fn snippet(
     text: &str,
     ranges: &[Range<usize>],
     max_chars: usize,
 ) -> (String, Vec<Range<usize>>) {
+    let first = ranges.first().map_or(0, |r| r.start.min(text.len()));
+    let first = (0..=first)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    // SNIPPET_LEAD characters before the match, and one more than fits after it (so the cut
+    // end gets its "…").
+    let from = text[..first]
+        .char_indices()
+        .rev()
+        .nth(SNIPPET_LEAD - 1)
+        .map_or(0, |(i, _)| i);
+    let end = text[first..]
+        .char_indices()
+        .nth(max_chars + 1)
+        .map_or(text.len(), |(i, _)| first + i);
+    let lead = if from > 0 { "…" } else { "" };
     // Same length in bytes, so the ranges still fit.
-    let flat: String = text
+    let flat: String = text[from..end]
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect();
-    let first = ranges.first().map_or(0, |r| r.start.min(flat.len()));
-    let first = (0..=first)
-        .rev()
-        .find(|&i| flat.is_char_boundary(i))
-        .unwrap_or(0);
-    let before = flat[..first].chars().count();
-    if before <= SNIPPET_LEAD {
-        return excerpt(&flat, ranges, max_chars);
-    }
-    let from = flat
-        .char_indices()
-        .nth(before - SNIPPET_LEAD)
-        .map_or(0, |(i, _)| i);
-    let lead = "…";
-    let shifted: Vec<Range<usize>> = ranges
+    let shown = format!("{lead}{flat}");
+    let moved: Vec<Range<usize>> = ranges
         .iter()
-        .filter(|r| r.start >= from)
+        .filter(|r| r.start >= from && r.end <= end)
         .map(|r| r.start - from + lead.len()..r.end - from + lead.len())
         .collect();
-    let cut = format!("{lead}{}", &flat[from..]);
-    excerpt(&cut, &shifted, max_chars)
+    excerpt(&shown, &moved, max_chars)
 }
 
 impl When {
@@ -527,5 +523,41 @@ mod tests {
         assert!(!cut.contains('\n'), "{cut:?}");
         assert_eq!(&cut[ranges[0].clone()], "needle");
         assert!(cut[..ranges[0].start].chars().count() <= 20, "{cut:?}");
+    }
+
+    #[test]
+    fn many_long_message_matches_are_cheap_to_list() {
+        use blaze_sessions::messages::{MessageHit, Who};
+        // 1,500 sessions found only in their messages, each first match 20,000 characters
+        // long with the match in the middle. This runs every frame.
+        let s: Vec<SessionMeta> = (0..1_500)
+            .map(|i| meta(&format!("s{i:04}"), "Untitled", "x", i % 900))
+            .collect();
+        let text = format!("{}bug{}", "é".repeat(10_000), "a".repeat(10_000));
+        let at = text.find("bug").unwrap();
+        let f: HashMap<String, FileMatches> = s
+            .iter()
+            .map(|m| {
+                let hit = MessageHit {
+                    who: Who::Claude,
+                    at_ms: None,
+                    text: text.clone(),
+                    ranges: vec![at..at + 3],
+                };
+                let found = FileMatches {
+                    hits: vec![hit],
+                    total: 1,
+                };
+                (m.id.clone(), found)
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let rows = session_rows(&s, &[], "bug", None, &f);
+        let took = start.elapsed();
+        assert_eq!(rows.in_messages.len(), 1_500);
+        assert!(
+            took < std::time::Duration::from_millis(150),
+            "listing took {took:?}"
+        );
     }
 }

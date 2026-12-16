@@ -34,8 +34,9 @@ pub(crate) struct Record<'a> {
     pub summary: Option<String>,
 }
 
-/// The whole prompt a person typed (its text blocks, one per line), or `None` for
-/// everything else: meta records, command wrappers and injected context (start with `<`),
+/// The whole prompt a person typed (its text blocks, one per line, leaving out blocks that
+/// start with `<`, such as an IDE's note of the open file), or `None` for everything else:
+/// meta records, command wrappers and injected context (start with `<`),
 /// tool results, compaction summaries, messages from other agents, and subagent (sidechain)
 /// records.
 pub(crate) fn prompt_text(rec: &Record<'_>) -> Option<String> {
@@ -58,7 +59,7 @@ pub(crate) fn prompt_text(rec: &Record<'_>) -> Option<String> {
             if blocks.iter().any(|b| block_type(b) == Some("tool_result")) {
                 return None;
             }
-            texts(blocks)?
+            texts(blocks, |t| !t.trim_start().starts_with('<'))?
         }
         _ => return None,
     };
@@ -78,19 +79,20 @@ pub(crate) fn reply_text(rec: &Record<'_>) -> Option<String> {
     let message: serde_json::Value = serde_json::from_str(rec.message?.get()).ok()?;
     let text = match message.get("content")? {
         serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Array(blocks) => texts(blocks)?,
+        serde_json::Value::Array(blocks) => texts(blocks, |_| true)?,
         _ => return None,
     };
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// The `text` blocks, one per line. None when there are none.
-fn texts(blocks: &[serde_json::Value]) -> Option<String> {
+/// The `text` blocks that `keep` accepts, one per line. None when there are none.
+fn texts(blocks: &[serde_json::Value], keep: impl Fn(&str) -> bool) -> Option<String> {
     let parts: Vec<&str> = blocks
         .iter()
         .filter(|b| block_type(b) == Some("text"))
         .filter_map(|b| b.get("text")?.as_str())
+        .filter(|t| keep(t))
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
