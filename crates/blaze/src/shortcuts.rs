@@ -9,6 +9,8 @@ use egui::{Context, Key, KeyboardShortcut, Modifiers};
 pub enum Shortcut {
     NewSession,
     QuickOpen,
+    /// Ctrl+Shift+P: the command palette, even while a terminal has the keyboard.
+    Palette,
     ToggleFiles,
     CloseTab,
     /// Ctrl+1..9, counted from 0.
@@ -57,7 +59,6 @@ pub fn take(ctx: &Context, terminal_has_keys: bool) -> Vec<Shortcut> {
         let mut found = Vec::new();
         for (key, shortcut) in [
             (Key::N, Shortcut::NewSession),
-            (Key::P, Shortcut::QuickOpen),
             (Key::B, Shortcut::ToggleFiles),
             (Key::W, Shortcut::CloseTab),
             (Key::Backtick, Shortcut::ToggleShells),
@@ -65,6 +66,11 @@ pub fn take(ctx: &Context, terminal_has_keys: bool) -> Vec<Shortcut> {
             if take(ctrl_shift, key) || (!terminal_keeps_ctrl && take(ctrl, key)) {
                 found.push(shortcut);
             }
+        }
+        if take(ctrl_shift, Key::P) {
+            found.push(Shortcut::Palette);
+        } else if !terminal_keeps_ctrl && take(ctrl, Key::P) {
+            found.push(Shortcut::QuickOpen);
         }
         if take(ctrl_shift, Key::F) {
             found.push(Shortcut::Search);
@@ -96,6 +102,27 @@ pub fn take(ctx: &Context, terminal_has_keys: bool) -> Vec<Shortcut> {
         }
         found
     })
+}
+
+/// How the palette writes `shortcut`: the form that works even while a terminal has the
+/// keyboard (Ctrl+Shift+N, not Ctrl+N). On macOS (`mac`) Cmd never reaches the terminal, so
+/// the plain Cmd form is shown.
+pub fn label(shortcut: Shortcut, mac: bool) -> String {
+    use Shortcut::*;
+    let (ctrl, extra_shift) = if mac { ("Cmd", "") } else { ("Ctrl", "Shift+") };
+    match shortcut {
+        NewSession => format!("{ctrl}+{extra_shift}N"),
+        QuickOpen => format!("{ctrl}+P"),
+        Palette => format!("{ctrl}+Shift+P"),
+        ToggleFiles => format!("{ctrl}+{extra_shift}B"),
+        CloseTab => format!("{ctrl}+{extra_shift}W"),
+        Project(i) => format!("{ctrl}+{}", i + 1),
+        PrevRunning => format!("{ctrl}+Shift+["),
+        NextRunning => format!("{ctrl}+Shift+]"),
+        ToggleShells => format!("{ctrl}+{extra_shift}`"),
+        Search => format!("{ctrl}+Shift+F"),
+        Find => format!("{ctrl}+F"),
+    }
 }
 
 /// The next (or previous) index in a list of `len`, wrapping around. With no current
@@ -178,7 +205,8 @@ mod tests {
         ];
         let (taken, left) = press(&keys, false);
         use Shortcut::*;
-        assert_eq!(taken, [NewSession, QuickOpen, ToggleFiles, CloseTab]);
+        // P is read after the letter loop, next to F (its Shift form means the palette).
+        assert_eq!(taken, [NewSession, ToggleFiles, CloseTab, QuickOpen]);
         assert_eq!(left, 0);
     }
 
@@ -248,6 +276,42 @@ mod tests {
         assert_eq!(find_in(Shortcut::Find, true), Some(FindIn::Terminal));
         assert_eq!(find_in(Shortcut::Find, false), Some(FindIn::Tab));
         assert_eq!(find_in(Shortcut::NewSession, false), None);
+    }
+
+    #[test]
+    fn ctrl_shift_p_opens_the_palette_even_from_a_terminal() {
+        let (taken, left) = press(&[(CTRL_SHIFT, Key::P)], true);
+        assert_eq!(taken, [Shortcut::Palette]);
+        assert_eq!(left, 0);
+        let (taken, _) = press(&[(CTRL_SHIFT, Key::P)], false);
+        assert_eq!(taken, [Shortcut::Palette]);
+    }
+
+    #[test]
+    fn labels_show_the_keys_that_work_from_a_terminal() {
+        use Shortcut::*;
+        assert_eq!(label(NewSession, false), "Ctrl+Shift+N");
+        assert_eq!(label(QuickOpen, false), "Ctrl+P");
+        assert_eq!(label(Palette, false), "Ctrl+Shift+P");
+        assert_eq!(label(ToggleFiles, false), "Ctrl+Shift+B");
+        assert_eq!(label(CloseTab, false), "Ctrl+Shift+W");
+        assert_eq!(label(Project(1), false), "Ctrl+2");
+        assert_eq!(label(PrevRunning, false), "Ctrl+Shift+[");
+        assert_eq!(label(NextRunning, false), "Ctrl+Shift+]");
+        assert_eq!(label(ToggleShells, false), "Ctrl+Shift+`");
+        assert_eq!(label(Search, false), "Ctrl+Shift+F");
+        assert_eq!(label(Find, false), "Ctrl+F");
+    }
+
+    #[test]
+    fn mac_labels_use_cmd_without_the_extra_shift() {
+        use Shortcut::*;
+        assert_eq!(label(NewSession, true), "Cmd+N");
+        assert_eq!(label(Palette, true), "Cmd+Shift+P");
+        assert_eq!(label(Project(0), true), "Cmd+1");
+        assert_eq!(label(ToggleShells, true), "Cmd+`");
+        assert_eq!(label(Search, true), "Cmd+Shift+F");
+        assert_eq!(label(NextRunning, true), "Cmd+Shift+]");
     }
 
     #[test]

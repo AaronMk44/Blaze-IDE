@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use blaze_sessions::{HistoryFolder, SessionMeta, Usage};
 use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
-use crate::config::{self, Config, Mode, Project, Server};
+use crate::config::{self, Config, Mode, Project, Server, ThemeChoice};
 use crate::editor::{Editor, find_editor};
 use crate::external;
 use crate::files::find::FindBar;
@@ -159,6 +159,7 @@ impl AddProject {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     SelectProject(String),
     OpenAddProject,
@@ -246,6 +247,17 @@ pub enum Action {
     Git(GitAction),
     /// "Close Blaze?": close anyway, ending what runs.
     ConfirmExit,
+    /// Show or hide the right panel (files; snippets in SSH mode).
+    ToggleFiles,
+    /// Close the tab in front of the files panel, while the panel is shown.
+    CloseTab,
+    /// Open the find bar of the code tab in front.
+    FindInTab,
+    /// Open the find bar over the scrollback of the Claude session on screen.
+    FindInSession,
+    /// Show the next (true) or previous running session, across projects.
+    StepRunning(bool),
+    SetTheme(ThemeChoice),
 }
 
 pub struct App {
@@ -1068,11 +1080,29 @@ impl App {
             Action::DismissNotice => self.notice = None,
             Action::CycleTheme => {
                 let choice = self.cfg.ui.theme.next();
+                self.apply(ctx, Action::SetTheme(choice));
+            }
+            Action::SetTheme(choice) => {
                 self.cfg.ui.theme = choice;
                 ctx.set_theme(choice.preference());
                 ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(choice.title_bar()));
                 self.cfg_dirty = true;
             }
+            Action::ToggleFiles => {
+                self.cfg.ui.right_open = !self.cfg.ui.right_open;
+                self.cfg_dirty = true;
+            }
+            Action::CloseTab => {
+                // Not a tab you can't see.
+                if self.cfg.ui.right_open
+                    && let Some(pf) = self.active_files()
+                {
+                    pf.close_active_tab();
+                }
+            }
+            Action::FindInTab => self.find_in_tab(),
+            Action::FindInSession => self.find_in_session(),
+            Action::StepRunning(forward) => self.step_running(forward),
             Action::ToggleDir(dir) => {
                 if let Some(pf) = self.active_files()
                     && let Some(dir) = pf.tree.toggle(&dir)
@@ -1473,36 +1503,27 @@ impl App {
             // panel's toggle applies there.
             if self.cfg.ui.mode == Mode::Ssh {
                 if shortcut == Shortcut::ToggleFiles {
-                    self.cfg.ui.right_open = !self.cfg.ui.right_open;
-                    self.cfg_dirty = true;
+                    self.apply(ctx, Action::ToggleFiles);
                 }
                 continue;
             }
-            if shortcut != Shortcut::QuickOpen {
+            if !matches!(shortcut, Shortcut::QuickOpen | Shortcut::Palette) {
                 self.quick_open = None;
             }
             match shortcut {
                 Shortcut::NewSession => self.apply(ctx, Action::NewSession),
-                Shortcut::QuickOpen => self.toggle_quick_open(),
-                Shortcut::ToggleFiles => {
-                    self.cfg.ui.right_open = !self.cfg.ui.right_open;
-                    self.cfg_dirty = true;
-                }
-                Shortcut::CloseTab => {
-                    // Not a tab you can't see.
-                    if self.cfg.ui.right_open
-                        && let Some(pf) = self.active_files()
-                    {
-                        pf.close_active_tab();
-                    }
-                }
+                // The command list comes with the palette box (plan Task 3); until then
+                // Ctrl+Shift+P keeps today's job.
+                Shortcut::QuickOpen | Shortcut::Palette => self.toggle_quick_open(),
+                Shortcut::ToggleFiles => self.apply(ctx, Action::ToggleFiles),
+                Shortcut::CloseTab => self.apply(ctx, Action::CloseTab),
                 Shortcut::Project(i) => {
                     if let Some(id) = self.cfg.projects.get(i).map(|p| p.id.clone()) {
                         self.apply(ctx, Action::SelectProject(id));
                     }
                 }
-                Shortcut::PrevRunning => self.step_running(false),
-                Shortcut::NextRunning => self.step_running(true),
+                Shortcut::PrevRunning => self.apply(ctx, Action::StepRunning(false)),
+                Shortcut::NextRunning => self.apply(ctx, Action::StepRunning(true)),
                 Shortcut::ToggleShells => self.apply(ctx, Action::ToggleShells),
                 Shortcut::Search | Shortcut::Find => match shortcuts::find_in(shortcut, has_keys) {
                     Some(FindIn::Files) => self.find_in_files(),
@@ -1550,6 +1571,20 @@ impl App {
         if let Some(term) = term {
             ui::session_view::search_again(term, bar);
         }
+    }
+
+    /// Open the find bar over the scrollback of the Claude session on screen (Code mode).
+    fn find_in_session(&mut self) {
+        if self.cfg.ui.mode != Mode::Code {
+            return;
+        }
+        let Some(i) = self.shown_session().and_then(|id| self.live_index(id)) else {
+            return;
+        };
+        let term = &mut self.live[i].term;
+        let bar = self.term_find.entry(term.id()).or_default();
+        bar.open_now();
+        ui::session_view::search_again(term, bar);
     }
 
     /// Forget the find bars of terminals that are gone.
