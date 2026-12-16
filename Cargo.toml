@@ -54,6 +54,10 @@ resvg = { version = "0.50", default-features = false, features = ["text", "syste
 roxmltree = "0.21"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+# Dev servers tab: which programs listen on which ports, and what those programs are.
+listeners = "0.6"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
 [profile.dev.package."*"]
 # Dependencies (egui, the VT parser) are slow unoptimized; keep our own code fast to rebuild.
 opt-level = 2

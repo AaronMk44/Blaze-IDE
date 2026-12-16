@@ -11,6 +11,7 @@ mod launch;
 mod logo;
 mod memory;
 mod model;
+mod ports;
 mod preview;
 mod project_info;
 mod running;
