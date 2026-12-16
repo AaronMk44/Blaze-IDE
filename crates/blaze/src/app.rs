@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use blaze_sessions::{HistoryFolder, SessionMeta, Usage};
 use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
 
+use crate::commands::{FrontFile, RunningSession, Situation};
 use crate::config::{self, Config, Mode, Project, Server, ThemeChoice};
 use crate::editor::{Editor, find_editor};
 use crate::external;
@@ -487,6 +488,86 @@ impl App {
 
     pub fn total_needs_you(&self) -> usize {
         self.live.iter().filter(|l| l.needs_you()).count()
+    }
+
+    /// What the command palette needs to know about the screen.
+    pub fn situation(&mut self) -> Situation {
+        let project = self.active_project().map(|p| p.id.clone());
+        let session = self.shown_session().map(str::to_owned);
+        let session_terminal = session
+            .as_deref()
+            .is_some_and(|id| self.live_index(id).is_some());
+        // The same order as Ctrl+Shift+[ and ]: by project, newest started first.
+        let mut running = Vec::new();
+        for p in &self.cfg.projects {
+            let mut here: Vec<&Live> = self
+                .live
+                .iter()
+                .filter(|l| l.project == p.id && l.running())
+                .collect();
+            here.sort_by_key(|l| std::cmp::Reverse(l.started));
+            running.extend(here.into_iter().map(|l| RunningSession {
+                project: p.id.clone(),
+                project_name: p.name.clone(),
+                session: l.id().to_owned(),
+                title: self.session_title(&p.id, l.id()),
+                needs_you: l.needs_you(),
+            }));
+        }
+        let (mut front_tab, mut front_file, mut git) = (false, None, None);
+        if let Some(pf) = project.as_deref().and_then(|id| self.files.get_mut(id)) {
+            if self.cfg.ui.right_open
+                && let Some((_, tab)) = pf.dock.find_active_focused()
+            {
+                front_tab = true;
+                if let Tab::File(path) = tab {
+                    let relative = crate::files::listing::to_relative(&pf.tree.root, path)
+                        .unwrap_or_else(|| path.display().to_string());
+                    front_file = Some(FrontFile {
+                        path: path.clone(),
+                        relative,
+                    });
+                }
+            }
+            if matches!(pf.git.repo, RepoState::Ready { .. }) {
+                git = Some(pf.git.remote_ops().is_ok() && pf.git.idle());
+            }
+        }
+        let shown_server = self
+            .active_server()
+            .map(|s| s.id.clone())
+            .filter(|id| self.cfg.ui.mode == Mode::Ssh && self.ssh_running(id));
+        let snippets = match &shown_server {
+            Some(server) => self
+                .cfg
+                .snippets
+                .iter()
+                .filter(|n| n.server.as_ref().is_none_or(|s| s == server))
+                .map(|n| (n.id.clone(), n.name.clone()))
+                .collect(),
+            None => Vec::new(),
+        };
+        Situation {
+            mode: self.cfg.ui.mode,
+            mac: cfg!(target_os = "macos"),
+            projects: (self.cfg.projects.iter())
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect(),
+            claude_ready: self.shown_live_running().is_some(),
+            project,
+            session,
+            session_terminal,
+            running,
+            front_tab,
+            front_file,
+            editor: self.editor.as_ref().map(|e| e.name.clone()),
+            git,
+            theme: self.cfg.ui.theme,
+            servers: (self.cfg.servers.iter())
+                .map(|s| (s.id.clone(), s.name.clone(), self.ssh_running(&s.id)))
+                .collect(),
+            snippets,
+        }
     }
 
     /// The session whose terminal is on screen.
