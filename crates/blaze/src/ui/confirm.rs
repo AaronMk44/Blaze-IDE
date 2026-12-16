@@ -25,13 +25,7 @@ pub fn show(ctx: &egui::Context, confirm: &mut Confirm) -> Option<bool> {
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
-            ui.label(
-                RichText::new(&confirm.title)
-                    .font(strong_font(18.0))
-                    .color(t.text),
-            );
-            ui.add_space(10.0);
-            ui.add(Label::new(RichText::new(&confirm.text).color(t.text_muted)).wrap());
+            body(ui, confirm);
             ui.add_space(18.0);
             answer = buttons(ui, focus_cancel, &confirm.risky);
         });
@@ -39,6 +33,22 @@ pub fn show(ctx: &egui::Context, confirm: &mut Confirm) -> Option<bool> {
         answer = Some(false);
     }
     answer
+}
+
+/// The title, the text, then each warning in red after a "!".
+fn body(ui: &mut Ui, confirm: &Confirm) {
+    let t = colors(ui);
+    ui.label(
+        RichText::new(&confirm.title)
+            .font(strong_font(18.0))
+            .color(t.text),
+    );
+    ui.add_space(10.0);
+    ui.add(Label::new(RichText::new(&confirm.text).color(t.text_muted)).wrap());
+    for warning in &confirm.warnings {
+        ui.add_space(8.0);
+        ui.add(Label::new(RichText::new(format!("! {warning}")).color(t.error)).wrap());
+    }
 }
 
 /// Cancel has the keyboard, so Enter and Space cancel; only a click on the risky button goes
@@ -124,6 +134,30 @@ mod tests {
     }
 
     #[test]
+    fn warnings_show_red_after_a_bang() {
+        let confirm = Confirm {
+            title: "Remove the fix-login folder?".into(),
+            text: "Deletes the folder.".into(),
+            risky: "Remove and lose changes".into(),
+            ops: vec![],
+            focus_cancel: false,
+            warnings: vec!["2 uncommitted changes will be lost.".into()],
+        };
+        let red = colors_of(false).error;
+        let drawn = crate::testutil::shapes(egui::ThemePreference::Light, |ui| body(ui, &confirm));
+        assert!(
+            crate::testutil::text_center(&drawn, "! 2 uncommitted changes will be lost.").is_some()
+        );
+        assert!(crate::testutil::has_text_color(&drawn, red));
+        let calm = Confirm {
+            warnings: vec![],
+            ..confirm
+        };
+        let drawn = crate::testutil::shapes(egui::ThemePreference::Light, |ui| body(ui, &calm));
+        assert!(!crate::testutil::has_text_color(&drawn, red));
+    }
+
+    #[test]
     fn escape_cancels_the_dialog() {
         let ctx = egui::Context::default();
         let mut confirm = Confirm {
@@ -132,6 +166,7 @@ mod tests {
             risky: "Discard".into(),
             ops: vec![Op::Fetch],
             focus_cancel: true,
+            warnings: vec![],
         };
         let mut answers = Vec::new();
         for events in [vec![], vec![key(Key::Escape)]] {

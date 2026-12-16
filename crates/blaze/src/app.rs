@@ -227,8 +227,8 @@ pub enum Action {
     OpenWeb(String),
     /// Open the active project's Search tab with its box ready to type in.
     FindInFiles,
-    /// Ctrl is held over a terminal: get the project's file list if it is missing or old,
-    /// so paths to files can be links.
+    /// Ctrl is held over a terminal: get the file list of this files state (a `files_key`)
+    /// if it is missing or old, so paths to files can be links.
     WantFileIndex(String),
     CopyText(String),
     /// Show a file or folder in Explorer / Finder, selected.
@@ -392,6 +392,10 @@ pub struct App {
     pub branch_counts: HashMap<PathBuf, Counts>,
     /// The project and list (by stamp) whose branch folders were last counted.
     counts_sent: Option<(String, u64)>,
+    /// When the project screen last asked git to count, and whether that answer is still
+    /// to come.
+    counted_at: Option<Instant>,
+    counting: bool,
     /// The last stamp given to a session list.
     stamps: u64,
     files_worker: FilesWorker,
@@ -473,6 +477,8 @@ impl App {
             usage_sent: None,
             branch_counts: HashMap::new(),
             counts_sent: None,
+            counted_at: None,
+            counting: false,
             stamps: 0,
             files_worker: files_worker::spawn(ctx.clone()),
             git_worker: git_worker::spawn(ctx.clone()),
@@ -808,7 +814,7 @@ impl App {
 
     /// Ask git to count the open project's branch folders while its project screen shows,
     /// when that project or its list changed.
-    fn tick_branch_counts(&mut self) {
+    fn tick_branch_counts(&mut self, ctx: &egui::Context) {
         let Some(project) = self.active_project() else {
             return;
         };
@@ -819,14 +825,21 @@ impl App {
             return;
         };
         let key = (project.id.clone(), ps.stamp);
-        if ps.folders.is_empty() || self.counts_sent.as_ref() == Some(&key) {
-            return;
+        let changed = !ps.folders.is_empty() && self.counts_sent.as_ref() != Some(&key);
+        let since = self.counted_at.map(|at| at.elapsed());
+        match count_wait(changed, self.counting, since) {
+            None => {}
+            Some(wait) if !wait.is_zero() => ctx.request_repaint_after(wait),
+            Some(_) => {
+                let _ = self.branch_worker.tx.send(BranchCmd::Counts {
+                    project: project.path.clone(),
+                    folders: ps.folders.clone(),
+                });
+                self.counts_sent = Some(key);
+                self.counted_at = Some(Instant::now());
+                self.counting = true;
+            }
         }
-        let _ = self.branch_worker.tx.send(BranchCmd::Counts {
-            project: project.path.clone(),
-            folders: ps.folders.clone(),
-        });
-        self.counts_sent = Some(key);
     }
 
     /// The buttons of branch folder `folder` of project `project_id`, when it is one.
@@ -2313,6 +2326,7 @@ impl App {
                     }
                 }
                 BranchEvent::Counted { counts } => {
+                    self.counting = false;
                     let asked = self.pending_ask.take_if(|(_, folder, _)| {
                         counts.iter().any(|(path, _)| same_path(path, folder))
                     });
@@ -2373,11 +2387,13 @@ impl App {
                             // Its ended sessions have nowhere to resume.
                             self.live
                                 .retain(|l| l.running() || !same_path(&l.folder, &folder.path));
-                            self.counts_sent = None;
-                            self.track();
                         }
                         Err(e) => self.notice = Some(e),
                     }
+                    // List and count again either way: a failed Remove may still have
+                    // changed what git knows.
+                    self.counts_sent = None;
+                    self.track();
                 }
             }
         }
@@ -2423,29 +2439,40 @@ impl App {
                 let (Some(branch), Some(target)) = (f.branch.clone(), ps.branch.clone()) else {
                     return;
                 };
+                if counts.project_detached {
+                    self.notice = Some(
+                        "The project folder isn't on a branch, so there's nothing to merge into."
+                            .to_owned(),
+                    );
+                    return;
+                }
                 if counts.ahead == 0 {
                     self.notice = Some(format!("{branch} has nothing new to merge into {target}."));
                     return;
                 }
                 let claude = self.claude_in_folder(&project.path) > 0;
+                let (text, warnings) = merge_text(&branch, &target, &project.name, &counts, claude);
                 let confirm = Confirm {
                     title: format!("Merge {branch} into {target}?"),
-                    text: merge_text(&branch, &target, &project.name, &counts, claude),
+                    text,
                     risky: "Merge".to_owned(),
                     ops: Vec::new(),
                     focus_cancel: true,
+                    warnings,
                 };
                 (confirm, BranchAsk::Merge)
             }
             BranchAsk::Remove { .. } => {
                 let shown = project_info::display_path(&f.path, self.home.as_deref());
                 let sessions = self.sessions_in_folder(&project_id, &f.path);
+                let (text, warnings) = remove_text(&f, &shown, sessions, &counts);
                 let confirm = Confirm {
                     title: format!("Remove the {} folder?", folder_name(&f)),
-                    text: remove_text(&f, &shown, sessions, &counts),
+                    text,
                     risky: remove_button(&counts).to_owned(),
                     ops: Vec::new(),
                     focus_cancel: true,
+                    warnings,
                 };
                 let force = counts.uncommitted > 0 && !f.gone;
                 (confirm, BranchAsk::Remove { force })
@@ -2523,7 +2550,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drain_events();
         self.tick_usage();
-        self.tick_branch_counts();
+        self.tick_branch_counts(&ctx);
         self.drain_file_events();
         self.drain_git_events();
         self.drain_branch_events(&ctx);
@@ -2629,6 +2656,20 @@ impl eframe::App for App {
     }
 }
 
+/// Fewest seconds between two counts of the project screen's branch folders: a running
+/// session changes the session list often, and each count runs git in every folder.
+const COUNT_GAP: Duration = Duration::from_secs(2);
+
+/// When to count the branch folders again: None while nothing `changed` or the last count
+/// is still running (`counting`); else after what is left of [`COUNT_GAP`] since the last
+/// count (`since`).
+fn count_wait(changed: bool, counting: bool, since: Option<Duration>) -> Option<Duration> {
+    if !changed || counting {
+        return None;
+    }
+    Some(since.map_or(Duration::ZERO, |since| COUNT_GAP.saturating_sub(since)))
+}
+
 /// What the user calls a branch folder: its branch, or its folder's name when detached.
 fn folder_name(folder: &BranchFolder) -> String {
     match &folder.branch {
@@ -2706,6 +2747,19 @@ fn browser_command(url: &str) -> Option<std::process::Command> {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn branch_folders_are_counted_one_batch_at_a_time_and_not_too_often() {
+        let secs = Duration::from_secs_f32;
+        assert_eq!(count_wait(false, false, None), None);
+        assert_eq!(count_wait(true, true, None), None);
+        assert_eq!(count_wait(true, false, None), Some(Duration::ZERO));
+        assert_eq!(count_wait(true, false, Some(secs(0.5))), Some(secs(1.5)));
+        assert_eq!(
+            count_wait(true, false, Some(secs(3.0))),
+            Some(Duration::ZERO)
+        );
+    }
 
     #[test]
     fn files_state_is_kept_per_folder() {

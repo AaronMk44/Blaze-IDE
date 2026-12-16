@@ -3,7 +3,7 @@
 use egui::{Frame, Margin, Panel, RichText, Stroke, Ui, vec2};
 
 use crate::app::{Action, App};
-use crate::shells::{MIN_HEIGHT, panel_height, shell_takes_keys};
+use crate::shells::{MIN_HEIGHT, links_key, panel_height, shell_takes_keys};
 use crate::theme::*;
 use crate::ui::session_view::{show_terminal, terminal_frame_ui};
 use crate::ui::widgets::*;
@@ -23,6 +23,10 @@ pub fn show(app: &mut App, ui: &mut Ui, project_id: &str, actions: &mut Vec<Acti
         app.focus_terminal = false;
     }
     let saved = app.cfg.ui.shell_height;
+    let shown_key = app.shown_files_key();
+    let project_path = (app.cfg.project(project_id))
+        .map(|p| p.path.clone())
+        .unwrap_or_default();
     let App {
         shells,
         files,
@@ -33,7 +37,6 @@ pub fn show(app: &mut App, ui: &mut Ui, project_id: &str, actions: &mut Vec<Acti
     let Some(tabs) = shells.get_mut(project_id) else {
         return;
     };
-    let files = files.get(project_id);
     // The tallest it may be: whatever leaves Claude's terminal its room.
     let most = panel_height(f32::MAX, available);
     let shown = Panel::bottom("shells")
@@ -51,6 +54,8 @@ pub fn show(app: &mut App, ui: &mut Ui, project_id: &str, actions: &mut Vec<Acti
             let Some(tab) = tabs.active_mut() else {
                 return;
             };
+            let key = links_key(project_id, &project_path, &tab.folder, shown_key.as_deref());
+            let files = key.as_deref().and_then(|key| files.get(key));
             terminal_frame_ui(ui, |ui| {
                 if !tab.term.is_running() {
                     ended_bar(ui, index, actions);
@@ -63,7 +68,7 @@ pub fn show(app: &mut App, ui: &mut Ui, project_id: &str, actions: &mut Vec<Acti
                     focus,
                     font,
                     files,
-                    project_id,
+                    key.as_deref(),
                     actions,
                 );
             });

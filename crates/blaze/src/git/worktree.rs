@@ -228,7 +228,17 @@ pub fn add(project: &Path, branch: &str, env: &Env) -> Result<PathBuf, String> {
         .ok_or_else(|| "Blaze can't make a folder next to this project.".to_owned())?;
     run(
         project,
-        &["worktree", "add", "-b", branch, &git_path(&folder), "HEAD"],
+        // --no-track: the new branch follows nothing, whatever branch.autoSetupMerge says,
+        // so git writes nothing into the repo's config.
+        &[
+            "worktree",
+            "add",
+            "--no-track",
+            "-b",
+            branch,
+            &git_path(&folder),
+            "HEAD",
+        ],
         env,
     )?;
     copy_included(project, &folder, env);
@@ -304,6 +314,8 @@ pub struct Counts {
     pub uncommitted: usize,
     /// Every commit of the branch is in the project folder's branch.
     pub merged: bool,
+    /// The project folder is on no branch (detached), so nothing can merge into it.
+    pub project_detached: bool,
 }
 
 pub fn counts(project: &Path, folder: &BranchFolder, env: &Env) -> Counts {
@@ -327,10 +339,21 @@ pub fn counts(project: &Path, folder: &BranchFolder, env: &Env) -> Counts {
         ahead,
         uncommitted,
         merged: is_merged(project, branch, env),
+        project_detached: !on_branch(project, env),
     }
 }
 
+/// The project folder is on a branch (not a detached HEAD).
+fn on_branch(project: &Path, env: &Env) -> bool {
+    run(project, &["symbolic-ref", "-q", "HEAD"], env).is_ok()
+}
+
+/// Every commit of `branch` is in the project folder's branch. Never true while the
+/// project folder is detached: its commit isn't on a branch, so it keeps nothing safe.
 fn is_merged(project: &Path, branch: &str, env: &Env) -> bool {
+    if !on_branch(project, env) {
+        return false;
+    }
     let branch = format!("refs/heads/{branch}");
     run(
         project,
@@ -343,7 +366,13 @@ fn is_merged(project: &Path, branch: &str, env: &Env) -> bool {
 fn uncommitted(folder: &Path, env: &Env) -> usize {
     run(
         folder,
-        &["--no-optional-locks", "status", "--porcelain"],
+        // New files count whatever status.showUntrackedFiles says: Remove would lose them.
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+        ],
         env,
     )
     .map(|out| out.lines().filter(|l| !l.is_empty()).count())
@@ -353,6 +382,11 @@ fn uncommitted(folder: &Path, env: &Env) -> usize {
 /// `git merge --no-edit <branch>` in the project folder. Err holds git's message (a conflict
 /// says "CONFLICT").
 pub fn merge(project: &Path, branch: &str, env: &Env) -> Result<(), String> {
+    if !on_branch(project, env) {
+        return Err(
+            "The project folder isn't on a branch, so there's nothing to merge into.".to_owned(),
+        );
+    }
     run(project, &["merge", "--no-edit", branch], env).map(|_| ())
 }
 
@@ -378,24 +412,7 @@ pub fn remove(
     if folder.gone {
         run(project, &["worktree", "prune"], env)?;
     } else {
-        let path = git_path(&folder.path);
-        let mut args = vec!["worktree", "remove"];
-        if force {
-            args.push("--force");
-        }
-        args.push(&path);
-        let mut tries = 0;
-        loop {
-            match run(project, &args, env) {
-                Ok(_) => break,
-                // Windows: a handle on the folder (a file watcher closing) can hold it a moment.
-                Err(e) if cfg!(windows) && tries < 3 && held(&e) && folder.path.exists() => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        remove_folder(project, folder, force, env)?;
     }
     let Some(branch) = &folder.branch else {
         return Ok(Removed::NoBranch);
@@ -407,6 +424,49 @@ pub fn remove(
         Ok(_) => Ok(Removed::WithBranch),
         Err(e) => Ok(Removed::BranchKept(Some(e))),
     }
+}
+
+/// `git worktree remove` the folder. On Windows a program (a file watcher closing, a shell)
+/// can hold it open a moment: then git may fail to delete it yet drop its record of it,
+/// after its own check that nothing would be lost. Blaze then finishes deleting it.
+fn remove_folder(
+    project: &Path,
+    folder: &BranchFolder,
+    force: bool,
+    env: &Env,
+) -> Result<(), String> {
+    let path = git_path(&folder.path);
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&path);
+    let mut last = match run(project, &args, env) {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+    if !(cfg!(windows) && held(&last)) {
+        return Err(last);
+    }
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let listed = (branch_folders(project).iter()).any(|f| same_path(&f.path, &folder.path));
+        let result = if listed {
+            run(project, &args, env).map(|_| ())
+        } else {
+            match fs::remove_dir_all(&folder.path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            }
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(format!(
+        "A program still has {path} open, so it wasn't deleted. Close it, then delete the folder yourself. ({last})"
+    ))
 }
 
 /// git failed because something else had the folder open.
@@ -698,7 +758,8 @@ mod tests {
             Counts {
                 ahead: 0,
                 uncommitted: 0,
-                merged: true
+                merged: true,
+                project_detached: false,
             }
         );
         for i in 0..3 {
@@ -711,7 +772,8 @@ mod tests {
             Counts {
                 ahead: 3,
                 uncommitted: 2,
-                merged: false
+                merged: false,
+                project_detached: false,
             }
         );
     }
@@ -818,5 +880,76 @@ mod tests {
             Ok(Removed::WithBranch)
         );
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_detached_project_folder_never_merges_or_deletes_the_branch() {
+        let sc = git_scratch!("wt-detached");
+        let repo = shop(&sc, "shop-app");
+        let folder = add(&repo, "fix-login", &sc.env).unwrap();
+        sc.commit_file(&folder, "b.txt", "b\n", "Fix login");
+        // The project folder sits on the branch's commit, but on no branch.
+        sc.git(
+            &repo,
+            &["checkout", "-q", "--detach", "refs/heads/fix-login"],
+        );
+        let c = counts(&repo, &only(&repo), &sc.env);
+        assert!(c.project_detached && !c.merged, "{c:?}");
+        let refused = merge(&repo, "fix-login", &sc.env).unwrap_err();
+        assert_eq!(
+            refused,
+            "The project folder isn't on a branch, so there's nothing to merge into."
+        );
+        assert_eq!(
+            remove(&repo, &only(&repo), false, &sc.env),
+            Ok(Removed::BranchKept(None))
+        );
+        sc.git(
+            &repo,
+            &["show-ref", "--verify", "--quiet", "refs/heads/fix-login"],
+        );
+    }
+
+    #[test]
+    fn new_files_count_whatever_the_status_setting() {
+        let sc = git_scratch!("wt-untracked");
+        let repo = shop(&sc, "shop-app");
+        let folder = add(&repo, "fix-login", &sc.env).unwrap();
+        // The owner's own setting, here in the scratch repo: status hides new files.
+        sc.git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        fs::write(folder.join("new.txt"), "new\n").unwrap();
+        assert_eq!(counts(&repo, &only(&repo), &sc.env).uncommitted, 1);
+    }
+
+    #[test]
+    fn a_new_branch_follows_nothing() {
+        let sc = git_scratch!("wt-notrack");
+        let repo = shop(&sc, "shop-app");
+        sc.git(&repo, &["config", "branch.autoSetupMerge", "always"]);
+        add(&repo, "fix-login", &sc.env).unwrap();
+        let config = fs::read_to_string(repo.join(".git").join("config")).unwrap();
+        assert!(!config.contains("fix-login"), "{config}");
+    }
+
+    /// Windows: git can drop its record of the folder, then fail to delete the folder
+    /// because a program still has it open. Remove finishes once the program lets go.
+    #[cfg(windows)]
+    #[test]
+    fn remove_finishes_once_a_held_folder_is_let_go() {
+        let sc = git_scratch!("wt-held");
+        let repo = shop(&sc, "shop-app");
+        let folder = add(&repo, "fix-login", &sc.env).unwrap();
+        // A program whose current folder is the branch folder, for about a second.
+        let mut holder = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "2", "127.0.0.1"])
+            .current_dir(&folder)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let removed = remove(&repo, &only(&repo), false, &sc.env);
+        let _ = holder.wait();
+        assert_eq!(removed, Ok(Removed::WithBranch));
+        assert!(!folder.exists());
+        assert!(branch_folders(&repo).is_empty());
     }
 }

@@ -99,6 +99,19 @@ impl<T> Tabs<T> {
     }
 }
 
+/// The files state whose paths a terminal in `folder` may turn into links: the one on
+/// screen (`shown`, a files key), and only when the terminal runs in that folder. Links then
+/// always open the right folder's copy of a file, in the panel that shows it.
+pub fn links_key(
+    project_id: &str,
+    project: &Path,
+    folder: &Path,
+    shown: Option<&str>,
+) -> Option<String> {
+    let key = crate::app::files_key(project_id, project, folder);
+    (shown == Some(key.as_str())).then_some(key)
+}
+
 /// Whether the shown shell should get the keyboard now: it was `asked` for, or it `had_keys`
 /// last and the keys are being given back (a dialog or menu closed, nothing has focus).
 pub fn shell_takes_keys(asked: bool, had_keys: bool, give_back: bool) -> bool {
@@ -114,6 +127,26 @@ pub fn panel_height(saved: f32, available: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_links_files_only_of_the_folder_on_screen() {
+        let project = Path::new("/w/shop-app");
+        let branch = Path::new("/w/shop-app.worktrees/fix-login");
+        let branch_key = crate::app::files_key("p1", project, branch);
+        // The project folder is on screen.
+        assert_eq!(
+            links_key("p1", project, project, Some("p1")),
+            Some("p1".into())
+        );
+        assert_eq!(links_key("p1", project, branch, Some("p1")), None);
+        // The branch folder is on screen.
+        assert_eq!(
+            links_key("p1", project, branch, Some(&branch_key)),
+            Some(branch_key.clone())
+        );
+        assert_eq!(links_key("p1", project, project, Some(&branch_key)), None);
+        assert_eq!(links_key("p1", project, project, None), None);
+    }
 
     #[test]
     fn tabs_count_the_ones_running_in_a_folder() {

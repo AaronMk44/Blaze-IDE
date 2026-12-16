@@ -77,6 +77,8 @@ pub struct Confirm {
     pub risky: String,
     pub ops: Vec<Op>,
     pub focus_cancel: bool,
+    /// Lines shown red after the text, each after a "!".
+    pub warnings: Vec<String>,
 }
 
 /// The diff in the Diff tab.
@@ -606,6 +608,7 @@ impl GitPanel {
             risky: risky.into(),
             ops: vec![op],
             focus_cancel: true,
+            warnings: Vec::new(),
         });
     }
 

@@ -30,7 +30,9 @@ pub fn folder_line(
         n => format!("{n} sessions"),
     }];
     if let Some(c) = counts {
-        let target = target.unwrap_or("the project folder");
+        let target = target
+            .filter(|_| !c.project_detached)
+            .unwrap_or("the project folder");
         match c.ahead {
             0 => {}
             1 => parts.push(format!("1 commit not in {target}")),
@@ -65,43 +67,45 @@ pub struct BranchConfirm {
     pub confirm: Confirm,
 }
 
-/// The Merge question's text, one paragraph per point.
+/// The Merge question's text, and its warnings (shown red).
 pub fn merge_text(
     branch: &str,
     target: &str,
     project_name: &str,
     counts: &Counts,
     claude_in_project: bool,
-) -> String {
-    let mut lines = vec![match counts.ahead {
+) -> (String, Vec<String>) {
+    let text = match counts.ahead {
         1 => format!("Its 1 commit goes into {target} in {project_name} (git merge {branch})."),
         n => format!("Its {n} commits go into {target} in {project_name} (git merge {branch})."),
-    }];
+    };
+    let mut warnings = Vec::new();
     match counts.uncommitted {
         0 => {}
-        1 => lines.push(format!(
+        1 => warnings.push(format!(
             "1 uncommitted change in {branch} won't be included. Commit it first to include it."
         )),
-        n => lines.push(format!(
+        n => warnings.push(format!(
             "{n} uncommitted changes in {branch} won't be included. Commit them first to include them."
         )),
     }
     if claude_in_project {
-        lines.push(format!(
+        warnings.push(format!(
             "Claude is working in {project_name}'s own folder; the merge changes files under it."
         ));
     }
-    lines.join("\n\n")
+    (text, warnings)
 }
 
-/// The Remove question's text. `shown_path` is the folder as the user reads it ("~\...").
+/// The Remove question's text, one paragraph per point, and its warnings (shown red).
+/// `shown_path` is the folder as the user reads it ("~\...").
 pub fn remove_text(
     folder: &BranchFolder,
     shown_path: &str,
     sessions: usize,
     counts: &Counts,
-) -> String {
-    let mut lines = Vec::new();
+) -> (String, Vec<String>) {
+    let (mut lines, mut warnings) = (Vec::new(), Vec::new());
     if folder.gone {
         lines.push("The folder is already gone. Blaze tidies git's record of it.".to_owned());
     } else {
@@ -128,12 +132,12 @@ pub fn remove_text(
     if !folder.gone {
         match counts.uncommitted {
             0 => {}
-            1 => lines.push("1 uncommitted change will be lost.".to_owned()),
-            n => lines.push(format!("{n} uncommitted changes will be lost.")),
+            1 => warnings.push("1 uncommitted change will be lost.".to_owned()),
+            n => warnings.push(format!("{n} uncommitted changes will be lost.")),
         }
         lines.push("Ignored files in the folder (like .env) are deleted too.".to_owned());
     }
-    lines.join("\n\n")
+    (lines.join("\n\n"), warnings)
 }
 
 /// The Remove question's button: it says so when uncommitted changes go too.
@@ -161,8 +165,10 @@ pub fn merge_offer(folder: &BranchFolder, counts: Option<&Counts>, target: Optio
         return Offer::Hidden;
     }
     match target {
-        Some(target) => Offer::Enabled(format!("Merge into {target}…")),
-        None => Offer::Disabled("Merge…".to_owned(), "The project folder isn't on a branch."),
+        Some(target) if !counts.is_some_and(|c| c.project_detached) => {
+            Offer::Enabled(format!("Merge into {target}…"))
+        }
+        _ => Offer::Disabled("Merge…".to_owned(), "The project folder isn't on a branch."),
     }
 }
 
@@ -476,26 +482,28 @@ mod tests {
             ahead: 3,
             uncommitted: 2,
             merged: false,
+            project_detached: false,
         };
-        let t = merge_text("fix-login", "main", "shop-app", &c, true);
-        assert!(
-            t.starts_with("Its 3 commits go into main in shop-app (git merge fix-login)."),
-            "{t}"
+        let (t, warnings) = merge_text("fix-login", "main", "shop-app", &c, true);
+        assert_eq!(
+            t,
+            "Its 3 commits go into main in shop-app (git merge fix-login)."
         );
-        assert!(t.contains(
-            "2 uncommitted changes in fix-login won't be included. Commit them first to include them."
-        ));
-        assert!(t.contains(
-            "Claude is working in shop-app's own folder; the merge changes files under it."
-        ));
+        // The warnings show red, each after a "!".
+        assert_eq!(
+            warnings,
+            [
+                "2 uncommitted changes in fix-login won't be included. Commit them first to include them.",
+                "Claude is working in shop-app's own folder; the merge changes files under it.",
+            ]
+        );
         let one = Counts {
             ahead: 1,
             ..Default::default()
         };
-        let t = merge_text("fix-login", "main", "shop-app", &one, false);
+        let (t, warnings) = merge_text("fix-login", "main", "shop-app", &one, false);
         assert!(t.starts_with("Its 1 commit goes into main in shop-app (git merge fix-login)."));
-        assert!(!t.contains("Claude"));
-        assert!(!t.contains("uncommitted"));
+        assert!(warnings.is_empty());
     }
 
     #[test]
@@ -505,7 +513,8 @@ mod tests {
             merged: true,
             ..Default::default()
         };
-        let t = remove_text(&fix_login(false), path, 2, &merged);
+        let (t, warnings) = remove_text(&fix_login(false), path, 2, &merged);
+        assert!(warnings.is_empty());
         assert!(t.starts_with(&format!(
             "Deletes {path}. Its 2 sessions leave Blaze's list (their history stays in Claude's files)."
         )), "{t}");
@@ -518,14 +527,16 @@ mod tests {
             ahead: 3,
             uncommitted: 2,
             merged: false,
+            project_detached: false,
         };
-        let t = remove_text(&fix_login(false), path, 0, &work);
+        let (t, warnings) = remove_text(&fix_login(false), path, 0, &work);
         assert!(t.starts_with(&format!("Deletes {path}.\n")), "{t}");
         assert!(t.contains("The branch fix-login keeps its 3 commits. Only the folder goes."));
-        assert!(t.contains("2 uncommitted changes will be lost."));
+        assert!(!t.contains("will be lost"));
+        assert_eq!(warnings, ["2 uncommitted changes will be lost."]);
         assert_eq!(remove_button(&work), "Remove and lose changes");
 
-        let t = remove_text(&fix_login(true), path, 0, &merged);
+        let (t, _) = remove_text(&fix_login(true), path, 0, &merged);
         assert!(t.starts_with("The folder is already gone. Blaze tidies git's record of it."));
         assert!(t.contains("is merged, so it is deleted too."));
         assert!(!t.contains("Ignored files"));
@@ -534,7 +545,29 @@ mod tests {
             branch: None,
             ..fix_login(false)
         };
-        assert!(!remove_text(&detached, path, 0, &merged).contains("branch"));
+        assert!(
+            !remove_text(&detached, path, 0, &merged)
+                .0
+                .contains("branch")
+        );
+    }
+
+    /// A detached project folder: git_branch gives its short commit, never None.
+    #[test]
+    fn nothing_merges_into_a_detached_project_folder() {
+        let detached = Counts {
+            ahead: 3,
+            project_detached: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_offer(&fix_login(false), Some(&detached), Some("a1b2c3d")),
+            Offer::Disabled("Merge…".into(), "The project folder isn't on a branch.")
+        );
+        assert_eq!(
+            folder_line(1, Some(&detached), Some("a1b2c3d"), false),
+            "1 session · 3 commits not in the project folder"
+        );
     }
 
     #[test]
@@ -543,6 +576,7 @@ mod tests {
             ahead: 3,
             uncommitted: 2,
             merged: false,
+            project_detached: false,
         };
         assert_eq!(
             folder_line(2, Some(&c), Some("main"), false),

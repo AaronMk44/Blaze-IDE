@@ -221,7 +221,8 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
             }
             let files = files_key.as_deref().and_then(|key| app.files.get(key));
             let bar = app.term_find.entry(term.id()).or_default();
-            show_terminal(ui, term, bar, grab, &app.font, files, &project.id, actions);
+            let key = files_key.as_deref();
+            show_terminal(ui, term, bar, grab, &app.font, files, key, actions);
         });
     });
 }
@@ -236,7 +237,7 @@ pub(crate) fn show_terminal(
     grab: bool,
     font: &TermFont,
     files: Option<&ProjectFiles>,
-    project_id: &str,
+    files_key: Option<&str>,
     actions: &mut Vec<Action>,
 ) -> Response {
     let now = ui.input(|i| i.time);
@@ -300,8 +301,11 @@ pub(crate) fn show_terminal(
         None => {}
     }
     // Holding Ctrl over the terminal: make sure the file list is there and fresh.
-    if ui.input(|i| i.modifiers.command) && response.contains_pointer() {
-        actions.push(Action::WantFileIndex(project_id.to_owned()));
+    if let Some(key) = files_key
+        && ui.input(|i| i.modifiers.command)
+        && response.contains_pointer()
+    {
+        actions.push(Action::WantFileIndex(key.to_owned()));
     }
     response
 }
@@ -870,10 +874,46 @@ mod tests {
         let mut left = true;
         crate::testutil::frame_at(ctx, time, events, |ui| {
             let grab = ui.memory(|m| m.focused().is_none());
-            show_terminal(ui, term, bar, grab, &font, None, "p", &mut actions);
+            show_terminal(ui, term, bar, grab, &font, None, None, &mut actions);
             left = ui.input(|i| i.key_pressed(key));
         });
         left
+    }
+
+    #[test]
+    fn ctrl_over_a_terminal_asks_for_its_own_folders_file_list() {
+        let (ctx, font) = crate::testutil::ready_ctx();
+        let mut term = ended_terminal(&ctx);
+        let mut bar = FindBar::default();
+        let key = "p1|/w/shop-app.worktrees/fix-login";
+        let mut actions = Vec::new();
+        let ctrl = egui::Event::ModifiersChanged(egui::Modifiers::COMMAND);
+        let moved = egui::Event::PointerMoved(egui::pos2(400.0, 400.0));
+        for (time, events) in [(1.0, vec![ctrl, moved]), (1.1, vec![])] {
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..crate::testutil::tab_input()
+            };
+            ctx.run_ui(input, |ui| {
+                show_terminal(
+                    ui,
+                    &mut term,
+                    &mut bar,
+                    false,
+                    &font,
+                    None,
+                    Some(key),
+                    &mut actions,
+                );
+            })
+            .textures_delta
+            .clear();
+        }
+        assert!(
+            actions.contains(&Action::WantFileIndex(key.into())),
+            "{actions:?}"
+        );
     }
 
     #[test]
