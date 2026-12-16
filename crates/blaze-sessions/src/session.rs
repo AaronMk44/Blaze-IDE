@@ -8,9 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use serde::Deserialize;
-use serde_json::value::RawValue;
-
+use crate::record::{Record, prompt_text};
 use crate::time::parse_timestamp_ms;
 
 /// First read from the start of the file.
@@ -143,37 +141,6 @@ pub fn read_session(path: &Path) -> io::Result<Option<SessionMeta>> {
     }))
 }
 
-/// The fields we read from each line. Everything else is ignored, and a line that doesn't
-/// fit (bad JSON, wrong field types) is skipped.
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Record<'a> {
-    #[serde(rename = "type")]
-    kind: Option<&'a str>,
-    cwd: Option<String>,
-    #[serde(rename = "gitBranch")]
-    git_branch: Option<String>,
-    timestamp: Option<&'a str>,
-    #[serde(rename = "isMeta")]
-    is_meta: Option<bool>,
-    #[serde(rename = "isSidechain")]
-    is_sidechain: Option<bool>,
-    #[serde(rename = "isCompactSummary")]
-    is_compact_summary: Option<bool>,
-    #[serde(rename = "isVisibleInTranscriptOnly")]
-    transcript_only: Option<bool>,
-    #[serde(rename = "turnOrigin")]
-    turn_origin: Option<&'a str>,
-    /// Kept raw: only parsed for user records that might be the first prompt.
-    #[serde(borrow)]
-    message: Option<&'a RawValue>,
-    #[serde(rename = "aiTitle")]
-    ai_title: Option<String>,
-    #[serde(rename = "customTitle")]
-    custom_title: Option<String>,
-    summary: Option<String>,
-}
-
 #[derive(Default)]
 struct Collected {
     cwd: Option<String>,
@@ -222,47 +189,11 @@ fn keep_latest(slot: &mut Option<String>, value: Option<String>) {
     }
 }
 
-/// The first line of a prompt a person typed, or `None` for everything else: meta records,
-/// command wrappers and injected context (start with `<`), tool results, compaction
-/// summaries, messages from other agents, and subagent (sidechain) records.
+/// The first line of a prompt a person typed (see [`prompt_text`]), cut to 200 characters.
 fn typed_prompt(rec: &Record<'_>) -> Option<String> {
-    let flagged = [
-        rec.is_meta,
-        rec.is_sidechain,
-        rec.is_compact_summary,
-        rec.transcript_only,
-    ];
-    if flagged.contains(&Some(true)) {
-        return None;
-    }
-    if rec.turn_origin.is_some_and(|o| o != "human") {
-        return None;
-    }
-    let message: serde_json::Value = serde_json::from_str(rec.message?.get()).ok()?;
-    let text = match message.get("content")? {
-        serde_json::Value::String(s) => s.as_str(),
-        serde_json::Value::Array(blocks) => {
-            if blocks.iter().any(|b| block_type(b) == Some("tool_result")) {
-                return None;
-            }
-            blocks
-                .iter()
-                .find(|b| block_type(b) == Some("text"))?
-                .get("text")?
-                .as_str()?
-        }
-        _ => return None,
-    };
-    let text = text.trim_start();
-    if text.is_empty() || text.starts_with('<') {
-        return None;
-    }
+    let text = prompt_text(rec)?;
     let first_line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
     Some(cut(first_line, PREVIEW_MAX))
-}
-
-fn block_type(block: &serde_json::Value) -> Option<&str> {
-    block.get("type").and_then(|t| t.as_str())
 }
 
 /// At most `max` characters; longer text ends with "…".

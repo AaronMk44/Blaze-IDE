@@ -11,8 +11,10 @@
 //! ```
 
 mod index;
+pub mod messages;
 pub mod paths;
 pub mod prices;
+mod record;
 mod session;
 pub mod time;
 pub mod usage;
