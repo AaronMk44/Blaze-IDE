@@ -26,6 +26,8 @@ pub enum Tab {
     Git,
     /// The diff of the file last clicked in the Git tab.
     Diff,
+    /// The Dev servers tab: every program listening on a port.
+    Ports,
 }
 
 /// Of the Diff tab's first split, the part the tabs above it keep.
@@ -132,6 +134,18 @@ impl ProjectFiles {
         self.dock.find_tab(&Tab::Git).is_some()
     }
 
+    /// Open the Dev servers tab in the focused part, or bring it to the front.
+    pub fn show_ports(&mut self) {
+        if !self.has_ports_tab() {
+            self.dock.push_to_focused_leaf(Tab::Ports);
+        }
+        self.bring_to_front(&Tab::Ports);
+    }
+
+    pub fn has_ports_tab(&self) -> bool {
+        self.dock.find_tab(&Tab::Ports).is_some()
+    }
+
     /// Show the Diff tab. The first time, the tab area splits: what was there stays on top
     /// and the Diff tab opens below. After that it is brought to the front where it is,
     /// without moving the focus, so new file tabs keep opening on top.
@@ -218,8 +232,12 @@ impl ProjectFiles {
         let active = self
             .active_file()
             .and_then(|path| to_relative(&self.tree.root, &path));
-        let git = self.has_git_tab();
-        OpenTabs { files, active, git }
+        OpenTabs {
+            files,
+            active,
+            git: self.has_git_tab(),
+            ports: self.has_ports_tab(),
+        }
     }
 
     /// Open the saved tabs again. Returns the files to read.
@@ -234,6 +252,9 @@ impl ProjectFiles {
         }
         if saved.git {
             self.show_git();
+        }
+        if saved.ports {
+            self.show_ports();
         }
         if let Some(active) = &saved.active {
             self.open_file(from_relative(&root, active));
@@ -431,6 +452,7 @@ mod tests {
                 files: vec!["a.rs".into(), "src/lib.rs".into()],
                 active: Some("a.rs".into()),
                 git: false,
+                ports: false,
             }
         );
         assert_eq!(
@@ -445,6 +467,7 @@ mod tests {
             files: vec!["a.rs".into(), "src/lib.rs".into()],
             active: Some("a.rs".into()),
             git: false,
+            ports: false,
         };
         let mut p = ProjectFiles::new("/p".into());
         let lib = Path::new("/p").join("src").join("lib.rs");
@@ -675,5 +698,23 @@ mod tests {
         pf.show_git();
         assert!(pf.close_active_tab());
         assert!(!pf.has_git_tab());
+    }
+    #[test]
+    fn the_ports_tab_opens_once_and_is_remembered() {
+        let mut pf = ProjectFiles::new("/p".into());
+        pf.show_ports();
+        pf.show_ports();
+        let count = pf
+            .dock
+            .iter_all_tabs()
+            .filter(|(_, t)| **t == Tab::Ports)
+            .count();
+        assert_eq!(count, 1);
+        let saved = pf.saved_tabs();
+        assert!(saved.ports && !saved.is_empty());
+        let mut again = ProjectFiles::new("/p".into());
+        again.restore_tabs(&saved);
+        assert!(again.has_ports_tab());
+        assert!(!ProjectFiles::new("/q".into()).has_ports_tab());
     }
 }

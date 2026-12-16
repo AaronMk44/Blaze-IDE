@@ -151,7 +151,7 @@ pub fn short_command(name: &str, cmd: &[String]) -> String {
     let args = cmd
         .iter()
         .skip(1)
-        .filter(|arg| !arg.starts_with('-') && !arg.is_empty());
+        .filter(|arg| !arg.is_empty() && !arg.starts_with('-') && !is_windows_switch(arg));
     for arg in args.take(2) {
         let last = arg.rsplit(['/', '\\']).find(|part| !part.is_empty());
         text.push(' ');
@@ -162,6 +162,11 @@ pub fn short_command(name: &str, cmd: &[String]) -> String {
         text.push('…');
     }
     text
+}
+
+/// `/prefetch:14`: on Windows a lone `/word` is a switch, not a path.
+fn is_windows_switch(arg: &str) -> bool {
+    cfg!(windows) && arg.starts_with('/') && !arg[1..].contains(['/', '\\'])
 }
 
 /// How long something has run, in one unit: "<1 min", "12 min", "2 h", "3 days".
@@ -309,6 +314,20 @@ mod tests {
         );
         assert_eq!(s("postgres", &[]), "postgres");
         assert_eq!(s("java", &["java", &"x".repeat(60)]).chars().count(), 40);
+    }
+
+    /// `Code.exe --type=utility /prefetch:14`: Windows programs also take `/switches`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_switches_are_left_out_like_flags() {
+        let cmd = [
+            "Code.exe",
+            "--type=utility",
+            "/prefetch:14",
+            r"C:\app\server.js",
+        ];
+        let cmd: Vec<String> = cmd.iter().map(|s| s.to_string()).collect();
+        assert_eq!(short_command("Code.exe", &cmd), "Code server.js");
     }
 
     #[test]

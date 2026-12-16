@@ -11,6 +11,24 @@ const WIDTH: f32 = 400.0;
 /// Some(true): the risky button was clicked. Some(false): Cancel, Esc, Enter or Space (Cancel
 /// has the keyboard), or a click outside. None: no answer yet.
 pub fn show(ctx: &egui::Context, confirm: &mut Confirm) -> Option<bool> {
+    show_question(
+        ctx,
+        &confirm.title,
+        &confirm.text,
+        &confirm.risky,
+        &mut confirm.focus_cancel,
+    )
+}
+
+/// The same dialog for any question (the Dev servers tab asks before it stops a program).
+/// `focus_cancel`: give Cancel the keyboard this frame; it is cleared here.
+pub fn show_question(
+    ctx: &egui::Context,
+    title: &str,
+    text: &str,
+    risky: &str,
+    focus_cancel: &mut bool,
+) -> Option<bool> {
     let t = colors_of(ctx.global_style().visuals.dark_mode);
     let frame = Frame::new()
         .fill(t.bg_panel)
@@ -18,22 +36,18 @@ pub fn show(ctx: &egui::Context, confirm: &mut Confirm) -> Option<bool> {
         .corner_radius(10)
         .inner_margin(22)
         .shadow(ctx.global_style().visuals.window_shadow);
-    let focus_cancel = std::mem::take(&mut confirm.focus_cancel);
+    let focus_cancel = std::mem::take(focus_cancel);
     let mut answer = None;
     let modal = Modal::new(Id::unique("git-confirm"))
         .backdrop_color(t.backdrop)
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width(WIDTH);
-            ui.label(
-                RichText::new(&confirm.title)
-                    .font(strong_font(18.0))
-                    .color(t.text),
-            );
+            ui.label(RichText::new(title).font(strong_font(18.0)).color(t.text));
             ui.add_space(10.0);
-            ui.add(Label::new(RichText::new(&confirm.text).color(t.text_muted)).wrap());
+            ui.add(Label::new(RichText::new(text).color(t.text_muted)).wrap());
             ui.add_space(18.0);
-            answer = buttons(ui, focus_cancel, &confirm.risky);
+            answer = buttons(ui, focus_cancel, risky);
         });
     if answer.is_none() && modal.should_close() {
         answer = Some(false);

@@ -166,12 +166,15 @@ pub struct OpenTabs {
     /// The Git tab is open.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub git: bool,
+    /// The Dev servers tab is open.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ports: bool,
 }
 
 impl OpenTabs {
-    /// No file tabs and no Git tab: nothing worth saving.
+    /// No file tabs, no Git tab and no Dev servers tab: nothing worth saving.
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && !self.git
+        self.files.is_empty() && !self.git && !self.ports
     }
 }
 
@@ -391,6 +394,7 @@ mod tests {
                 files: vec!["src/main.rs".into(), "README.md".into()],
                 active: Some("README.md".into()),
                 git: false,
+                ports: false,
             },
         );
         c
@@ -674,5 +678,23 @@ mod tests {
             }
             .is_empty()
         );
+    }
+    #[test]
+    fn the_ports_tab_is_saved_only_when_open() {
+        let closed = toml::to_string(&OpenTabs::default()).unwrap();
+        assert!(!closed.contains("ports"), "{closed}");
+        let open = OpenTabs {
+            ports: true,
+            ..Default::default()
+        };
+        let text = toml::to_string(&open).unwrap();
+        assert!(text.contains("ports = true"), "{text}");
+        assert_eq!(toml::from_str::<OpenTabs>(&text).unwrap(), open);
+        // A config written before the tab existed.
+        assert_eq!(
+            toml::from_str::<OpenTabs>("files = []").unwrap(),
+            OpenTabs::default()
+        );
+        assert!(!open.is_empty(), "an open Dev servers tab is worth saving");
     }
 }

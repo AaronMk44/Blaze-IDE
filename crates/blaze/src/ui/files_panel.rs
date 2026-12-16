@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use blaze_term::TermFont;
 use egui::text::LayoutJob;
@@ -20,6 +21,8 @@ use crate::files::load::{Content, TextFile, format_size};
 use crate::files::project::{OpenFile, ProjectFiles, Tab as CodeTab};
 use crate::files::tree::{DirListing, Row, RowKind};
 use crate::git::state::{GitAction, GitPanel};
+use crate::ports::model::groups;
+use crate::ports::state::{PortsAction, PortsPanel};
 use crate::theme::*;
 use crate::ui::widgets::{branch_icon, note, one_line, section_label};
 use crate::workers::preview::Want;
@@ -50,9 +53,24 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
     } else {
         Default::default()
     };
+    // The Dev servers tab sorts programs by project (copied: the panel holds `cfg` mutably).
+    let projects: Vec<(String, PathBuf)> = app
+        .cfg
+        .projects
+        .iter()
+        .map(|p| (p.name.clone(), p.path.clone()))
+        .collect();
     let App {
-        cfg, files, font, ..
+        cfg,
+        files,
+        font,
+        ports,
+        ..
     } = app;
+    let mut servers = Servers {
+        panel: ports,
+        projects: &projects,
+    };
     let files = project.as_deref().and_then(|id| files.get_mut(id));
     let branch = files.as_ref().and_then(|pf| pf.git.branch_label());
     let tree_height = &mut cfg.ui.files_tree_height;
@@ -73,7 +91,10 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
             }
             header(ui, changed, branch.as_deref(), actions);
             match files {
-                Some(pf) => tree_resized = body(ui, pf, font, tree_height, actions, &mut wants),
+                Some(pf) => {
+                    tree_resized =
+                        body(ui, pf, font, &mut servers, tree_height, actions, &mut wants)
+                }
                 None => {
                     CentralPanel::default()
                         .frame(Frame::new().inner_margin(24))
@@ -96,7 +117,15 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
     wants
 }
 
-/// "FILES", then on the right "N changed by Claude" and the branch. Both open the Git tab.
+/// What the Dev servers tab draws from.
+struct Servers<'a> {
+    panel: &'a mut PortsPanel,
+    /// Every project: (name, folder).
+    projects: &'a [(String, PathBuf)],
+}
+
+/// "FILES", then on the right "Servers" (opens the Dev servers tab), "N changed by Claude"
+/// and the branch. The last two open the Git tab.
 /// `branch`: None outside a repo (the icon still shows).
 fn header(ui: &mut Ui, changed: usize, branch: Option<&str>, actions: &mut Vec<Action>) {
     let t = colors(ui);
@@ -124,6 +153,21 @@ fn header(ui: &mut Ui, changed: usize, branch: Option<&str>, actions: &mut Vec<A
                     }
                     if open {
                         actions.push(Action::Git(GitAction::Open));
+                    }
+                    ui.add_space(10.0);
+                    let servers = Label::new(
+                        RichText::new("Servers")
+                            .size(SMALL_SIZE)
+                            .color(t.text_muted),
+                    )
+                    .sense(Sense::click());
+                    if ui
+                        .add(servers)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Dev servers: every program listening on a port")
+                        .clicked()
+                    {
+                        actions.push(Action::Ports(PortsAction::Open));
                     }
                 });
             });
@@ -158,6 +202,7 @@ fn body(
     ui: &mut Ui,
     pf: &mut ProjectFiles,
     font: &TermFont,
+    servers: &mut Servers,
     tree_height: &mut f32,
     actions: &mut Vec<Action>,
     wants: &mut Vec<Want>,
@@ -181,7 +226,7 @@ fn body(
     }
     CentralPanel::default()
         .frame(Frame::new())
-        .show(ui, |ui| tabs(ui, pf, font, actions, wants));
+        .show(ui, |ui| tabs(ui, pf, font, servers, actions, wants));
     resized
 }
 
@@ -319,6 +364,7 @@ fn tabs(
     ui: &mut Ui,
     pf: &mut ProjectFiles,
     font: &TermFont,
+    servers: &mut Servers,
     actions: &mut Vec<Action>,
     wants: &mut Vec<Want>,
 ) {
@@ -330,6 +376,8 @@ fn tabs(
     let mut viewer = CodeTabs {
         open: &mut pf.open,
         git: &mut pf.git,
+        ports: &mut *servers.panel,
+        projects: servers.projects,
         root: &pf.tree.root,
         font,
         active: active.as_ref(),
@@ -363,6 +411,10 @@ fn tabs(
 struct CodeTabs<'a> {
     open: &'a mut HashMap<PathBuf, OpenFile>,
     git: &'a mut GitPanel,
+    /// The Dev servers tab's state.
+    ports: &'a mut PortsPanel,
+    /// Every project: (name, folder).
+    projects: &'a [(String, PathBuf)],
     root: &'a Path,
     font: &'a TermFont,
     /// The tab in front of the focused part.
@@ -390,6 +442,7 @@ impl TabViewer for CodeTabs<'_> {
             ),
             CodeTab::Git => "Git".to_owned(),
             CodeTab::Diff => self.git.diff_title(),
+            CodeTab::Ports => "Dev servers".to_owned(),
         };
         RichText::new(name).size(MONO_SIZE).into()
     }
@@ -409,6 +462,18 @@ impl TabViewer for CodeTabs<'_> {
                 self.actions.extend(git.into_iter().map(Action::Git));
             }
             CodeTab::Diff => crate::ui::diff_view::show(ui, self.git.shown.as_ref()),
+            CodeTab::Ports => {
+                // Being drawn is what keeps the ports being read.
+                self.ports.seen(Instant::now());
+                let rows = self.ports.rows.as_deref().unwrap_or_default();
+                let groups = groups(rows, self.projects, Some(self.root));
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs());
+                let mut asked = Vec::new();
+                crate::ui::ports_tab::show(ui, self.ports, &groups, now, &mut asked);
+                self.actions.extend(asked.into_iter().map(Action::Ports));
+            }
         }
     }
 
@@ -818,7 +883,18 @@ mod tests {
     }
 
     #[test]
-    fn the_header_has_no_label_outside_a_repo() {
-        assert_eq!(header_texts(None), vec!["FILES".to_owned()]);
+    fn the_header_has_no_branch_label_outside_a_repo() {
+        assert_eq!(
+            header_texts(None),
+            vec!["FILES".to_owned(), "Servers".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_header_always_has_the_servers_button() {
+        for branch in [None, Some("main")] {
+            let texts = header_texts(branch);
+            assert!(texts.contains(&"Servers".to_owned()), "{texts:?}");
+        }
     }
 }

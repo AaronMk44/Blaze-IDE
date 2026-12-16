@@ -1,9 +1,6 @@
 //! Reads the listening ports and stops programs for the Dev servers tab, on its own thread:
 //! neither may hold up a frame.
 
-// Until the tab uses it (the next commit).
-#![allow(dead_code)]
-
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::ports::scan::{Listening, Scanner};

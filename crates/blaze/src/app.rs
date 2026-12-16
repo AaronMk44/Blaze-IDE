@@ -14,6 +14,7 @@ use crate::files::project::ProjectFiles;
 use crate::git::state::{GitAction, RepoState};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
+use crate::ports::state::{PortsAction, PortsPanel};
 use crate::project_info;
 use crate::shortcuts::{self, Shortcut};
 use crate::ssh::command::{Helper, ssh_options, ssh_program};
@@ -29,6 +30,7 @@ use crate::workers::files::{
 };
 use crate::workers::folder_picker::FolderPicker;
 use crate::workers::git::{self as git_worker, GitWorker};
+use crate::workers::ports::{self as ports_worker, PortsWorker};
 use crate::workers::preview::{PreviewWorker, Timing, this_program};
 use crate::workers::sessions::{self, Cmd, Detected, Detection, Event, FolderInfo, SessionWorker};
 use crate::{theme, ui};
@@ -211,6 +213,8 @@ pub enum Action {
     KeepWorking,
     /// Something done in the Git tab (or the FILES header's git button).
     Git(GitAction),
+    /// Something done in the Dev servers tab (or the FILES header's Servers button).
+    Ports(PortsAction),
     /// "Close Blaze?": close anyway, ending what runs.
     ConfirmExit,
 }
@@ -235,6 +239,9 @@ pub struct App {
     pub focus_terminal: bool,
     /// Files panel state, per project id (created when a project is shown or watched).
     pub files: HashMap<String, ProjectFiles>,
+    /// The Dev servers tab's state: one list for the whole machine, whichever project's tab
+    /// shows it.
+    pub ports: PortsPanel,
     /// The Ctrl+P file finder, when open.
     pub quick_open: Option<QuickOpen>,
     /// SSH sessions, at most one per server.
@@ -256,6 +263,7 @@ pub struct App {
     worker: SessionWorker,
     files_worker: FilesWorker,
     git_worker: GitWorker,
+    ports_worker: PortsWorker,
     /// Runs the helper process that decodes previews.
     preview: PreviewWorker,
     picker: FolderPicker,
@@ -304,6 +312,7 @@ impl App {
             notice: loaded.warning,
             focus_terminal: false,
             files: HashMap::new(),
+            ports: PortsPanel::new(),
             quick_open: None,
             ssh: Vec::new(),
             server_form: None,
@@ -318,6 +327,7 @@ impl App {
             worker: sessions::spawn(ctx.clone(), blaze_sessions::default_projects_dir()),
             files_worker: files_worker::spawn(ctx.clone()),
             git_worker: git_worker::spawn(ctx.clone()),
+            ports_worker: ports_worker::spawn(ctx.clone()),
             preview,
             picker: FolderPicker::default(),
             title_bar: theme::TitleBar::default(),
@@ -619,9 +629,55 @@ impl App {
         }
     }
 
-    /// A dialog that holds the keyboard is open: "Close Blaze?" or a Git tab question.
+    fn drain_port_events(&mut self) {
+        while let Ok(event) = self.ports_worker.rx.try_recv() {
+            for cmd in self.ports.apply(event) {
+                let _ = self.ports_worker.tx.send(cmd);
+            }
+        }
+    }
+
+    /// Read the ports again when that is due (only while the Dev servers tab shows), and
+    /// wake up for the next read.
+    fn tick_ports(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        for cmd in self.ports.requests(now) {
+            let _ = self.ports_worker.tx.send(cmd);
+        }
+        if let Some(due) = self.ports.next_due(now) {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
+        }
+    }
+
+    /// Something done in the Dev servers tab.
+    fn ports_action(&mut self, ctx: &egui::Context, action: PortsAction) {
+        match action {
+            PortsAction::Open => {
+                if !self.cfg.ui.right_open {
+                    self.cfg.ui.right_open = true;
+                    self.cfg_dirty = true;
+                }
+                if let Some(pf) = self.active_files() {
+                    pf.show_ports();
+                }
+            }
+            PortsAction::Browse(port) => {
+                self.apply(ctx, Action::OpenWeb(format!("http://localhost:{port}")));
+            }
+            PortsAction::Copy(text) => ctx.copy_text(text),
+            action => {
+                for cmd in self.ports.act(action) {
+                    let _ = self.ports_worker.tx.send(cmd);
+                }
+            }
+        }
+    }
+
+    /// A dialog that holds the keyboard is open: "Close Blaze?", a Git tab question or the
+    /// Dev servers tab's "Stop …?".
     pub fn modal_open(&self) -> bool {
         self.close_prompt
+            || self.ports.confirm.is_some()
             || self
                 .cfg
                 .ui
@@ -952,6 +1008,7 @@ impl App {
                 self.focus_terminal = true;
             }
             Action::Git(action) => self.git_action(ctx, action),
+            Action::Ports(action) => self.ports_action(ctx, action),
             Action::ConfirmExit => {
                 self.close_prompt = false;
                 self.allow_close = true;
@@ -1411,9 +1468,11 @@ impl eframe::App for App {
         self.drain_events();
         self.drain_file_events();
         self.drain_git_events();
+        self.drain_port_events();
         self.drain_preview_events();
         self.prepare_files();
         self.tick_git(&ctx);
+        self.tick_ports(&ctx);
         self.poll_picker();
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);
@@ -1451,6 +1510,22 @@ impl eframe::App for App {
                 GitAction::Cancelled
             };
             actions.push(Action::Git(answer));
+        } else if !self.close_prompt
+            && let Some(question) = self.ports.confirm.as_mut()
+            && let Some(go) = ui::confirm::show_question(
+                &ctx,
+                &question.title,
+                &question.text,
+                &question.risky,
+                &mut question.focus_cancel,
+            )
+        {
+            let answer = if go {
+                PortsAction::Confirmed
+            } else {
+                PortsAction::Cancelled
+            };
+            actions.push(Action::Ports(answer));
         }
         if self.add.is_some() {
             ui::add_project::show(self, &ctx, &mut actions);

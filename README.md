@@ -50,6 +50,12 @@ prints a made-up conversation, not Claude Code itself.
 - An orange dot and **needs you** mean a session is waiting on a choice from you (a permission
   prompt or a question). The window title counts them, and the taskbar flashes when a session
   you aren't looking at starts waiting.
+- **Dev servers**: the *Servers* button in the FILES header opens a tab listing every program
+  listening on a TCP port on this machine: the port, the command, its memory and how long it
+  has run. Programs started inside one of your projects are grouped under it; the rest are
+  under *Other*. **Open** shows `http://localhost:<port>` in your browser. **Stop** asks
+  first, then ends the program (on macOS and Linux it is asked to quit, and *Force stop* is
+  offered if it stays). The list is read every 2 seconds, and only while the tab is showing.
 - The footer shows how many sessions run, how many need you, and Blaze's own memory use.
 - Light and dark: the button at the right of the footer switches System → Light → Dark.
   System follows your Windows setting. The choice is saved as `theme` under `[ui]` in
