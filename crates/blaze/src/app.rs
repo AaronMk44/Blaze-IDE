@@ -612,7 +612,8 @@ impl App {
             }));
         }
         let (mut front_tab, mut front_file, mut git) = (false, None, None);
-        if let Some(pf) = project.as_deref().and_then(|id| self.files.get_mut(id)) {
+        let shown_key = project.as_ref().and(self.shown_files_key());
+        if let Some(pf) = shown_key.and_then(|key| self.files.get_mut(&key)) {
             if self.cfg.ui.right_open
                 && let Some((_, tab)) = pf.dock.find_active_focused()
             {
@@ -696,12 +697,19 @@ impl App {
         self.picker.is_open()
     }
 
-    /// Files changed in the project since the selected session started (if Blaze started it).
+    /// Files changed in the selected session's folder since it started (if Blaze started it).
     pub fn changed_count(&self, project_id: &str) -> usize {
-        let Some(files) = self.files.get(project_id) else {
+        let Some(session) = self.selected_session(project_id) else {
             return 0;
         };
-        let Some(session) = self.selected_session(project_id) else {
+        let Some(project) = self.cfg.project(project_id) else {
+            return 0;
+        };
+        let folder = self.session_folder(project_id, session);
+        let Some(files) = self
+            .files
+            .get(&files_key(project_id, &project.path, &folder))
+        else {
             return 0;
         };
         self.live
@@ -826,7 +834,7 @@ impl App {
                     }
                 }
                 FilesEvent::Changed { root, changes } => {
-                    let Some(pf) = files_for_root(&self.cfg, &mut self.files, &root) else {
+                    let Some(pf) = files_for_root(&mut self.files, &root) else {
                         continue;
                     };
                     let refresh = pf.changed(changes, SystemTime::now());
@@ -835,7 +843,7 @@ impl App {
                 }
                 FilesEvent::IgnoredChanged { root, dirs } => {
                     // git's status leaves ignored files out: the Git tab needn't look again.
-                    let Some(pf) = files_for_root(&self.cfg, &mut self.files, &root) else {
+                    let Some(pf) = files_for_root(&mut self.files, &root) else {
                         continue;
                     };
                     let refresh = pf.ignored_changed(dirs);
@@ -958,9 +966,9 @@ impl App {
         }
     }
 
-    /// Something done in the active project's Git tab.
+    /// Something done in the shown folder's Git tab.
     fn git_action(&mut self, ctx: &egui::Context, action: GitAction) {
-        let Some(id) = self.cfg.ui.active_project.clone() else {
+        let Some(id) = self.shown_files_key() else {
             return;
         };
         match action {
@@ -983,7 +991,10 @@ impl App {
             }
             _ => {}
         }
-        let claude_running = self.running_in(&id);
+        let Some(root) = self.files.get(&id).map(|pf| pf.tree.root.clone()) else {
+            return;
+        };
+        let claude_running = self.claude_in_folder(&root);
         let Some(pf) = self.files.get_mut(&id) else {
             return;
         };
@@ -1003,26 +1014,24 @@ impl App {
     pub fn modal_open(&self) -> bool {
         self.close_prompt
             || self
-                .cfg
-                .ui
-                .active_project
-                .as_deref()
-                .and_then(|id| self.files.get(id))
+                .shown_files()
                 .is_some_and(|pf| pf.git.confirm.is_some())
     }
 
     /// Watch the shown project and any with a running session (Claude only edits while it
     /// runs), and list the shown project's folder the first time the panel needs it.
     fn prepare_files(&mut self) {
+        // (files key, folder): the shown folder, then every running session's folder.
         let mut roots: Vec<(String, PathBuf)> = Vec::new();
-        if let Some(p) = self.active_project() {
-            roots.push((p.id.clone(), p.path.clone()));
+        if let (Some(p), Some(folder)) = (self.active_project(), self.shown_folder()) {
+            roots.push((files_key(&p.id, &p.path, &folder), folder));
         }
         for live in self.live.iter().filter(|l| l.running()) {
-            if let Some(p) = self.cfg.project(&live.project)
-                && !roots.iter().any(|(id, _)| *id == p.id)
-            {
-                roots.push((p.id.clone(), p.path.clone()));
+            if let Some(p) = self.cfg.project(&live.project) {
+                let key = files_key(&p.id, &p.path, &live.folder);
+                if !roots.iter().any(|(k, _)| *k == key) {
+                    roots.push((key, live.folder.clone()));
+                }
             }
         }
         for (id, path) in &roots {
@@ -1054,8 +1063,8 @@ impl App {
             self.watching = paths;
         }
         if self.cfg.ui.right_open
-            && let Some(id) = self.cfg.ui.active_project.clone()
-            && let Some(pf) = self.files.get_mut(&id)
+            && let Some(key) = self.shown_files_key()
+            && let Some(pf) = self.files.get_mut(&key)
             && pf.tree.start_root()
         {
             let _ = self.files_worker.tx.send(FilesCmd::List {
@@ -1655,9 +1664,13 @@ impl App {
 
     /// Keep the active project's open tabs in the config.
     fn remember_tabs(&mut self) {
+        // Only the project folder's tabs are kept between runs (`files_key` == project id).
         let Some(id) = self.cfg.ui.active_project.clone() else {
             return;
         };
+        if self.shown_files_key().as_deref() != Some(id.as_str()) {
+            return;
+        }
         let Some(pf) = self.files.get_mut(&id) else {
             return;
         };
@@ -1886,9 +1899,9 @@ impl App {
             return;
         }
         let mode = self.cfg.ui.mode;
-        let project = (self.active_project())
-            .map(|p| p.id.clone())
-            .filter(|id| mode == Mode::Code && self.files.contains_key(id));
+        let project = self
+            .shown_files_key()
+            .filter(|key| mode == Mode::Code && self.files.contains_key(key));
         if !quick_open::opens(page, mode, project.is_some()) {
             return;
         }
@@ -1898,7 +1911,8 @@ impl App {
         self.quick_open = Some(QuickOpen::new(project, page));
     }
 
-    /// Ask the files worker for project `id`'s file list, if it is missing or out of date.
+    /// Ask the files worker for the file list of files state `id` (a [`files_key`]), if it is
+    /// missing or out of date.
     fn request_file_index(&mut self, id: &str) {
         if let Some(pf) = self.files.get_mut(id)
             && pf.wants_index()
@@ -1951,8 +1965,28 @@ impl App {
     }
 
     fn active_files(&mut self) -> Option<&mut ProjectFiles> {
-        let id = self.cfg.ui.active_project.as_deref()?;
-        self.files.get_mut(id)
+        let key = self.shown_files_key()?;
+        self.files.get_mut(&key)
+    }
+
+    /// The files-panel state key of the shown folder (see [`files_key`]).
+    pub fn shown_files_key(&self) -> Option<String> {
+        let project = self.active_project()?;
+        let folder = self.shown_folder()?;
+        Some(files_key(&project.id, &project.path, &folder))
+    }
+
+    /// The files-panel state of the shown folder.
+    pub fn shown_files(&self) -> Option<&ProjectFiles> {
+        self.files.get(&self.shown_files_key()?)
+    }
+
+    /// Claude sessions running in `folder` (terminals not counted).
+    pub fn claude_in_folder(&self, folder: &Path) -> usize {
+        self.live
+            .iter()
+            .filter(|l| l.running() && same_path(&l.folder, folder))
+            .count()
     }
 
     fn select_session(&mut self, project: &str, session: &str) {
@@ -2072,7 +2106,9 @@ impl App {
         // Dropping a terminal ends its shell.
         self.shells.remove(id);
         self.sessions.remove(id);
-        self.files.remove(id);
+        let branch_prefix = format!("{id}|");
+        self.files
+            .retain(|key, _| key != id && !key.starts_with(&branch_prefix));
         self.cfg.remove_project(id);
         if self.cfg.ui.active_project.is_none() {
             self.cfg.ui.active_project = self.cfg.projects.first().map(|p| p.id.clone());
@@ -2189,14 +2225,22 @@ impl eframe::App for App {
     }
 }
 
-/// The files panel state of the project in folder `root`, if it has one.
+/// The files-panel state for folder `root`, if it has one.
 fn files_for_root<'a>(
-    cfg: &Config,
     files: &'a mut HashMap<String, ProjectFiles>,
     root: &Path,
 ) -> Option<&'a mut ProjectFiles> {
-    let project = cfg.projects.iter().find(|p| p.path == root)?;
-    files.get_mut(&project.id)
+    files.values_mut().find(|pf| pf.tree.root == root)
+}
+
+/// The key of a project's files-panel state for `folder`: the project id for the project
+/// folder, `"<id>|<folder>"` for one of its branch folders.
+pub fn files_key(project_id: &str, project: &Path, folder: &Path) -> String {
+    if same_path(folder, project) {
+        project_id.to_owned()
+    } else {
+        format!("{project_id}|{}", blaze_sessions::paths::normalize(folder))
+    }
 }
 
 /// Ask the files worker for what a change on disk needs: folders to list, files to read.
@@ -2248,6 +2292,15 @@ fn browser_command(url: &str) -> Option<std::process::Command> {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn files_state_is_kept_per_folder() {
+        let p = Path::new("/w/shop-app");
+        assert_eq!(files_key("p1", p, p), "p1");
+        assert_eq!(files_key("p1", p, Path::new("/w/shop-app/")), "p1");
+        let k = files_key("p1", p, Path::new("/w/shop-app.worktrees/fix-login"));
+        assert!(k.starts_with("p1|") && k.ends_with("fix-login"), "{k}");
+    }
 
     #[test]
     fn only_web_addresses_get_a_browser_command() {

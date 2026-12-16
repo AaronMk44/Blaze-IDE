@@ -42,6 +42,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
     let was_open = app.cfg.ui.right_open;
     let project = app.active_project().map(|p| p.id.clone());
     let changed = project.as_deref().map_or(0, |id| app.changed_count(id));
+    let files_key = app.shown_files_key();
     // SSH mode shows snippets here instead of files (copied: the panel holds `cfg` mutably).
     let ssh = app.cfg.ui.mode == Mode::Ssh;
     let server = app.active_server().cloned();
@@ -64,7 +65,7 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) -> Vec<Want> 
         ..
     } = app;
     let editor = editor.as_ref().map(|e| e.name.as_str());
-    let files = project.as_deref().and_then(|id| files.get_mut(id));
+    let files = files_key.as_deref().and_then(|key| files.get_mut(key));
     let branch = files.as_ref().and_then(|pf| pf.git.branch_label());
     let tree_height = &mut cfg.ui.files_tree_height;
     let mut tree_resized = false;

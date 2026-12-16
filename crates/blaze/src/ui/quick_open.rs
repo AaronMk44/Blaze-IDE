@@ -36,6 +36,7 @@ pub enum Page {
 
 pub struct QuickOpen {
     /// The project whose files are listed: none in SSH mode or with no project picked.
+    /// The files-panel state it lists (a `files_key`), when there is one.
     pub project: Option<String>,
     pub query: String,
     pub selected: usize,

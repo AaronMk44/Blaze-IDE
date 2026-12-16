@@ -195,6 +195,7 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
                 ended_banner(ui, id, has_meta, app.live[i].term.exit_code(), actions);
             }
             let modal = app.modal_open();
+            let files_key = app.shown_files_key();
             let term = &mut app.live[i].term;
             let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
             let grab = wants_focus
@@ -205,7 +206,7 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
             if grab {
                 app.focus_terminal = false;
             }
-            let files = app.files.get(&project.id);
+            let files = files_key.as_deref().and_then(|key| app.files.get(key));
             let bar = app.term_find.entry(term.id()).or_default();
             show_terminal(ui, term, bar, grab, &app.font, files, &project.id, actions);
         });
