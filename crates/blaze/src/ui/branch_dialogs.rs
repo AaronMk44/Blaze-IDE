@@ -4,6 +4,7 @@
 use egui::{Align, Button, Frame, Id, Key, Layout, Modal, RichText, Stroke, Ui, vec2};
 
 use crate::app::{Action, App};
+use crate::git::state::Confirm;
 use crate::git::worktree::{BranchFolder, Counts, StartPoint, folder_for, valid_branch_name};
 use crate::project_info::display_path;
 use crate::theme::*;
@@ -43,6 +44,105 @@ pub fn folder_line(
         }
     }
     parts.join(" · ")
+}
+
+/// What a branch-folder question is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchAsk {
+    Merge,
+    /// `force`: the folder has uncommitted changes, and they go with it.
+    Remove {
+        force: bool,
+    },
+}
+
+/// An open Merge or Remove question.
+pub struct BranchConfirm {
+    /// Project id.
+    pub project: String,
+    pub folder: BranchFolder,
+    pub ask: BranchAsk,
+    pub confirm: Confirm,
+}
+
+/// The Merge question's text, one paragraph per point.
+pub fn merge_text(
+    branch: &str,
+    target: &str,
+    project_name: &str,
+    counts: &Counts,
+    claude_in_project: bool,
+) -> String {
+    let mut lines = vec![match counts.ahead {
+        1 => format!("Its 1 commit goes into {target} in {project_name} (git merge {branch})."),
+        n => format!("Its {n} commits go into {target} in {project_name} (git merge {branch})."),
+    }];
+    match counts.uncommitted {
+        0 => {}
+        1 => lines.push(format!(
+            "1 uncommitted change in {branch} won't be included. Commit it first to include it."
+        )),
+        n => lines.push(format!(
+            "{n} uncommitted changes in {branch} won't be included. Commit them first to include them."
+        )),
+    }
+    if claude_in_project {
+        lines.push(format!(
+            "Claude is working in {project_name}'s own folder; the merge changes files under it."
+        ));
+    }
+    lines.join("\n\n")
+}
+
+/// The Remove question's text. `shown_path` is the folder as the user reads it ("~\...").
+pub fn remove_text(
+    folder: &BranchFolder,
+    shown_path: &str,
+    sessions: usize,
+    counts: &Counts,
+) -> String {
+    let mut lines = Vec::new();
+    if folder.gone {
+        lines.push("The folder is already gone. Blaze tidies git's record of it.".to_owned());
+    } else {
+        lines.push(match sessions {
+            0 => format!("Deletes {shown_path}."),
+            1 => format!(
+                "Deletes {shown_path}. Its 1 session leaves Blaze's list (its history stays in Claude's files)."
+            ),
+            n => format!(
+                "Deletes {shown_path}. Its {n} sessions leave Blaze's list (their history stays in Claude's files)."
+            ),
+        });
+    }
+    if let Some(branch) = &folder.branch {
+        lines.push(if counts.merged {
+            format!("The branch {branch} is merged, so it is deleted too.")
+        } else {
+            match counts.ahead {
+                1 => format!("The branch {branch} keeps its 1 commit. Only the folder goes."),
+                n => format!("The branch {branch} keeps its {n} commits. Only the folder goes."),
+            }
+        });
+    }
+    if !folder.gone {
+        match counts.uncommitted {
+            0 => {}
+            1 => lines.push("1 uncommitted change will be lost.".to_owned()),
+            n => lines.push(format!("{n} uncommitted changes will be lost.")),
+        }
+        lines.push("Ignored files in the folder (like .env) are deleted too.".to_owned());
+    }
+    lines.join("\n\n")
+}
+
+/// The Remove question's button: it says so when uncommitted changes go too.
+pub fn remove_button(counts: &Counts) -> &'static str {
+    if counts.uncommitted > 0 {
+        "Remove and lose changes"
+    } else {
+        "Remove"
+    }
 }
 
 /// How a menu item is offered.
@@ -359,6 +459,82 @@ mod tests {
             uncommitted,
             has_include,
         }
+    }
+
+    fn fix_login(gone: bool) -> BranchFolder {
+        BranchFolder {
+            path: PathBuf::from("/w/shop-app.worktrees/fix-login"),
+            branch: Some("fix-login".into()),
+            locked: false,
+            gone,
+        }
+    }
+
+    #[test]
+    fn the_merge_question_warns_about_uncommitted_work_and_claude() {
+        let c = Counts {
+            ahead: 3,
+            uncommitted: 2,
+            merged: false,
+        };
+        let t = merge_text("fix-login", "main", "shop-app", &c, true);
+        assert!(
+            t.starts_with("Its 3 commits go into main in shop-app (git merge fix-login)."),
+            "{t}"
+        );
+        assert!(t.contains(
+            "2 uncommitted changes in fix-login won't be included. Commit them first to include them."
+        ));
+        assert!(t.contains(
+            "Claude is working in shop-app's own folder; the merge changes files under it."
+        ));
+        let one = Counts {
+            ahead: 1,
+            ..Default::default()
+        };
+        let t = merge_text("fix-login", "main", "shop-app", &one, false);
+        assert!(t.starts_with("Its 1 commit goes into main in shop-app (git merge fix-login)."));
+        assert!(!t.contains("Claude"));
+        assert!(!t.contains("uncommitted"));
+    }
+
+    #[test]
+    fn the_remove_question_says_what_goes() {
+        let path = r"~\Work\shop-app.worktrees\fix-login";
+        let merged = Counts {
+            merged: true,
+            ..Default::default()
+        };
+        let t = remove_text(&fix_login(false), path, 2, &merged);
+        assert!(t.starts_with(&format!(
+            "Deletes {path}. Its 2 sessions leave Blaze's list (their history stays in Claude's files)."
+        )), "{t}");
+        assert!(t.contains("The branch fix-login is merged, so it is deleted too."));
+        assert!(t.contains("Ignored files in the folder (like .env) are deleted too."));
+        assert!(!t.contains("will be lost"));
+        assert_eq!(remove_button(&merged), "Remove");
+
+        let work = Counts {
+            ahead: 3,
+            uncommitted: 2,
+            merged: false,
+        };
+        let t = remove_text(&fix_login(false), path, 0, &work);
+        assert!(t.starts_with(&format!("Deletes {path}.\n")), "{t}");
+        assert!(t.contains("The branch fix-login keeps its 3 commits. Only the folder goes."));
+        assert!(t.contains("2 uncommitted changes will be lost."));
+        assert_eq!(remove_button(&work), "Remove and lose changes");
+
+        let t = remove_text(&fix_login(true), path, 0, &merged);
+        assert!(t.starts_with("The folder is already gone. Blaze tidies git's record of it."));
+        assert!(t.contains("is merged, so it is deleted too."));
+        assert!(!t.contains("Ignored files"));
+
+        let detached = BranchFolder {
+            branch: None,
+            ..fix_login(false)
+        };
+        assert!(!remove_text(&detached, path, 0, &merged).contains("branch"));
     }
 
     #[test]

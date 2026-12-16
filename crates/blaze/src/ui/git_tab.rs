@@ -229,14 +229,19 @@ fn message_line(ui: &mut Ui, panel: &GitPanel, actions: &mut Vec<GitAction>) {
     }
 }
 
-/// A pull that stopped part-way, with Abort.
-fn banner(ui: &mut Ui, panel: &GitPanel, actions: &mut Vec<GitAction>) {
-    let t = colors(ui);
-    let text = if panel.progress == Progress::Rebase {
+/// What the banner says about a merge (a pull's or a branch's) or rebase that stopped.
+fn banner_text(progress: Progress) -> &'static str {
+    if progress == Progress::Rebase {
         "A rebase stopped part-way. Finish it in the terminal (or ask Claude) — or Abort to go back."
     } else {
-        "The pull stopped with conflicts. Fix the files, stage them, then commit — or Abort to go back."
-    };
+        "A merge stopped with conflicts. Fix the files, stage them, then commit — or Abort to go back."
+    }
+}
+
+/// A pull or merge that stopped part-way, with Abort.
+fn banner(ui: &mut Ui, panel: &GitPanel, actions: &mut Vec<GitAction>) {
+    let t = colors(ui);
+    let text = banner_text(panel.progress);
     Frame::new()
         .fill(t.needs_you.gamma_multiply(0.12))
         .inner_margin(Margin::symmetric(PAD as i8, 8))
@@ -920,6 +925,12 @@ mod tests {
     use crate::testutil::shapes;
     use crate::workers::git::{Event, NoRepo, Progress};
     use egui::{Key, Modifiers, Pos2, Rect, vec2};
+
+    #[test]
+    fn the_conflict_banner_names_a_merge() {
+        assert!(banner_text(Progress::Merge).starts_with("A merge stopped"));
+        assert!(banner_text(Progress::Rebase).starts_with("A rebase stopped"));
+    }
 
     fn texts(shapes: &[egui::Shape]) -> Vec<(String, Pos2)> {
         let mut out = Vec::new();

@@ -6,7 +6,9 @@ pub const MIN_HEIGHT: f32 = 100.0;
 pub const DEFAULT_HEIGHT: f32 = 260.0;
 const ROOM_FOR_CLAUDE: f32 = 160.0;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use blaze_sessions::paths::same_path;
 
 /// One terminal tab: "Terminal {number}", plus "⎇ branch" when it runs in a branch folder.
 pub struct Tab<T> {
@@ -85,6 +87,13 @@ impl<T> Tabs<T> {
         }
     }
 
+    /// Tabs started in `folder` whose terminal is still `running`.
+    pub fn count_in(&self, folder: &Path, running: impl Fn(&T) -> bool) -> usize {
+        (self.tabs.iter())
+            .filter(|t| running(&t.term) && same_path(&t.folder, folder))
+            .count()
+    }
+
     pub fn active_mut(&mut self) -> Option<&mut Tab<T>> {
         self.tabs.get_mut(self.active)
     }
@@ -105,6 +114,16 @@ pub fn panel_height(saved: f32, available: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tabs_count_the_ones_running_in_a_folder() {
+        let f = PathBuf::from("/w/shop-app.worktrees/fix-login");
+        let mut tabs: Tabs<bool> = Tabs::default();
+        tabs.add(true, f.clone(), Some("fix-login".into()));
+        tabs.add(false, f.clone(), Some("fix-login".into()));
+        tabs.add(true, PathBuf::from("/w/shop-app"), None);
+        assert_eq!(tabs.count_in(&f, |running| *running), 1);
+    }
 
     #[test]
     fn tabs_remember_their_folder_and_branch() {

@@ -43,16 +43,16 @@ pub enum Event {
         result: Result<PathBuf, String>,
     },
     Counted {
-        project: PathBuf,
         counts: Vec<(PathBuf, Counts)>,
     },
     Merged {
         project: PathBuf,
         branch: String,
         result: Result<(), String>,
+        /// It stopped with conflicts (the project folder is mid-merge).
+        conflict: bool,
     },
     Removed {
-        project: PathBuf,
         folder: BranchFolder,
         result: Result<Removed, String>,
     },
@@ -103,20 +103,22 @@ fn run(cmd: Cmd, env: &[(OsString, OsString)]) -> Event {
                 .iter()
                 .map(|f| (f.path.clone(), worktree::counts(&project, f, env)))
                 .collect(),
-            project,
         },
-        Cmd::Merge { project, branch } => Event::Merged {
-            result: worktree::merge(&project, &branch, env),
-            project,
-            branch,
-        },
+        Cmd::Merge { project, branch } => {
+            let result = worktree::merge(&project, &branch, env);
+            Event::Merged {
+                conflict: result.is_err() && project.join(".git").join("MERGE_HEAD").exists(),
+                result,
+                project,
+                branch,
+            }
+        }
         Cmd::Remove {
             project,
             folder,
             force,
         } => Event::Removed {
             result: worktree::remove(&project, &folder, force, env),
-            project,
             folder,
         },
     }
@@ -159,6 +161,44 @@ mod tests {
             Event::Added {
                 result: Ok(folder), ..
             } => assert!(folder.join("a.txt").exists()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_merge_conflict_is_reported_as_one() {
+        let sc = git_scratch!("branches-conflict");
+        let repo = sc.repo("shop-app");
+        sc.commit_file(&repo, "a.txt", "one\n", "Add cart page");
+        let folder = crate::git::worktree::add(&repo, "fix-login", &sc.env).unwrap();
+        sc.commit_file(&folder, "a.txt", "two\n", "Fix login");
+        sc.commit_file(&repo, "a.txt", "three\n", "Change cart");
+        let w = spawn_with(egui::Context::default(), sc.env.clone());
+        w.tx.send(Cmd::Merge {
+            project: repo.clone(),
+            branch: "fix-login".into(),
+        })
+        .unwrap();
+        match next(&w) {
+            Event::Merged {
+                result: Err(_),
+                conflict,
+                ..
+            } => assert!(conflict),
+            other => panic!("{other:?}"),
+        }
+        sc.git(&repo, &["merge", "--abort"]);
+        w.tx.send(Cmd::Merge {
+            project: repo,
+            branch: "no-such-branch".into(),
+        })
+        .unwrap();
+        match next(&w) {
+            Event::Merged {
+                result: Err(_),
+                conflict,
+                ..
+            } => assert!(!conflict),
             other => panic!("{other:?}"),
         }
     }

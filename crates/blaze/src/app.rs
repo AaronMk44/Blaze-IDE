@@ -16,7 +16,9 @@ use crate::editor::{Editor, find_editor};
 use crate::external;
 use crate::files::find::FindBar;
 use crate::files::project::{ProjectFiles, Refresh, Tab};
+use crate::git::state::Confirm;
 use crate::git::state::{GitAction, RepoState};
+use crate::git::worktree::Removed;
 use crate::git::worktree::{BranchFolder, CantBranch, Counts, folder_of};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
@@ -32,7 +34,9 @@ use crate::ssh::{run_bytes, secret};
 use crate::status;
 use crate::stopper::{StopAction, Stopper};
 use crate::ui::branch_dialogs::NewBranch;
-use crate::ui::branch_dialogs::{FolderMenu, merge_offer};
+use crate::ui::branch_dialogs::{
+    BranchAsk, BranchConfirm, FolderMenu, merge_offer, merge_text, remove_button, remove_text,
+};
 use crate::ui::quick_open::{self, Page, QuickOpen};
 use crate::workers::branches::{
     self as branches_worker, BranchWorker, Cmd as BranchCmd, Event as BranchEvent,
@@ -361,6 +365,10 @@ pub struct App {
     pub server_form: Option<ServerForm>,
     /// The "New session on its own branch" dialog, while open.
     pub new_branch: Option<NewBranch>,
+    /// An open Merge or Remove question.
+    pub branch_confirm: Option<BranchConfirm>,
+    /// A Merge or Remove asked for (project id, folder), waiting for git to count the folder.
+    pending_ask: Option<(String, PathBuf, BranchAsk)>,
     pub snippet_form: Option<SnippetForm>,
     /// "Close Blaze?" is showing.
     pub close_prompt: bool,
@@ -449,6 +457,8 @@ impl App {
             ssh: Vec::new(),
             server_form: None,
             new_branch: None,
+            branch_confirm: None,
+            pending_ask: None,
             snippet_form: None,
             close_prompt: false,
             focus_keep_working: false,
@@ -562,14 +572,8 @@ impl App {
             .iter()
             .filter(|l| l.running() && same_path(&l.folder, folder))
             .count();
-        let terminals: usize = self
-            .shells
-            .values()
-            .map(|tabs| {
-                (tabs.tabs.iter())
-                    .filter(|t| t.term.is_running() && same_path(&t.folder, folder))
-                    .count()
-            })
+        let terminals: usize = (self.shells.values())
+            .map(|tabs| tabs.count_in(folder, |term| term.is_running()))
             .sum();
         claude + terminals
     }
@@ -1113,6 +1117,7 @@ impl App {
     pub fn modal_open(&self) -> bool {
         self.close_prompt
             || self.new_branch.is_some()
+            || self.branch_confirm.is_some()
             || self
                 .shown_files()
                 .is_some_and(|pf| pf.git.confirm.is_some())
@@ -1616,7 +1621,12 @@ impl App {
                     self.cfg_dirty = true;
                 }
             }
-            Action::AskMerge { .. } | Action::AskRemove { .. } => {}
+            Action::AskMerge { project, folder } => {
+                self.ask_branch(project, folder, BranchAsk::Merge);
+            }
+            Action::AskRemove { project, folder } => {
+                self.ask_branch(project, folder, BranchAsk::Remove { force: false });
+            }
             Action::RemoveServer(id) => self.remove_server(&id),
             Action::OpenSnippetForm(id) => {
                 self.snippet_form = match id {
@@ -2296,8 +2306,195 @@ impl App {
                         }
                     }
                 }
-                BranchEvent::Counted { counts, .. } => self.branch_counts.extend(counts),
-                BranchEvent::Merged { .. } | BranchEvent::Removed { .. } => {}
+                BranchEvent::Counted { counts } => {
+                    let asked = self.pending_ask.take_if(|(_, folder, _)| {
+                        counts.iter().any(|(path, _)| same_path(path, folder))
+                    });
+                    self.branch_counts.extend(counts);
+                    if let Some((project, folder, ask)) = asked {
+                        self.open_branch_confirm(project, &folder, ask);
+                    }
+                }
+                BranchEvent::Merged {
+                    project,
+                    branch,
+                    result,
+                    conflict,
+                } => {
+                    let Some(id) = self.project_at(&project) else {
+                        continue;
+                    };
+                    self.counts_sent = None;
+                    let target = (self.sessions.get(&id))
+                        .and_then(|s| s.branch.clone())
+                        .unwrap_or_else(|| "the project folder".to_owned());
+                    match result {
+                        Ok(()) => self.notice = Some(format!("Merged {branch} into {target}.")),
+                        Err(_) if conflict => {
+                            self.notice = Some(
+                                "The merge stopped with conflicts. Fix them in the project's Git tab, or Abort there."
+                                    .to_owned(),
+                            );
+                            self.apply(ctx, Action::ShowProjectScreen(id.clone()));
+                            self.cfg.ui.right_open = true;
+                            self.cfg_dirty = true;
+                            self.prepare_files();
+                            if let Some(pf) = self.files.get_mut(&id) {
+                                pf.show_git();
+                            }
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+                BranchEvent::Removed { folder, result } => {
+                    let name = folder_name(&folder);
+                    match result {
+                        Ok(how) => {
+                            let mut text = format!("Removed the {name} folder.");
+                            match how {
+                                Removed::WithBranch => {
+                                    text.push_str(" The branch was deleted too.")
+                                }
+                                Removed::BranchKept(None) => {
+                                    text.push_str(&format!(" The branch {name} keeps its commits."))
+                                }
+                                Removed::BranchKept(Some(e)) => {
+                                    text.push_str(&format!(" The branch {name} was kept: {e}"))
+                                }
+                                Removed::NoBranch => {}
+                            }
+                            self.notice = Some(text);
+                            // Its ended sessions have nowhere to resume.
+                            self.live
+                                .retain(|l| l.running() || !same_path(&l.folder, &folder.path));
+                            self.counts_sent = None;
+                            self.track();
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Count the folder afresh, then ask about merging or removing it.
+    fn ask_branch(&mut self, project_id: String, folder: PathBuf, ask: BranchAsk) {
+        let Some(project) = self.cfg.project(&project_id).map(|p| p.path.clone()) else {
+            return;
+        };
+        let Some(found) = (self.sessions.get(&project_id))
+            .and_then(|ps| ps.folders.iter().find(|f| same_path(&f.path, &folder)))
+            .cloned()
+        else {
+            return;
+        };
+        let _ = self.branch_worker.tx.send(BranchCmd::Counts {
+            project,
+            folders: vec![found],
+        });
+        self.pending_ask = Some((project_id, folder, ask));
+    }
+
+    /// Open the Merge or Remove question for branch folder `folder`, with its counts.
+    fn open_branch_confirm(&mut self, project_id: String, folder: &Path, ask: BranchAsk) {
+        let Some(project) = self.cfg.project(&project_id).cloned() else {
+            return;
+        };
+        let Some(ps) = self.sessions.get(&project_id) else {
+            return;
+        };
+        let Some(f) = ps
+            .folders
+            .iter()
+            .find(|f| same_path(&f.path, folder))
+            .cloned()
+        else {
+            return;
+        };
+        let counts = self.branch_counts.get(&f.path).copied().unwrap_or_default();
+        let (confirm, ask) = match ask {
+            BranchAsk::Merge => {
+                let (Some(branch), Some(target)) = (f.branch.clone(), ps.branch.clone()) else {
+                    return;
+                };
+                if counts.ahead == 0 {
+                    self.notice = Some(format!("{branch} has nothing new to merge into {target}."));
+                    return;
+                }
+                let claude = self.claude_in_folder(&project.path) > 0;
+                let confirm = Confirm {
+                    title: format!("Merge {branch} into {target}?"),
+                    text: merge_text(&branch, &target, &project.name, &counts, claude),
+                    risky: "Merge".to_owned(),
+                    ops: Vec::new(),
+                    focus_cancel: true,
+                };
+                (confirm, BranchAsk::Merge)
+            }
+            BranchAsk::Remove { .. } => {
+                let shown = project_info::display_path(&f.path, self.home.as_deref());
+                let sessions = self.sessions_in_folder(&project_id, &f.path);
+                let confirm = Confirm {
+                    title: format!("Remove the {} folder?", folder_name(&f)),
+                    text: remove_text(&f, &shown, sessions, &counts),
+                    risky: remove_button(&counts).to_owned(),
+                    ops: Vec::new(),
+                    focus_cancel: true,
+                };
+                let force = counts.uncommitted > 0 && !f.gone;
+                (confirm, BranchAsk::Remove { force })
+            }
+        };
+        self.branch_confirm = Some(BranchConfirm {
+            project: project_id,
+            folder: f,
+            ask,
+            confirm,
+        });
+    }
+
+    /// The Merge or Remove question was answered (`go`: the risky button).
+    fn branch_answer(&mut self, go: bool) {
+        let Some(bc) = self.branch_confirm.take() else {
+            return;
+        };
+        self.focus_terminal = true;
+        let Some(project) = self.cfg.project(&bc.project).map(|p| p.path.clone()) else {
+            return;
+        };
+        if !go {
+            return;
+        }
+        match bc.ask {
+            BranchAsk::Merge => {
+                if let Some(branch) = bc.folder.branch.clone() {
+                    let _ = (self.branch_worker.tx).send(BranchCmd::Merge { project, branch });
+                }
+            }
+            BranchAsk::Remove { force } => {
+                if self.running_in_folder(&bc.folder.path) > 0 {
+                    self.notice =
+                        Some("Stop the sessions and terminals in that folder first.".to_owned());
+                    return;
+                }
+                // Windows can't delete a folder that is watched: stop showing and
+                // watching it before git removes it.
+                let shown_there = (self.cfg.ui.active_session.get(&bc.project)).is_some_and(|s| {
+                    same_path(&self.session_folder(&bc.project, s), &bc.folder.path)
+                });
+                if shown_there {
+                    self.cfg.ui.active_session.remove(&bc.project);
+                    self.cfg_dirty = true;
+                }
+                self.files
+                    .remove(&files_key(&bc.project, &project, &bc.folder.path));
+                self.branch_counts.remove(&bc.folder.path);
+                self.prepare_files();
+                let _ = self.branch_worker.tx.send(BranchCmd::Remove {
+                    project,
+                    folder: bc.folder,
+                    force,
+                });
             }
         }
     }
@@ -2374,6 +2571,13 @@ impl eframe::App for App {
             };
             actions.push(Action::Git(answer));
         }
+        let branch_answer = match self.branch_confirm.as_mut() {
+            Some(bc) if !self.close_prompt => ui::confirm::show(&ctx, &mut bc.confirm),
+            _ => None,
+        };
+        if let Some(go) = branch_answer {
+            self.branch_answer(go);
+        }
         if self.add.is_some() {
             ui::add_project::show(self, &ctx, &mut actions);
         }
@@ -2416,6 +2620,16 @@ impl eframe::App for App {
         // The sessions end with their terminals. Anything else they started (a browser
         // opened for a login) should stay open after a normal exit.
         blaze_term::keep_other_programs_on_exit();
+    }
+}
+
+/// What the user calls a branch folder: its branch, or its folder's name when detached.
+fn folder_name(folder: &BranchFolder) -> String {
+    match &folder.branch {
+        Some(branch) => branch.clone(),
+        None => (folder.path.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| folder.label().to_owned()),
     }
 }
 
