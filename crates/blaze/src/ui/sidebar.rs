@@ -449,6 +449,7 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         &app.search,
         data.and_then(|d| d.branch.as_deref()),
         &app.message_search.found,
+        data.map(|d| d.folders.as_slice()).unwrap_or(&[]),
     );
     let loaded = data.is_some_and(|d| d.loaded);
     let selected = app.selected_session(&project.id).map(str::to_owned);
@@ -598,7 +599,12 @@ fn session_row(
         When::Started(at) => started(local(at)),
         When::LastActive(at) => session_when(local(at), local(SystemTime::now())),
     };
-    let meta = meta_text(row.branch.as_deref(), &when, row.matches);
+    let meta = meta_text(
+        row.branch.as_deref(),
+        row.folder_branch.is_some(),
+        &when,
+        row.matches,
+    );
     let mut meta_width = width;
     let mut cost_rect = None;
     if let Some((u, cost)) = usage.and_then(|u| Some((u, crate::usage_text::short(u)?))) {
@@ -651,8 +657,9 @@ fn session_row(
 
 /// A row's grey line: "main · today 11:05", with " · 3 matches" when a message search
 /// found it.
-fn meta_text(branch: Option<&str>, when: &str, matches: usize) -> String {
+fn meta_text(branch: Option<&str>, own_folder: bool, when: &str, matches: usize) -> String {
     let mut meta = match branch {
+        Some(branch) if own_folder => format!("⎇ {branch} · {when}"),
         Some(branch) => format!("{branch} · {when}"),
         None => when.to_owned(),
     };
@@ -730,6 +737,18 @@ mod tests {
 
     /// Each half has a painted icon (`</>` and `>_`) in its label's color.
     #[test]
+    fn a_branch_folder_row_shows_the_branch_mark() {
+        assert_eq!(
+            meta_text(Some("fix-login"), true, "today 11:05", 0),
+            "⎇ fix-login · today 11:05"
+        );
+        assert_eq!(
+            meta_text(Some("main"), false, "today 10:02", 0),
+            "main · today 10:02"
+        );
+    }
+
+    #[test]
     fn the_switch_has_an_icon_on_each_side() {
         for pref in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
             for shown in [Mode::Code, Mode::Ssh] {
@@ -771,6 +790,7 @@ mod tests {
                 finished,
                 matches: 0,
                 snippet: None,
+                folder_branch: None,
             };
             let mut t = None;
             let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
@@ -925,6 +945,7 @@ mod tests {
             finished: false,
             matches: 0,
             snippet: None,
+            folder_branch: None,
         }
     }
 
@@ -962,6 +983,7 @@ mod tests {
             finished: false,
             matches: 0,
             snippet: None,
+            folder_branch: None,
         };
         let mut right = 0.0;
         let shapes = crate::testutil::shapes(egui::ThemePreference::Dark, |ui| {
@@ -1014,10 +1036,10 @@ mod tests {
     #[test]
     fn a_message_row_names_its_match_count() {
         assert_eq!(
-            meta_text(Some("main"), "today 11:05", 3),
+            meta_text(Some("main"), false, "today 11:05", 3),
             "main · today 11:05 · 3 matches"
         );
-        assert!(meta_text(Some("main"), "today 11:05", 1).ends_with("· 1 match"));
-        assert_eq!(meta_text(None, "today 11:05", 0), "today 11:05");
+        assert!(meta_text(Some("main"), false, "today 11:05", 1).ends_with("· 1 match"));
+        assert_eq!(meta_text(None, false, "today 11:05", 0), "today 11:05");
     }
 }

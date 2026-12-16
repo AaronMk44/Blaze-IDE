@@ -16,6 +16,7 @@ use crate::external;
 use crate::files::find::FindBar;
 use crate::files::project::{ProjectFiles, Refresh, Tab};
 use crate::git::state::{GitAction, RepoState};
+use crate::git::worktree::{BranchFolder, CantBranch};
 use crate::launch::{Launch, LaunchMode, find_claude};
 use crate::memory::MemoryMeter;
 use crate::message_search::MessageSearch;
@@ -44,7 +45,6 @@ use crate::{theme, ui};
 /// Wait this long after the last keystroke in the Folder field before checking it.
 const DETECT_DELAY: Duration = Duration::from_millis(250);
 
-#[derive(Default)]
 pub struct ProjectSessions {
     /// Newest first.
     pub list: Vec<SessionMeta>,
@@ -54,6 +54,24 @@ pub struct ProjectSessions {
     pub missing: bool,
     /// A new number each time a list arrives.
     pub stamp: u64,
+    /// Its branch folders (git worktrees), not counting ones that are projects of their own.
+    pub folders: Vec<BranchFolder>,
+    /// Whether it can have branch folders, and why not.
+    pub can_branch: Result<(), CantBranch>,
+}
+
+impl Default for ProjectSessions {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            branch: None,
+            loaded: false,
+            missing: false,
+            stamp: 0,
+            folders: Vec::new(),
+            can_branch: Err(CantBranch::NotARepo),
+        }
+    }
 }
 
 /// A `claude` process Blaze started, running or ended.
@@ -641,6 +659,8 @@ impl App {
                     sessions,
                     branch,
                     exists,
+                    folders,
+                    can_branch,
                 } => {
                     if let Some(p) = self.cfg.projects.iter().find(|p| p.path == project) {
                         self.stamps += 1;
@@ -650,6 +670,8 @@ impl App {
                             loaded: true,
                             missing: !exists,
                             stamp: self.stamps,
+                            folders,
+                            can_branch,
                         };
                         self.sessions.insert(p.id.clone(), entry);
                     }

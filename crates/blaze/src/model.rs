@@ -7,7 +7,10 @@ use std::time::SystemTime;
 use blaze_sessions::SessionMeta;
 use blaze_sessions::messages::FileMatches;
 
+use blaze_sessions::paths::same_path;
+
 use crate::files::find::excerpt;
+use crate::git::worktree::BranchFolder;
 
 /// Characters kept before a snippet's match, so it shows in a narrow sidebar.
 const SNIPPET_LEAD: usize = 15;
@@ -52,6 +55,8 @@ pub struct Row {
     pub matches: usize,
     /// The first matching message, cut to one line, with where the matches are.
     pub snippet: Option<(String, Vec<Range<usize>>)>,
+    /// The branch of the branch folder the session works in (None: the project folder).
+    pub folder_branch: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -74,7 +79,14 @@ pub fn session_rows(
     query: &str,
     project_branch: Option<&str>,
     found: &HashMap<String, FileMatches>,
+    folders: &[BranchFolder],
 ) -> Rows {
+    let folder_branch = |s: &SessionMeta| {
+        folders
+            .iter()
+            .find(|f| same_path(&f.path, &s.cwd))
+            .map(|f| f.label().to_owned())
+    };
     let q = query.trim().to_lowercase();
     let branch = project_branch.map(str::to_owned);
 
@@ -85,13 +97,16 @@ pub fn session_rows(
                 id: s.id.clone(),
                 title: s.title.clone(),
                 preview: Some(s.first_message.clone()),
-                branch: s.git_branch.clone().or_else(|| branch.clone()),
+                branch: folder_branch(s)
+                    .or_else(|| s.git_branch.clone())
+                    .or_else(|| branch.clone()),
                 when: When::Started(l.started),
                 running: true,
                 needs_you: l.needs_you,
                 finished: l.finished,
                 matches: 0,
                 snippet: None,
+                folder_branch: folder_branch(s),
             },
             Some(_) => continue,
             None if q.is_empty() || l.title.to_lowercase().contains(&q) => Row {
@@ -105,6 +120,7 @@ pub fn session_rows(
                 finished: l.finished,
                 matches: 0,
                 snippet: None,
+                folder_branch: None,
             },
             None => continue,
         };
@@ -119,13 +135,14 @@ pub fn session_rows(
             id: s.id.clone(),
             title: s.title.clone(),
             preview: None,
-            branch: s.git_branch.clone(),
+            branch: folder_branch(s).or_else(|| s.git_branch.clone()),
             when: When::LastActive(s.last_activity),
             running: false,
             needs_you: false,
             finished: false,
             matches: 0,
             snippet: None,
+            folder_branch: folder_branch(s),
         })
         .collect();
 
@@ -143,7 +160,7 @@ pub fn session_rows(
                 id: s.id.clone(),
                 title: s.title.clone(),
                 preview: None,
-                branch: s.git_branch.clone(),
+                branch: folder_branch(s).or_else(|| s.git_branch.clone()),
                 when: When::LastActive(s.last_activity),
                 running: is_running(&s.id),
                 needs_you: false,
@@ -153,6 +170,7 @@ pub fn session_rows(
                     .hits
                     .first()
                     .map(|h| snippet(&h.text, &h.ranges, SNIPPET_CHARS)),
+                folder_branch: folder_branch(s),
             });
         }
     }
@@ -253,13 +271,30 @@ mod tests {
     }
 
     #[test]
+    fn rows_mark_sessions_in_a_branch_folder() {
+        let mut b = meta("b", "B", "b", 5);
+        b.cwd = PathBuf::from("/code/app.worktrees/fix-login");
+        let s = [meta("a", "A", "a", 30), b];
+        let folders = [crate::git::worktree::BranchFolder {
+            path: PathBuf::from("/code/app.worktrees/fix-login"),
+            branch: Some("fix-login".into()),
+            locked: false,
+            gone: false,
+        }];
+        let rows = session_rows(&s, &[], "", None, &HashMap::new(), &folders);
+        let row = |id: &str| rows.earlier.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(row("b").folder_branch.as_deref(), Some("fix-login"));
+        assert_eq!(row("a").folder_branch, None);
+    }
+
+    #[test]
     fn earlier_is_newest_activity_first() {
         let s = [
             meta("a", "A", "a", 30),
             meta("b", "B", "b", 5),
             meta("c", "C", "c", 60),
         ];
-        let rows = session_rows(&s, &[], "", None, &HashMap::new());
+        let rows = session_rows(&s, &[], "", None, &HashMap::new(), &[]);
         assert!(rows.running.is_empty());
         assert_eq!(ids(&rows.earlier), ["b", "a", "c"]);
         assert_eq!(rows.earlier[0].when, When::LastActive(s[1].last_activity));
@@ -281,7 +316,7 @@ mod tests {
             started,
             title: "ignored",
         }];
-        let rows = session_rows(&s, &live, "", None, &HashMap::new());
+        let rows = session_rows(&s, &live, "", None, &HashMap::new(), &[]);
         assert_eq!(ids(&rows.running), ["a"]);
         assert_eq!(ids(&rows.earlier), ["b"]);
         let r = &rows.running[0];
@@ -312,7 +347,7 @@ mod tests {
                 title: "",
             },
         ];
-        let rows = session_rows(&s, &live, "", None, &HashMap::new());
+        let rows = session_rows(&s, &live, "", None, &HashMap::new(), &[]);
         assert!(rows.running[0].finished);
         assert_eq!(ids(&rows.earlier), ["b"]);
         assert!(rows.earlier.iter().all(|r| !r.finished));
@@ -339,7 +374,7 @@ mod tests {
                 title: "New session",
             },
         ];
-        let rows = session_rows(&s, &live, "", None, &HashMap::new());
+        let rows = session_rows(&s, &live, "", None, &HashMap::new(), &[]);
         assert!(rows.running.iter().all(|r| r.needs_you), "{rows:?}");
     }
 
@@ -353,7 +388,7 @@ mod tests {
             started: ago(0),
             title: "New session",
         }];
-        let rows = session_rows(&[], &live, "", Some("dev"), &HashMap::new());
+        let rows = session_rows(&[], &live, "", Some("dev"), &HashMap::new(), &[]);
         assert_eq!(rows.running[0].title, "New session");
         assert_eq!(rows.running[0].branch.as_deref(), Some("dev"));
         assert_eq!(rows.running[0].preview, None);
@@ -380,7 +415,7 @@ mod tests {
                 title: "New session",
             },
         ];
-        let rows = session_rows(&s, &live, "", None, &HashMap::new());
+        let rows = session_rows(&s, &live, "", None, &HashMap::new(), &[]);
         assert!(rows.running.is_empty());
         assert_eq!(ids(&rows.earlier), ["a"]);
         assert!(!rows.earlier[0].running);
@@ -406,7 +441,7 @@ mod tests {
                 title: "New",
             },
         ];
-        let rows = session_rows(&[], &live, "", None, &HashMap::new());
+        let rows = session_rows(&[], &live, "", None, &HashMap::new(), &[]);
         assert_eq!(ids(&rows.running), ["new", "old"]);
     }
 
@@ -434,13 +469,13 @@ mod tests {
                 title: "New session",
             },
         ];
-        let rows = session_rows(&s, &live, "SQLX", None, &HashMap::new());
+        let rows = session_rows(&s, &live, "SQLX", None, &HashMap::new(), &[]);
         assert_eq!(ids(&rows.running), ["a"]);
         assert!(rows.earlier.is_empty());
-        let rows = session_rows(&s, &live, "refunds", None, &HashMap::new());
+        let rows = session_rows(&s, &live, "refunds", None, &HashMap::new(), &[]);
         assert!(rows.running.is_empty());
         assert_eq!(ids(&rows.earlier), ["b"]);
-        let rows = session_rows(&s, &live, "new sess", None, &HashMap::new());
+        let rows = session_rows(&s, &live, "new sess", None, &HashMap::new(), &[]);
         assert_eq!(ids(&rows.running), ["n"]);
     }
 
@@ -472,7 +507,7 @@ mod tests {
             meta("b", "Tidy CSS", "b", 5),
         ];
         let f = found(&[("b", 3, "there is a bug in the footer")]);
-        let rows = session_rows(&s, &[], "bug", None, &f);
+        let rows = session_rows(&s, &[], "bug", None, &f, &[]);
         assert!(rows.earlier.is_empty());
         assert_eq!(ids(&rows.in_messages), ["b"]);
         let b = &rows.in_messages[0];
@@ -486,7 +521,7 @@ mod tests {
     fn a_title_match_stays_in_its_group_even_with_message_hits() {
         let s = [meta("a", "Login page", "a", 30)];
         let f = found(&[("a", 2, "the login bug")]);
-        let rows = session_rows(&s, &[], "login", None, &f);
+        let rows = session_rows(&s, &[], "login", None, &f, &[]);
         assert_eq!(ids(&rows.earlier), ["a"]);
         assert!(rows.in_messages.is_empty());
     }
@@ -499,7 +534,7 @@ mod tests {
             meta("c", "C", "c", 5),
         ];
         let f = found(&[("a", 1, "bug"), ("c", 1, "bug")]);
-        let rows = session_rows(&s, &[], "bug", None, &f);
+        let rows = session_rows(&s, &[], "bug", None, &f, &[]);
         assert_eq!(ids(&rows.in_messages), ["c", "a"]);
     }
 
@@ -552,7 +587,7 @@ mod tests {
             })
             .collect();
         let start = std::time::Instant::now();
-        let rows = session_rows(&s, &[], "bug", None, &f);
+        let rows = session_rows(&s, &[], "bug", None, &f, &[]);
         let took = start.elapsed();
         assert_eq!(rows.in_messages.len(), 1_500);
         assert!(

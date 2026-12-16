@@ -9,6 +9,7 @@ use blaze_sessions::{HistoryFolder, SessionIndex, SessionMeta};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use notify::{RecursiveMode, Watcher};
 
+use crate::git::worktree::{BranchFolder, CantBranch, branch_folders, can_branch};
 use crate::project_info;
 
 pub enum Cmd {
@@ -30,6 +31,10 @@ pub enum Event {
         branch: Option<String>,
         /// False when the folder was deleted or moved.
         exists: bool,
+        /// Its branch folders (not the ones that are projects of their own).
+        folders: Vec<BranchFolder>,
+        /// Whether it can have branch folders.
+        can_branch: Result<(), CantBranch>,
     },
     History(Vec<HistoryFolder>),
     Detected(Detection),
@@ -85,6 +90,46 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 /// Re-list everything this often anyway, in case the watcher missed something.
 const SAFETY_REFRESH: Duration = Duration::from_secs(30);
 
+/// What one project's list held: sessions, branch, folder exists, branch folders, can branch.
+type Listed = (
+    Vec<SessionMeta>,
+    Option<String>,
+    bool,
+    Vec<BranchFolder>,
+    Result<(), CantBranch>,
+);
+
+/// A project's branch folders, without the ones that are tracked projects of their own.
+fn folders_of(project: &Path, tracked: &[PathBuf]) -> Vec<BranchFolder> {
+    branch_folders(project)
+        .into_iter()
+        .filter(|f| {
+            !tracked
+                .iter()
+                .any(|t| blaze_sessions::paths::same_path(t, &f.path))
+        })
+        .collect()
+}
+
+/// A project's sessions, its own and its branch folders', newest first, and the folders.
+fn listing(
+    index: &mut SessionIndex,
+    project: &Path,
+    tracked: &[PathBuf],
+) -> (Vec<SessionMeta>, Vec<BranchFolder>) {
+    let folders = folders_of(project, tracked);
+    let mut sessions = index.list_sessions(project);
+    for folder in folders.iter().filter(|f| !f.gone) {
+        sessions.extend(index.list_sessions(&folder.path));
+    }
+    sessions.sort_by(|a, b| {
+        b.last_activity
+            .cmp(&a.last_activity)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    (sessions, folders)
+}
+
 struct Worker {
     ctx: egui::Context,
     root: Option<PathBuf>,
@@ -92,7 +137,7 @@ struct Worker {
     tx: Sender<Event>,
     tracked: Vec<PathBuf>,
     /// What the UI last got per project, so unchanged lists aren't sent again.
-    sent: HashMap<PathBuf, (Vec<SessionMeta>, Option<String>, bool)>,
+    sent: HashMap<PathBuf, Listed>,
     history_open: bool,
 }
 
@@ -164,19 +209,26 @@ impl Worker {
     /// Re-list every tracked project; send the ones that changed.
     fn refresh(&mut self) {
         for project in self.tracked.clone() {
-            let sessions = self
-                .index
-                .as_mut()
-                .map(|i| i.list_sessions(&project))
-                .unwrap_or_default();
+            let (sessions, folders) = match self.index.as_mut() {
+                Some(index) => listing(index, &project, &self.tracked),
+                None => (Vec::new(), folders_of(&project, &self.tracked)),
+            };
             let branch = project_info::git_branch(&project);
-            let now = (sessions, branch, project.is_dir());
+            let now: Listed = (
+                sessions,
+                branch,
+                project.is_dir(),
+                folders,
+                can_branch(&project),
+            );
             if self.sent.get(&project) != Some(&now) {
                 self.send(Event::Sessions {
                     project: project.clone(),
                     sessions: now.0.clone(),
                     branch: now.1.clone(),
                     exists: now.2,
+                    folders: now.3.clone(),
+                    can_branch: now.4,
                 });
                 self.sent.insert(project, now);
             }
@@ -282,6 +334,80 @@ mod tests {
                 _ => continue,
             }
         }
+    }
+
+    /// The next list for `project`: its sessions and branch folders.
+    fn next_listing(
+        w: &SessionWorker,
+        project: &Path,
+    ) -> (Vec<SessionMeta>, Vec<crate::git::worktree::BranchFolder>) {
+        loop {
+            if let Event::Sessions {
+                project: p,
+                sessions,
+                folders,
+                ..
+            } = w.rx.recv_timeout(WAIT).expect("an event")
+                && p == project
+            {
+                return (sessions, folders);
+            }
+        }
+    }
+
+    /// `app` as a main checkout with one branch folder `f` on `fix-login`, laid out the way git
+    /// lays it out (forward slashes in `gitdir`, as git writes them on Windows too).
+    fn with_branch_folder(app: &Path, f: &Path) {
+        let record = app.join(".git").join("worktrees").join("fix");
+        fs::create_dir_all(&record).unwrap();
+        let gitdir = f.join(".git").to_string_lossy().replace('\\', "/");
+        fs::write(record.join("gitdir"), format!("{gitdir}\n")).unwrap();
+        fs::write(record.join("HEAD"), "ref: refs/heads/fix-login\n").unwrap();
+        fs::write(f.join(".git"), format!("gitdir: {}\n", record.display())).unwrap();
+    }
+
+    /// Canonical `app` and `app.worktrees/fix-login` under `t`, both made.
+    fn app_and_folder(t: &TempDir) -> (PathBuf, PathBuf) {
+        let app = t.path().join("app");
+        let f = t.path().join("app.worktrees").join("fix-login");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&f).unwrap();
+        let app = project_info::canonical(&app).unwrap();
+        let f = project_info::canonical(&f).unwrap();
+        with_branch_folder(&app, &f);
+        (app, f)
+    }
+
+    #[test]
+    fn a_projects_branch_folder_sessions_are_listed_with_it() {
+        let t = TempDir::new("worker-branches");
+        let root = t.path().join("projects");
+        let (app, f) = app_and_folder(&t);
+        write_session(&root, &app, "s1", "main work");
+        write_session(&root, &f, "s2", "branch work");
+        let w = spawn(egui::Context::default(), Some(root));
+        w.tx.send(Cmd::Track(vec![app.clone()])).unwrap();
+        let (sessions, folders) = next_listing(&w, &app);
+        let mut ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["s1", "s2"]);
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].branch.as_deref(), Some("fix-login"));
+    }
+
+    #[test]
+    fn a_branch_folder_that_is_its_own_project_is_not_listed_twice() {
+        let t = TempDir::new("worker-branch-project");
+        let root = t.path().join("projects");
+        let (app, f) = app_and_folder(&t);
+        write_session(&root, &app, "s1", "main work");
+        write_session(&root, &f, "s2", "branch work");
+        let w = spawn(egui::Context::default(), Some(root));
+        w.tx.send(Cmd::Track(vec![app.clone(), f.clone()])).unwrap();
+        let (sessions, folders) = next_listing(&w, &app);
+        assert!(folders.is_empty(), "{folders:?}");
+        let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["s1"]);
     }
 
     fn next_detection(w: &SessionWorker) -> Detection {
