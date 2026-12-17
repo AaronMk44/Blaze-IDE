@@ -21,9 +21,9 @@ of program for that. Blaze is built for just this way of working.
   question, it gets a **needs you** badge. The window title counts them. When a session you
   aren't looking at needs you or finishes its work, the taskbar flashes and a desktop
   notification says which one; click it to go there.
-- **Review, don't edit.** Claude does the editing. Blaze shows the project's files, marks what
-  changed, and previews images, PDFs, CSV, Word and PowerPoint files. The viewer is
-  read-only on purpose.
+- **Review first, fix small things.** Claude does most of the editing. Blaze shows the
+  project's files, marks what changed, and previews images, PDFs, CSV, Word and PowerPoint
+  files. For a small fix, click **✎ Edit** and type it in Blaze.
 
 ## What you get
 
@@ -90,9 +90,35 @@ prints a made-up conversation, not Claude Code itself.
 - Light and dark: the button at the right of the footer switches System → Light → Dark.
   System follows your Windows setting. The choice is saved as `theme` under `[ui]` in
   `config.toml`. The terminal stays dark in both.
-- Closing the window while sessions run or SSH servers are connected asks first. It says what
-  would end. **Keep working** is the default (Enter and Esc keep Blaze open); only a click on
-  the red **Exit** closes it. With nothing running, Blaze closes at once.
+- Closing the window while sessions run, SSH servers are connected or files have unsaved
+  changes asks first. It says what would end and which files aren't saved. **Keep working** is
+  the default (Enter and Esc keep Blaze open). With unsaved files it also offers **Save all and
+  exit**; only a click on the red **Exit** (or **Exit without saving**) closes at once. With
+  nothing running and nothing unsaved, Blaze closes at once.
+
+### Editing in Blaze
+
+Claude does most of the editing. For a small fix you don't need another editor.
+
+- Click **✎ Edit** at the top right of a code tab (or in the bar of a Markdown, CSV or SVG tab),
+  choose **Edit in Blaze** in a file's right-click menu, or use the command palette. The tab
+  becomes an editor, at the line you were looking at.
+- Ctrl+S (or **Save**) writes the file. Until then the tab name has a **●** in front and the bar
+  says "unsaved changes". There is no auto-save.
+- Tab indents with the file's own indent (spaces or a tab), Shift+Tab outdents, Enter keeps the
+  indent. Ctrl+Z undoes, Ctrl+F finds. Right-click for Cut, Copy, Paste and Select all.
+- Blaze keeps the file's line endings (LF or CRLF) and its UTF-8 byte order mark.
+- When Claude or another program changes the file while you edit: with nothing unsaved the
+  editor takes the new text quietly. With unsaved changes a bar offers **Load theirs** or
+  **Keep mine** (Ctrl+Z after Load theirs brings your text back). Saving over a change made on
+  disk asks first.
+- **Done** goes back to the viewer. Done, closing the tab or closing Blaze with unsaved changes
+  asks whether to save. Removing a project or branch folder waits until its files are saved
+  or closed. Commit and Merge say that they use what's saved on disk.
+- "Add lines to Claude" and "Open in your editor" are greyed while the file has unsaved
+  changes, because Claude reads the file on disk.
+- Blaze edits UTF-8 text up to 512 KB. Bigger files and other encodings open in your editor
+  instead.
 
 ### Git tab
 
@@ -182,6 +208,7 @@ Ctrl is Cmd on macOS.
 | Ctrl+1 … Ctrl+9 | Switch to project 1 … 9 |
 | Ctrl+B | Show or hide the files panel (the snippets panel in SSH mode) |
 | Ctrl+W | Close the code tab in front |
+| Ctrl+S | Save the code tab in front, while it has unsaved changes |
 | Ctrl+Shift+F | Find in files, or in the scrollback of the terminal that has the keyboard |
 | Ctrl+F | Find in the code tab in front, or the one under the mouse (Enter / Shift+Enter, Esc) |
 | Ctrl+Shift+[ / ] | Previous / next running session, across projects |

@@ -750,7 +750,8 @@ fn missing_folder(app: &App, ui: &mut Ui, project: &Project, actions: &mut Vec<A
                     .color(t.text_faint),
             );
             ui.add_space(16.0);
-            if app.running_in(&project.id) == 0
+            let unsaved = app.unsaved_in_project(&project.id);
+            if crate::ui::sidebar::remove_block(app.running_in(&project.id), unsaved).is_none()
                 && outlined_button(ui, "Remove from Blaze")
                     .on_hover_text("Blaze forgets the project. No files are deleted.")
                     .clicked()

@@ -45,7 +45,21 @@ fn keys_id() -> Id {
     Id::unique("git_list_keys")
 }
 
-pub fn show(ui: &mut Ui, panel: &mut GitPanel, actions: &mut Vec<GitAction>) {
+/// The line above the commit box while `n` files have unsaved changes in Blaze.
+pub fn unsaved_line(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(
+            "! 1 file has unsaved changes in Blaze. Commit uses what's saved on disk.".to_owned(),
+        ),
+        n => Some(format!(
+            "! {n} files have unsaved changes in Blaze. Commit uses what's saved on disk."
+        )),
+    }
+}
+
+/// The Git tab. `unsaved`: files of this folder with unsaved changes in Blaze.
+pub fn show(ui: &mut Ui, panel: &mut GitPanel, unsaved: usize, actions: &mut Vec<GitAction>) {
     match panel.repo {
         RepoState::Loading => return note(ui, "Loading…"),
         RepoState::NotARepo => return note(ui, "This project isn't in a git repository."),
@@ -78,7 +92,7 @@ pub fn show(ui: &mut Ui, panel: &mut GitPanel, actions: &mut Vec<GitAction>) {
         .data_mut(|d| d.remove_temp::<bool>(keys_id()))
         .unwrap_or(false);
     let stepped = match panel.view {
-        View::Changes => changes(ui, panel, follow, actions),
+        View::Changes => changes(ui, panel, follow, unsaved, actions),
         View::History => history(ui, panel, follow, actions),
         View::Branches => {
             branches(ui, panel, actions);
@@ -269,7 +283,13 @@ fn banner(ui: &mut Ui, panel: &GitPanel, actions: &mut Vec<GitAction>) {
 // ----- Changes -----
 
 /// STAGED and CHANGES, with the commit box below. Returns whether ↑ or ↓ was pressed on a row.
-fn changes(ui: &mut Ui, panel: &mut GitPanel, follow: bool, actions: &mut Vec<GitAction>) -> bool {
+fn changes(
+    ui: &mut Ui,
+    panel: &mut GitPanel,
+    follow: bool,
+    unsaved: usize,
+    actions: &mut Vec<GitAction>,
+) -> bool {
     if panel.status.staged.is_empty() && panel.status.unstaged.is_empty() {
         note(ui, "No changes. Everything is committed.");
         return false;
@@ -325,7 +345,14 @@ fn changes(ui: &mut Ui, panel: &mut GitPanel, follow: bool, actions: &mut Vec<Gi
     divider(ui);
     Frame::new()
         .inner_margin(Margin::symmetric(PAD as i8, 10))
-        .show(ui, |ui| commit_box(ui, panel, actions));
+        .show(ui, |ui| {
+            if let Some(line) = unsaved_line(unsaved) {
+                let t = colors(ui);
+                ui.label(RichText::new(line).color(t.error));
+                ui.add_space(6.0);
+            }
+            commit_box(ui, panel, actions)
+        });
     let height = ui.cursor().top() - top;
     ui.data_mut(|d| d.insert_temp(box_id, height));
     stepped
@@ -985,7 +1012,7 @@ mod tests {
     fn draw(p: &mut GitPanel) -> Vec<(String, Pos2)> {
         let mut actions = Vec::new();
         texts(&shapes(egui::ThemePreference::Dark, |ui| {
-            show(ui, p, &mut actions)
+            show(ui, p, 0, &mut actions)
         }))
     }
 
@@ -1110,7 +1137,7 @@ mod tests {
             if let Some(focus) = focus {
                 ui.memory_mut(|m| m.request_focus(focus));
             }
-            show(ui, p, &mut actions)
+            show(ui, p, 0, &mut actions)
         })
         .textures_delta
         .clear();
@@ -1258,7 +1285,7 @@ mod tests {
         let mut actions = Vec::new();
         let mut last = Vec::new();
         for _ in 0..4 {
-            let mut out = ctx.run_ui(input(), |ui| show(ui, &mut p, &mut actions));
+            let mut out = ctx.run_ui(input(), |ui| show(ui, &mut p, 0, &mut actions));
             out.textures_delta.clear();
             last = out.shapes.into_iter().map(|s| s.shape).collect();
         }
@@ -1286,5 +1313,18 @@ mod tests {
             .expect("the message box's hint");
         let below = button.center().y - hint.top();
         assert!(below < 100.0, "button is {below} px under the box's top");
+    }
+
+    #[test]
+    fn commit_warns_about_unsaved_files() {
+        assert_eq!(unsaved_line(0), None);
+        assert_eq!(
+            unsaved_line(1).as_deref(),
+            Some("! 1 file has unsaved changes in Blaze. Commit uses what's saved on disk.")
+        );
+        assert_eq!(
+            unsaved_line(2).as_deref(),
+            Some("! 2 files have unsaved changes in Blaze. Commit uses what's saved on disk.")
+        );
     }
 }

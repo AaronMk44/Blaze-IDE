@@ -400,9 +400,10 @@ fn project_row(
             actions.push(Action::OpenNewBranch(project.id.clone()));
             ui.close();
         }
+        let block = remove_block(running, app.unsaved_in_project(&project.id));
         let remove = ui
-            .add_enabled(running == 0, Button::new("Remove from Blaze"))
-            .on_disabled_hover_text("Stop its running sessions first")
+            .add_enabled(block.is_none(), Button::new("Remove from Blaze"))
+            .on_disabled_hover_text(block.unwrap_or_default())
             .on_hover_text("Blaze forgets the project. No files are deleted.");
         if remove.clicked() {
             actions.push(Action::RemoveProject(project.id.clone()));
@@ -410,6 +411,17 @@ fn project_row(
         }
     });
     response.on_hover_text(display_path(&project.path, app.home.as_deref()));
+}
+
+/// Why "Remove from Blaze" is greyed, if it is: running sessions, then unsaved files.
+pub fn remove_block(running: usize, unsaved: usize) -> Option<&'static str> {
+    if running > 0 {
+        Some("Stop its running sessions first")
+    } else if unsaved > 0 {
+        Some("Save or close its unsaved files first")
+    } else {
+        None
+    }
 }
 
 /// A click on a project row: the open project's row shows its project screen, another
@@ -1124,5 +1136,15 @@ mod tests {
         );
         assert!(meta_text(Some("main"), false, "today 11:05", 1).ends_with("· 1 match"));
         assert_eq!(meta_text(None, false, "today 11:05", 0), "today 11:05");
+    }
+
+    #[test]
+    fn remove_is_blocked_by_unsaved_files() {
+        assert_eq!(
+            remove_block(0, 1),
+            Some("Save or close its unsaved files first")
+        );
+        assert_eq!(remove_block(1, 1), Some("Stop its running sessions first"));
+        assert_eq!(remove_block(0, 0), None);
     }
 }

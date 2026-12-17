@@ -304,6 +304,8 @@ pub enum Action {
     Git(GitAction),
     /// "Close Blaze?": close anyway, ending what runs.
     ConfirmExit,
+    /// "Close Blaze?": save every unsaved file, then close once all saves worked.
+    SaveAllAndExit,
     /// Show or hide the right panel (files; snippets in SSH mode).
     ToggleFiles,
     /// Close the tab in front of the files panel, while the panel is shown.
@@ -404,6 +406,8 @@ pub struct App {
     pub focus_keep_working: bool,
     /// Exit was clicked: let the next close through.
     allow_close: bool,
+    /// "Save all and exit" was clicked: close once every save has worked.
+    exit_after_save: bool,
     /// Project folders the files worker watches now.
     watching: Vec<PathBuf>,
     /// The "needs you" count in the window title.
@@ -495,6 +499,7 @@ impl App {
             close_prompt: false,
             focus_keep_working: false,
             allow_close: false,
+            exit_after_save: false,
             watching: Vec::new(),
             titled_waiting: 0,
             notifier: Notifier::new(ctx.clone()),
@@ -892,6 +897,7 @@ impl App {
                 ps.branch.as_deref(),
             ),
             running: self.running_in_folder(&folder.path),
+            unsaved: self.unsaved_in_folder(project_id, &folder.path),
             folder: folder.clone(),
         })
     }
@@ -1780,6 +1786,11 @@ impl App {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Action::SaveAllAndExit => {
+                self.close_prompt = false;
+                self.apply(ctx, Action::SaveAll);
+                self.exit_after_save = true;
+            }
         }
     }
 
@@ -1969,11 +1980,13 @@ impl App {
 
     // ----- Keyboard shortcuts -----
 
-    /// Closing the window with sessions running asks first ("Close Blaze?").
+    /// Closing the window with sessions running or files unsaved asks first ("Close Blaze?").
     fn hold_close(&mut self, ctx: &egui::Context) {
         let requested = ctx.input(|i| i.viewport().close_requested());
         let running = self.total_running() + self.ssh_connected_count();
-        if ui::close_prompt::hold_close(requested, self.allow_close, running) {
+        let unsaved = self.unsaved_names().len();
+        if ui::close_prompt::hold_close(requested, self.allow_close, running, unsaved) {
+            self.exit_after_save = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.close_prompt {
                 self.close_prompt = true;
@@ -2245,6 +2258,92 @@ impl App {
         }
     }
 
+    /// The names of every file with unsaved changes, in any project or folder.
+    pub fn unsaved_names(&self) -> Vec<String> {
+        let mut paths: Vec<PathBuf> = self
+            .files
+            .values()
+            .flat_map(ProjectFiles::unsaved)
+            .collect();
+        paths.sort();
+        paths
+            .iter()
+            .map(|p| {
+                p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Files with unsaved changes in project `id`, its branch folders included.
+    pub fn unsaved_in_project(&self, id: &str) -> usize {
+        let prefix = format!("{id}|");
+        self.files
+            .iter()
+            .filter(|(key, _)| *key == id || key.starts_with(&prefix))
+            .map(|(_, pf)| pf.unsaved().len())
+            .sum()
+    }
+
+    /// Files with unsaved changes in folder `folder` of project `id`.
+    fn unsaved_in_folder(&self, id: &str, folder: &Path) -> usize {
+        let Some(project) = self.cfg.project(id) else {
+            return 0;
+        };
+        self.files
+            .get(&files_key(id, &project.path, folder))
+            .map_or(0, |pf| pf.unsaved().len())
+    }
+
+    /// After "Save all and exit": close once every save worked. A save that failed, was
+    /// refused or asks first ("changed on disk") keeps Blaze open and shows that file.
+    fn tick_exit_after_save(&mut self, ctx: &egui::Context) {
+        if !self.exit_after_save {
+            return;
+        }
+        let saving = (self.files.values())
+            .flat_map(|pf| pf.open.values())
+            .filter(|f| matches!(&f.edit, Edit::On(ed) if ed.is_saving()))
+            .count();
+        let mut unsaved: Vec<(String, PathBuf)> = (self.files.iter())
+            .flat_map(|(key, pf)| pf.unsaved().into_iter().map(|p| (key.clone(), p)))
+            .collect();
+        unsaved.sort();
+        if ui::close_prompt::exit_now(true, saving, unsaved.len()) {
+            self.exit_after_save = false;
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if saving > 0 {
+            return;
+        }
+        self.exit_after_save = false;
+        if let Some((key, path)) = unsaved.into_iter().next() {
+            self.show_unsaved(ctx, &key, path);
+        }
+    }
+
+    /// Show `path`, a file of files state `key`: its project, in Code mode, its tab in front.
+    fn show_unsaved(&mut self, ctx: &egui::Context, key: &str, path: PathBuf) {
+        let project = key.split('|').next().unwrap_or(key).to_owned();
+        if self.cfg.ui.mode != Mode::Code {
+            self.apply(ctx, Action::SetMode(Mode::Code));
+        }
+        if self.cfg.ui.active_project.as_deref() != Some(project.as_str()) {
+            self.apply(ctx, Action::SelectProject(project));
+        }
+        if !self.cfg.ui.right_open {
+            self.cfg.ui.right_open = true;
+            self.cfg_dirty = true;
+        }
+        if let Some(pf) = self.files.get_mut(key) {
+            let _ = pf.open_file_at(path, None);
+        }
+    }
+
     /// Ask for colors for the shown files' editors once typing pauses, and wake up then.
     fn tick_edit_colors(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
@@ -2444,7 +2543,7 @@ impl App {
     }
 
     fn remove_project(&mut self, id: &str) {
-        if self.running_in(id) > 0 {
+        if ui::sidebar::remove_block(self.running_in(id), self.unsaved_in_project(id)).is_some() {
             return; // the menu item is disabled too
         }
         self.live.retain(|l| l.project != id);
@@ -2623,7 +2722,9 @@ impl App {
                     return;
                 }
                 let claude = self.claude_in_folder(&project.path) > 0;
-                let (text, warnings) = merge_text(&branch, &target, &project.name, &counts, claude);
+                let unsaved = self.unsaved_in_folder(&project_id, &f.path);
+                let (text, warnings) =
+                    merge_text(&branch, &target, &project.name, &counts, claude, unsaved);
                 let confirm = Confirm {
                     title: format!("Merge {branch} into {target}?"),
                     text,
@@ -2680,6 +2781,11 @@ impl App {
                 if self.running_in_folder(&bc.folder.path) > 0 {
                     self.notice =
                         Some("Stop the sessions and terminals in that folder first.".to_owned());
+                    return;
+                }
+                if self.unsaved_in_folder(&bc.project, &bc.folder.path) > 0 {
+                    self.notice =
+                        Some("Save or close the unsaved files in that folder first.".to_owned());
                     return;
                 }
                 // Windows can't delete a folder that is watched: stop showing and
@@ -2806,6 +2912,7 @@ impl eframe::App for App {
         for action in actions {
             self.apply(&ctx, action);
         }
+        self.tick_exit_after_save(&ctx);
         self.remember_tabs();
 
         if self.cfg_dirty {

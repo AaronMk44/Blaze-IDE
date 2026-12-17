@@ -472,7 +472,8 @@ impl TabViewer for CodeTabs<'_> {
             ),
             CodeTab::Git => {
                 let mut git = Vec::new();
-                crate::ui::git_tab::show(ui, self.git, &mut git);
+                let unsaved = self.open.values().filter(|f| f.is_dirty()).count();
+                crate::ui::git_tab::show(ui, self.git, unsaved, &mut git);
                 self.actions.extend(git.into_iter().map(Action::Git));
             }
             CodeTab::Diff => crate::ui::diff_view::show(ui, self.git.shown.as_ref()),

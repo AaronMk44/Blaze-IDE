@@ -764,7 +764,10 @@ pub fn show_questions(ctx: &egui::Context, files: &mut ProjectFiles, actions: &m
         .map(|(p, _)| p.clone())
         .collect();
     asking.sort();
+    // The question on screen last frame: a new one gives Cancel the keyboard.
+    let shown = Id::unique("editor-question");
     let Some(path) = asking.into_iter().next() else {
+        ctx.data_mut(|d| d.remove::<(PathBuf, Ask)>(shown));
         return;
     };
     let Some(ed) = files.open.get_mut(&path).and_then(OpenFile::editing) else {
@@ -777,9 +780,9 @@ pub fn show_questions(ctx: &egui::Context, files: &mut ProjectFiles, actions: &m
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    let seen = Id::unique(("editor-question", &path));
-    let first = ctx.data_mut(|d| d.get_temp::<bool>(seen).is_none());
-    ctx.data_mut(|d| d.insert_temp(seen, true));
+    let now = (path.clone(), ask);
+    let first = ctx.data(|d| d.get_temp::<(PathBuf, Ask)>(shown)) != Some(now.clone());
+    ctx.data_mut(|d| d.insert_temp(shown, now));
     let answered = match ask {
         Ask::SaveChanges(after) => match save_question(ctx, &name, first) {
             Some(SaveAnswer::Cancel) => {
@@ -826,7 +829,7 @@ pub fn show_questions(ctx: &egui::Context, files: &mut ProjectFiles, actions: &m
     };
     if answered {
         ed.focus = true;
-        ctx.data_mut(|d| d.remove::<bool>(seen));
+        ctx.data_mut(|d| d.remove::<(PathBuf, Ask)>(shown));
     }
 }
 
@@ -1477,5 +1480,46 @@ mod tests {
         tab_frame(&ctx, &font, &mut file, 1.4, vec![]);
         assert!(!file.find.open);
         assert!(ctx.memory(|m| m.has_focus(edit_id(Path::new(P)))));
+    }
+
+    #[test]
+    fn a_new_question_gives_cancel_the_keyboard_again() {
+        let (ctx, _font) = ready_ctx();
+        let mut files = ProjectFiles::new(PathBuf::from("/p"));
+        files.open.insert(PathBuf::from(P), open_editing("abc"));
+        let asking = |files: &mut ProjectFiles, ask| {
+            files
+                .open
+                .get_mut(Path::new(P))
+                .unwrap()
+                .editing()
+                .unwrap()
+                .ask = ask;
+        };
+        let mut actions = Vec::new();
+        let mut round = |files: &mut ProjectFiles, time| {
+            frame_at(&ctx, time, vec![], |ui| {
+                show_questions(ui.ctx(), files, &mut actions);
+            });
+        };
+        asking(&mut files, Some(Ask::SaveChanges(After::Done)));
+        round(&mut files, 1.0);
+        round(&mut files, 1.1);
+        assert!(
+            ctx.memory(|m| m.focused().is_some()),
+            "Cancel has the keyboard"
+        );
+        // The question went away without an answer here (the file was saved by Save all).
+        asking(&mut files, None);
+        round(&mut files, 1.2);
+        round(&mut files, 1.3);
+        assert!(ctx.memory(|m| m.focused().is_none()));
+        asking(&mut files, Some(Ask::SaveChanges(After::Close)));
+        round(&mut files, 1.4);
+        round(&mut files, 1.5);
+        assert!(
+            ctx.memory(|m| m.focused().is_some()),
+            "Cancel has the keyboard again"
+        );
     }
 }

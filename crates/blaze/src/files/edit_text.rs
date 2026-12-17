@@ -67,7 +67,7 @@ impl CantEdit {
 /// `EDIT_LIMIT` as people say it: "1 MB", "512 KB".
 fn limit_text() -> String {
     const MB: u64 = 1024 * 1024;
-    if EDIT_LIMIT % MB == 0 {
+    if EDIT_LIMIT.is_multiple_of(MB) {
         format!("{} MB", EDIT_LIMIT / MB)
     } else {
         format!("{} KB", EDIT_LIMIT / 1024)

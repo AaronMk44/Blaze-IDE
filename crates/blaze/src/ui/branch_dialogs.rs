@@ -74,6 +74,7 @@ pub fn merge_text(
     project_name: &str,
     counts: &Counts,
     claude_in_project: bool,
+    unsaved: usize,
 ) -> (String, Vec<String>) {
     let text = match counts.ahead {
         1 => format!("Its 1 commit goes into {target} in {project_name} (git merge {branch})."),
@@ -93,6 +94,16 @@ pub fn merge_text(
         warnings.push(format!(
             "Claude is working in {project_name}'s own folder; the merge changes files under it."
         ));
+    }
+    match unsaved {
+        0 => {}
+        1 => warnings.push(
+            "1 file in this folder has unsaved changes in Blaze. Merge uses what's saved on disk."
+                .to_owned(),
+        ),
+        n => warnings.push(format!(
+            "{n} files in this folder have unsaved changes in Blaze. Merge uses what's saved on disk."
+        )),
     }
     (text, warnings)
 }
@@ -180,6 +191,19 @@ pub struct FolderMenu {
     pub merge: Offer,
     /// Sessions and terminals running in the folder (Remove waits for them).
     pub running: usize,
+    /// Files in the folder with unsaved changes in Blaze (Remove waits for them too).
+    pub unsaved: usize,
+}
+
+/// Why Remove is greyed, if it is: running sessions first, then unsaved files.
+pub fn folder_remove_block(menu: &FolderMenu) -> Option<&'static str> {
+    if menu.running > 0 {
+        Some("Stop it first")
+    } else if menu.unsaved > 0 {
+        Some("Save or close its unsaved files first")
+    } else {
+        None
+    }
 }
 
 /// "New session here", "Merge into main…" and `remove` ("Remove…" or "Remove folder…"),
@@ -215,9 +239,10 @@ pub fn folder_buttons(
         actions.push(Action::AskMerge { project, folder });
         clicked = true;
     }
+    let block = folder_remove_block(menu);
     if ui
-        .add_enabled(menu.running == 0, Button::new(remove))
-        .on_disabled_hover_text("Stop it first")
+        .add_enabled(block.is_none(), Button::new(remove))
+        .on_disabled_hover_text(block.unwrap_or_default())
         .clicked()
     {
         let (project, folder) = ask(&menu.folder);
@@ -484,7 +509,7 @@ mod tests {
             merged: false,
             project_detached: false,
         };
-        let (t, warnings) = merge_text("fix-login", "main", "shop-app", &c, true);
+        let (t, warnings) = merge_text("fix-login", "main", "shop-app", &c, true, 0);
         assert_eq!(
             t,
             "Its 3 commits go into main in shop-app (git merge fix-login)."
@@ -501,7 +526,7 @@ mod tests {
             ahead: 1,
             ..Default::default()
         };
-        let (t, warnings) = merge_text("fix-login", "main", "shop-app", &one, false);
+        let (t, warnings) = merge_text("fix-login", "main", "shop-app", &one, false, 0);
         assert!(t.starts_with("Its 1 commit goes into main in shop-app (git merge fix-login)."));
         assert!(warnings.is_empty());
     }
@@ -688,6 +713,59 @@ mod tests {
         assert_eq!(
             start_lines("shop-app", &detached)[0].0,
             "Starts from shop-app's current commit (a1b2c3d Add cart page)"
+        );
+    }
+
+    #[test]
+    fn a_branch_folder_with_unsaved_files_cant_be_removed() {
+        let menu = |running, unsaved| FolderMenu {
+            project: "p1".into(),
+            folder: fix_login(false),
+            merge: Offer::Hidden,
+            running,
+            unsaved,
+        };
+        assert_eq!(
+            folder_remove_block(&menu(0, 1)),
+            Some("Save or close its unsaved files first")
+        );
+        assert_eq!(folder_remove_block(&menu(1, 1)), Some("Stop it first"));
+        assert_eq!(folder_remove_block(&menu(0, 0)), None);
+        let (ctx, _font) = crate::testutil::ready_ctx();
+        let mut actions = Vec::new();
+        let draw = |ui: &mut egui::Ui, actions: &mut Vec<Action>| {
+            folder_buttons(ui, &menu(0, 1), "Remove…", actions);
+        };
+        let shapes = crate::testutil::frame_at(&ctx, 1.0, vec![], |ui| draw(ui, &mut actions));
+        let at = crate::testutil::text_center(&shapes, "Remove…").unwrap();
+        crate::testutil::click(&ctx, at, |ui| draw(ui, &mut actions));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::AskRemove { .. })),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn merge_warns_about_unsaved_files() {
+        let c = Counts {
+            ahead: 1,
+            ..Default::default()
+        };
+        let (_, warnings) = merge_text("fix-login", "main", "shop-app", &c, false, 1);
+        assert_eq!(
+            warnings,
+            [
+                "1 file in this folder has unsaved changes in Blaze. Merge uses what's saved on disk."
+            ]
+        );
+        let (_, warnings) = merge_text("fix-login", "main", "shop-app", &c, false, 2);
+        assert_eq!(
+            warnings,
+            [
+                "2 files in this folder have unsaved changes in Blaze. Merge uses what's saved on disk."
+            ]
         );
     }
 }
