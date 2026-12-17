@@ -79,6 +79,9 @@ pub struct Editing {
     pub after_save: After,
     /// Put the cursor at the start of this line (1-based) and show it.
     pub goto: Option<u32>,
+    /// The text was replaced (a reload, Load theirs): put the cursor at the start of this
+    /// line, leaving the view and the keyboard where they are.
+    pub keep_line: Option<u32>,
     /// Give the editor the keyboard on the next frame.
     pub focus: bool,
     /// The cursor's line (1-based), kept up to date by the view.
@@ -128,6 +131,7 @@ impl Editing {
             generation: 0,
             base: Expect::Same(read.bytes),
             theirs: None,
+            keep_line: None,
             saving: None,
             edited_at: None,
             colored: None,
@@ -225,6 +229,8 @@ impl Editing {
                     DiskOutcome::Nothing
                 } else if !self.is_dirty() {
                     self.take(read);
+                    // Undo starts again: Ctrl+Z mustn't quietly take back their change.
+                    self.view_ready = false;
                     DiskOutcome::Reloaded
                 } else {
                     self.theirs = Some(Theirs::Text(read));
@@ -241,6 +247,9 @@ impl Editing {
                 self.disk = DiskState::Deleted;
                 DiskOutcome::Deleted
             }
+            // A read that failed (another program has the file open) says nothing about
+            // what's on disk: the next change reads again, and a save checks first.
+            Err(CantEdit::Error(_)) => DiskOutcome::Nothing,
             Err(_) if !self.is_dirty() => DiskOutcome::Unreadable,
             Err(_) => {
                 self.theirs = Some(Theirs::Unreadable);
@@ -270,7 +279,7 @@ impl Editing {
         self.generation += 1;
         // Colored again at once: nobody is typing.
         self.edited_at = None;
-        self.goto = Some(self.cursor_line);
+        self.keep_line = Some(self.cursor_line);
     }
 
     /// "Load theirs": take the disk's text, dropping the unsaved edits. False when the disk
@@ -498,7 +507,8 @@ mod tests {
         ed.goto = None;
         let generation = ed.generation;
         assert_eq!(ed.disk_read(Ok(read(b"new"))), DiskOutcome::Reloaded);
-        assert_eq!((ed.text.as_str(), ed.goto), ("new", Some(3)));
+        assert_eq!((ed.text.as_str(), ed.keep_line), ("new", Some(3)));
+        assert_eq!(ed.goto, None, "the view stays where it is");
         assert!(ed.generation > generation && !ed.is_dirty());
     }
 
@@ -576,6 +586,18 @@ mod tests {
         assert_eq!(ed.disk, DiskState::Same);
         ed.load_theirs();
         assert_eq!(ed.text, "old mine", "nothing of theirs left to load");
+    }
+
+    #[test]
+    fn a_passing_read_error_keeps_editing() {
+        // Another program has the file open while it writes: the next change reads again.
+        let locked = || Err(CantEdit::Error("The file is in use.".into()));
+        let mut clean = Editing::new(read(b"a"), None);
+        assert_eq!(clean.disk_read(locked()), DiskOutcome::Nothing);
+        let mut dirty = Editing::new(read(b"a"), None);
+        typed(&mut dirty, "b");
+        assert_eq!(dirty.disk_read(locked()), DiskOutcome::Nothing);
+        assert_eq!(dirty.disk, DiskState::Same);
     }
 
     #[test]

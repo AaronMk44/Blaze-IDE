@@ -276,7 +276,7 @@ pub fn body(
         changed = keys(ui, ed, &mut state);
     }
     let goto = ed.goto.take();
-    if let Some(line) = goto {
+    if let Some(line) = goto.or(ed.keep_line.take()) {
         let at = CCursor::new(line_start(&ed.text, line));
         state.cursor.set_char_range(Some(CCursorRange::one(at)));
     }
@@ -334,6 +334,8 @@ pub fn body(
                     .frame(Frame::NONE)
                     .margin(Margin::ZERO)
                     .event_filter(filter)
+                    // With no line picked, the cursor starts at the top, not the end.
+                    .cursor_at_end(false)
                     .desired_width(text_w)
                     .min_size(vec2(text_w, view.y))
                     .layouter(&mut layouter)
@@ -426,11 +428,24 @@ pub fn body(
             .rows
             .partition_point(|r| origin.y + r.rect().bottom() < pos.y)
             .min(galley.rows.len().saturating_sub(1));
-        let start: usize = galley.rows[..row]
-            .iter()
-            .map(|r| r.char_count_including_newline().0)
-            .sum();
-        let end = start + galley.rows[row].char_count_including_newline().0;
+        // Shift+click: every line from the last plain click's line to this one.
+        let anchor_id = id.with("gutter-anchor");
+        let shift = ui.input(|i| i.modifiers.shift);
+        let anchor = match ctx.data(|d| d.get_temp::<usize>(anchor_id)) {
+            Some(anchor) if shift => anchor.min(galley.rows.len() - 1),
+            _ => {
+                ctx.data_mut(|d| d.insert_temp(anchor_id, row));
+                row
+            }
+        };
+        let (first, last) = (anchor.min(row), anchor.max(row));
+        let row_start = |n: usize| -> usize {
+            (galley.rows[..n].iter())
+                .map(|r| r.char_count_including_newline().0)
+                .sum()
+        };
+        let start = row_start(first);
+        let end = row_start(last) + galley.rows[last].char_count_including_newline().0;
         let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::two(
             CCursor::new(start),
@@ -458,6 +473,7 @@ pub fn forget(ctx: &egui::Context, path: &Path) {
         d.remove::<f32>(id.with("scroll-to"));
         d.remove::<u32>(id.with("reveal"));
         d.remove::<(usize, usize)>(id.with("menu-selection"));
+        d.remove::<usize>(id.with("gutter-anchor"));
     });
 }
 
@@ -817,15 +833,8 @@ pub fn show_questions(ctx: &egui::Context, files: &mut ProjectFiles, actions: &m
             None => false,
         },
         Ask::Overwrite => {
-            let mut confirm = Confirm {
-                title: format!("{name} changed on disk"),
-                text: "Claude or another program changed this file after you started editing."
-                    .to_owned(),
-                risky: "Overwrite".to_owned(),
-                ops: Vec::new(),
-                focus_cancel: first,
-                warnings: vec!["Overwriting replaces their changes with yours.".to_owned()],
-            };
+            let deleted = ed.disk == DiskState::Deleted;
+            let mut confirm = overwrite_question(&name, deleted, first);
             match crate::ui::confirm::show(ctx, &mut confirm) {
                 Some(true) => {
                     actions.push(Action::Overwrite(path.clone()));
@@ -848,6 +857,33 @@ pub fn show_questions(ctx: &egui::Context, files: &mut ProjectFiles, actions: &m
 }
 
 /// "Save changes to main.rs?" — Cancel has the keyboard, so Enter and Esc cancel.
+/// "Save over their change?": the file changed on disk, or was deleted, since editing began.
+fn overwrite_question(name: &str, deleted: bool, focus_cancel: bool) -> Confirm {
+    let (title, did, risky, warning) = if deleted {
+        (
+            format!("{name} was deleted"),
+            "deleted",
+            "Save",
+            "Saving creates it again with your text.",
+        )
+    } else {
+        (
+            format!("{name} changed on disk"),
+            "changed",
+            "Overwrite",
+            "Overwriting replaces their changes with yours.",
+        )
+    };
+    Confirm {
+        title,
+        text: format!("Claude or another program {did} this file after you started editing."),
+        risky: risky.to_owned(),
+        ops: Vec::new(),
+        focus_cancel,
+        warnings: vec![warning.to_owned()],
+    }
+}
+
 fn save_question(ctx: &egui::Context, name: &str, focus_cancel: bool) -> Option<SaveAnswer> {
     let t = colors_of(ctx.global_style().visuals.dark_mode);
     let frame = Frame::new()
@@ -908,7 +944,7 @@ mod tests {
     use super::*;
     use crate::app::Action;
     use crate::files::edit_text::{EDIT_LIMIT, ForEdit, decode};
-    use crate::files::editing::DiskState;
+    use crate::files::editing::{DiskOutcome, DiskState};
     use crate::files::highlight::{Span, Token};
     use crate::files::load::Content;
     use crate::files::load::TextFile;
@@ -1162,6 +1198,45 @@ mod tests {
         });
         assert_eq!(selection(&ctx), Some((4, 8)));
         assert_eq!(ed.cursor_line, 2);
+    }
+
+    #[test]
+    fn shift_click_on_line_numbers_selects_the_lines_between() {
+        let (ctx, font) = ready_ctx();
+        let mut ed = editing("one\ntwo\nthree\nfour\nfive");
+        let shapes = frame(&ctx, &font, &mut ed, 1.0, vec![]);
+        let mut time = 2.0;
+        let mut click_line = |ed: &mut Editing, n: &str, shift: bool| {
+            let at = text_center(&shapes, n).unwrap();
+            let modifiers = if shift {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            for event in [Event::PointerMoved(at), button(true), button(false)] {
+                let events = vec![Event::ModifiersChanged(modifiers), event];
+                frame_at(&ctx, time, events, |ui| {
+                    body(ui, Path::new(P), ed, None, &font);
+                });
+                time += 0.1;
+            }
+        };
+        click_line(&mut ed, "2", false);
+        assert_eq!(selection(&ctx), Some((4, 8)));
+        click_line(&mut ed, "4", true);
+        assert_eq!(selection(&ctx), Some((4, 19)), "lines 2 to 4");
+        click_line(&mut ed, "1", true);
+        assert_eq!(
+            selection(&ctx),
+            Some((0, 8)),
+            "still from line 2: lines 1 to 2"
+        );
     }
 
     #[test]
@@ -1586,6 +1661,86 @@ mod tests {
         assert!(
             TextEditState::load(&ctx, id).is_none(),
             "the cursor and undo steps"
+        );
+    }
+
+    fn on_disk(text: &str) -> ForEdit {
+        ForEdit {
+            raw: decode(text.as_bytes()).unwrap(),
+            bytes: text.as_bytes().to_vec(),
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn a_quiet_reload_keeps_the_place_and_the_keyboard() {
+        let (ctx, font) = ready_ctx();
+        let id = edit_id(Path::new(P));
+        let mut ed = editing("a\nb\nc\nd");
+        frame(&ctx, &font, &mut ed, 1.0, vec![]);
+        frame(&ctx, &font, &mut ed, 1.1, vec![]);
+        put_cursor(&ctx, 4);
+        frame(&ctx, &font, &mut ed, 1.2, vec![]);
+        assert_eq!(ed.cursor_line, 3);
+        // The keyboard is with Claude's terminal when Claude rewrites the file.
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        frame(&ctx, &font, &mut ed, 1.3, vec![]);
+        assert_eq!(
+            ed.disk_read(Ok(on_disk("A\nB\nC\nD"))),
+            DiskOutcome::Reloaded
+        );
+        frame(&ctx, &font, &mut ed, 1.4, vec![]);
+        frame(&ctx, &font, &mut ed, 1.5, vec![]);
+        assert!(
+            !ctx.memory(|m| m.has_focus(id)),
+            "the keyboard stays where it was"
+        );
+        assert_eq!(selection(&ctx), Some((4, 4)), "the cursor stays on line 3");
+    }
+
+    #[test]
+    fn undo_stops_at_a_quiet_reload() {
+        let (ctx, font) = ready_ctx();
+        let mut ed = editing("abc");
+        frame(&ctx, &font, &mut ed, 1.0, vec![]);
+        frame(&ctx, &font, &mut ed, 1.1, vec![]);
+        assert_eq!(ed.disk_read(Ok(on_disk("abc2"))), DiskOutcome::Reloaded);
+        frame(&ctx, &font, &mut ed, 3.0, vec![]);
+        frame(
+            &ctx,
+            &font,
+            &mut ed,
+            3.1,
+            vec![key(Key::Z, Modifiers::COMMAND)],
+        );
+        assert_eq!(ed.text, "abc2", "Ctrl+Z doesn't take back Claude's change");
+    }
+
+    #[test]
+    fn typing_with_no_place_picked_starts_at_the_top() {
+        let (ctx, font) = ready_ctx();
+        let mut ed = editing("abc\ndef");
+        frame(&ctx, &font, &mut ed, 1.0, vec![]);
+        frame(&ctx, &font, &mut ed, 1.1, vec![]);
+        frame(&ctx, &font, &mut ed, 1.2, vec![Event::Text("x".into())]);
+        assert_eq!(ed.text, "xabc\ndef");
+    }
+
+    #[test]
+    fn the_overwrite_question_says_when_the_file_was_deleted() {
+        let changed = overwrite_question("a.rs", false, true);
+        assert_eq!(changed.title, "a.rs changed on disk");
+        assert_eq!(changed.risky, "Overwrite");
+        let gone = overwrite_question("a.rs", true, true);
+        assert_eq!(gone.title, "a.rs was deleted");
+        assert_eq!(
+            gone.text,
+            "Claude or another program deleted this file after you started editing."
+        );
+        assert_eq!(gone.risky, "Save");
+        assert_eq!(
+            gone.warnings,
+            vec!["Saving creates it again with your text.".to_owned()]
         );
     }
 }

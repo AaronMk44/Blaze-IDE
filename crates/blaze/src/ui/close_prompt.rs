@@ -9,9 +9,15 @@ use crate::theme::*;
 const WIDTH: f32 = 400.0;
 
 /// Whether to stop a window close and ask first: a close was asked for, Exit wasn't
-/// clicked, and something would end with Blaze or `unsaved` files would lose their changes.
-pub fn hold_close(requested: bool, allowed: bool, running: usize, unsaved: usize) -> bool {
-    requested && !allowed && (running > 0 || unsaved > 0)
+/// clicked, and something would end with Blaze or files would lose their changes. `unsaved`
+/// counts those files; it's only called once a close is asked for.
+pub fn hold_close(
+    requested: bool,
+    allowed: bool,
+    running: usize,
+    unsaved: impl FnOnce() -> usize,
+) -> bool {
+    requested && !allowed && (running > 0 || unsaved() > 0)
 }
 
 /// After "Save all and exit": close once nothing is saving and nothing is unsaved.
@@ -205,23 +211,38 @@ mod tests {
 
     #[test]
     fn the_close_is_held_only_while_something_runs() {
-        assert!(hold_close(true, false, 1, 0));
+        assert!(hold_close(true, false, 1, || 0));
         assert!(
-            !hold_close(true, false, 0, 0),
+            !hold_close(true, false, 0, || 0),
             "nothing running: just close"
         );
-        assert!(!hold_close(true, true, 3, 0), "Exit was clicked");
-        assert!(!hold_close(false, false, 3, 0), "no close asked for");
+        assert!(!hold_close(true, true, 3, || 0), "Exit was clicked");
+        assert!(!hold_close(false, false, 3, || 0), "no close asked for");
     }
 
     #[test]
     fn the_window_waits_for_unsaved_files() {
-        assert!(hold_close(true, false, 0, 1));
-        assert!(!hold_close(true, false, 0, 0));
+        assert!(hold_close(true, false, 0, || 1));
+        assert!(!hold_close(true, false, 0, || 0));
         assert!(
-            !hold_close(true, true, 0, 2),
+            !hold_close(true, true, 0, || 2),
             "Exit without saving was clicked"
         );
+    }
+
+    #[test]
+    fn unsaved_files_are_counted_only_when_a_close_is_asked_for() {
+        // It runs every frame: looking through every open file waits for a close.
+        let counted = std::cell::Cell::new(0);
+        let count = || {
+            counted.set(counted.get() + 1);
+            1
+        };
+        hold_close(false, false, 0, count);
+        hold_close(true, true, 0, count);
+        assert_eq!(counted.get(), 0);
+        assert!(hold_close(true, false, 0, count));
+        assert_eq!(counted.get(), 1);
     }
 
     #[test]

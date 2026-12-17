@@ -408,6 +408,8 @@ pub struct App {
     allow_close: bool,
     /// "Save all and exit" was clicked: close once every save has worked.
     exit_after_save: bool,
+    /// The file in a project not shown whose question was last brought into view.
+    brought_question: Option<(String, PathBuf)>,
     /// The editor (its file) that had the keyboard before the palette or "Close Blaze?"
     /// opened: it gets the keyboard back when they close.
     editor_keys: Option<PathBuf>,
@@ -505,6 +507,7 @@ impl App {
             focus_keep_working: false,
             allow_close: false,
             exit_after_save: false,
+            brought_question: None,
             editor_keys: None,
             editing_paths: HashSet::new(),
             watching: Vec::new(),
@@ -1266,7 +1269,8 @@ impl App {
                 if was && !is {
                     pf.unwatched();
                 } else if is && !was {
-                    pf.watched(now);
+                    let refresh = pf.watched(now);
+                    send_refresh(&self.files_worker.tx, pf.tree.root.clone(), refresh);
                 }
             }
             let _ = self.files_worker.tx.send(FilesCmd::Watch(paths.clone()));
@@ -1514,6 +1518,8 @@ impl App {
             }
             Action::FindInTab => self.find_in_tab(),
             Action::EditFile { path, line } => {
+                // From the palette or a menu: where the text view was showing, if it was.
+                let line = line.or_else(|| ui::editor::middle_line(ctx, &path));
                 self.open_file_at(path.clone(), line);
                 // One editor per file: the editing actions find it by its path.
                 let Some(key) = self.shown_files_key() else {
@@ -2009,7 +2015,7 @@ impl App {
     fn hold_close(&mut self, ctx: &egui::Context) {
         let requested = ctx.input(|i| i.viewport().close_requested());
         let running = self.total_running() + self.ssh_connected_count();
-        let unsaved = self.unsaved_names().len();
+        let unsaved = || self.unsaved_names().len();
         if ui::close_prompt::hold_close(requested, self.allow_close, running, unsaved) {
             self.exit_after_save = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2413,6 +2419,20 @@ impl App {
         if let Some((key, path)) = unsaved.into_iter().next() {
             self.show_unsaved(ctx, &key, path);
         }
+    }
+
+    /// A save in a project that isn't shown (palette Save all) asks first ("changed on
+    /// disk"): show that file once, so the question isn't left waiting out of sight.
+    fn tick_hidden_question(&mut self, ctx: &egui::Context) {
+        if self.close_prompt {
+            return;
+        }
+        let hidden = hidden_question(&self.files, self.shown_files_key().as_deref());
+        if hidden.is_some() && hidden != self.brought_question {
+            let (key, path) = hidden.clone().unwrap_or_default();
+            self.show_unsaved(ctx, &key, path);
+        }
+        self.brought_question = hidden;
     }
 
     /// Show `path`, a file of files state `key`: its project, in Code mode, its tab in front.
@@ -3005,6 +3025,7 @@ impl eframe::App for App {
             self.apply(&ctx, action);
         }
         self.tick_exit_after_save(&ctx);
+        self.tick_hidden_question(&ctx);
         self.forget_finished_editors(&ctx);
         self.remember_tabs();
 
@@ -3084,6 +3105,30 @@ pub fn edited_elsewhere<'a>(
                     .is_some_and(|f| !matches!(f.edit, Edit::Off))
         })
         .map(|(k, _)| k.as_str())
+}
+
+/// The first file asking a question (files state key, path) in a files state that isn't
+/// `shown`: none while the shown one asks.
+pub fn hidden_question(
+    files: &HashMap<String, ProjectFiles>,
+    shown: Option<&str>,
+) -> Option<(String, PathBuf)> {
+    if shown
+        .and_then(|k| files.get(k))
+        .is_some_and(ProjectFiles::asking)
+    {
+        return None;
+    }
+    let mut asking: Vec<(String, PathBuf)> = (files.iter())
+        .filter(|(k, _)| Some(k.as_str()) != shown)
+        .flat_map(|(k, pf)| {
+            (pf.open.iter())
+                .filter(|(_, f)| matches!(&f.edit, Edit::On(ed) if ed.ask.is_some()))
+                .map(|(p, _)| (k.clone(), p.clone()))
+        })
+        .collect();
+    asking.sort();
+    asking.into_iter().next()
 }
 
 pub fn files_key(project_id: &str, project: &Path, folder: &Path) -> String {
@@ -3171,6 +3216,40 @@ mod tests {
             None,
             "its own editor"
         );
+    }
+
+    #[test]
+    fn a_question_in_a_hidden_project_is_found() {
+        // Save all saved shop-app's main.rs while try-redis was shown; it asks Overwrite.
+        use crate::files::edit_text::{ForEdit, decode};
+        use crate::files::editing::{Ask, Editing};
+        let path = PathBuf::from("/w/shop-app/main.rs");
+        let mut files = HashMap::new();
+        for key in ["shop-app", "try-redis"] {
+            files.insert(key.to_owned(), ProjectFiles::new(PathBuf::from("/w")));
+        }
+        assert_eq!(hidden_question(&files, Some("try-redis")), None);
+        let read = ForEdit {
+            raw: decode(b"a").unwrap(),
+            bytes: b"a".to_vec(),
+            read_only: false,
+        };
+        let mut ed = Editing::new(read, None);
+        ed.ask = Some(Ask::Overwrite);
+        let file = OpenFile {
+            edit: Edit::On(Box::new(ed)),
+            ..Default::default()
+        };
+        files
+            .get_mut("shop-app")
+            .unwrap()
+            .open
+            .insert(path.clone(), file);
+        assert_eq!(
+            hidden_question(&files, Some("try-redis")),
+            Some(("shop-app".to_owned(), path))
+        );
+        assert_eq!(hidden_question(&files, Some("shop-app")), None, "shown");
     }
 
     #[test]

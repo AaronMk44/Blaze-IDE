@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime};
 use egui_dock::{DockState, NodeIndex};
 
 use super::changes::{ChangeKind, ChangeLog};
-use super::edit_text::{CantEdit, ForEdit, SaveError};
+use super::edit_text::{CantEdit, ForEdit, SaveError, indent_for};
 use super::editing::{After, Ask, DiskOutcome, Editing};
 use super::find::{FindBar, Found};
 use super::highlight::Span;
@@ -292,7 +292,6 @@ impl ProjectFiles {
             return false;
         };
         file.edit_error = None;
-        file.preview.view.show_source = true;
         match &mut file.edit {
             Edit::Off => {
                 file.edit = Edit::Opening(line);
@@ -327,7 +326,13 @@ impl ProjectFiles {
             Edit::Opening(line) => {
                 let line = *line;
                 match result {
-                    Ok(read) => file.edit = Edit::On(Box::new(Editing::new(read, line))),
+                    Ok(read) => {
+                        // A Markdown, CSV or SVG tab shows its text while it's edited.
+                        file.preview.view.show_source = true;
+                        let mut ed = Editing::new(read, line);
+                        ed.indent = indent_for(path, &ed.text);
+                        file.edit = Edit::On(Box::new(ed));
+                    }
                     Err(e) => {
                         file.edit = Edit::Off;
                         file.edit_error = Some(e);
@@ -478,10 +483,19 @@ impl ProjectFiles {
         self.index_fresh = false;
     }
 
-    /// Watched again after a gap (or for the first time): git may have changed while
-    /// nobody looked.
-    pub fn watched(&mut self, now: Instant) {
+    /// Watched again after a gap (or for the first time): git and the files being edited
+    /// may have changed while nobody looked. Returns those files, to read again.
+    pub fn watched(&mut self, now: Instant) -> Refresh {
         self.git.mark_git_stale(now);
+        let mut edit: Vec<PathBuf> = (self.open.iter())
+            .filter(|(_, f)| matches!(f.edit, Edit::On(_)))
+            .map(|(p, _)| p.clone())
+            .collect();
+        edit.sort();
+        Refresh {
+            edit,
+            ..Default::default()
+        }
     }
 
     pub fn indexed(&mut self, all: Arc<AllFiles>) {
@@ -1158,6 +1172,17 @@ mod tests {
         p
     }
 
+    #[test]
+    fn watched_again_reads_edited_files_again() {
+        // Another program may have changed a.rs while nobody watched.
+        let mut p = editing("mine");
+        assert_eq!(
+            p.watched(Instant::now()).edit,
+            vec![PathBuf::from("/p/a.rs")]
+        );
+        assert_eq!(sample().watched(Instant::now()), Refresh::default());
+    }
+
     fn ask(p: &mut ProjectFiles, path: &str) -> Option<Ask> {
         p.open
             .get_mut(Path::new(path))
@@ -1180,10 +1205,23 @@ mod tests {
         let mut p = sample();
         let a = Path::new("/p/a.rs");
         p.start_edit(a, Some(4));
-        assert!(p.open[a].preview.view.show_source);
         assert_eq!(p.edit_read(a, Ok(for_edit("x"))), None);
+        assert!(p.open[a].preview.view.show_source);
         let ed = p.open.get_mut(a).unwrap().editing().unwrap();
         assert_eq!((ed.goto, ed.text.as_str()), (Some(4), "x"));
+    }
+
+    #[test]
+    fn a_tab_separated_file_is_edited_with_real_tabs() {
+        let mut p = sample();
+        let rows = PathBuf::from("/p/rows.tsv");
+        p.open_file(rows.clone());
+        p.start_edit(&rows, None);
+        p.edit_read(&rows, Ok(for_edit("a\tb\n  c\td")));
+        assert_eq!(
+            p.open.get_mut(&rows).unwrap().editing().unwrap().indent,
+            "\t"
+        );
     }
 
     #[test]
@@ -1195,6 +1233,7 @@ mod tests {
         let file = &p.open[a];
         assert!(matches!(file.edit, Edit::Off));
         assert_eq!(file.edit_error, Some(CantEdit::NotUtf8));
+        assert!(!file.preview.view.show_source, "a preview stays a preview");
         // The next Edit clears it.
         p.start_edit(a, None);
         assert_eq!(p.open[a].edit_error, None);

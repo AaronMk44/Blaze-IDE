@@ -28,7 +28,7 @@ use crate::theme::*;
 use crate::ui::editor::EditButton;
 use crate::ui::file_menu::{self, MenuContext};
 use crate::ui::find_bar::{self, BarEvent, count_text};
-use crate::ui::widgets::{branch_icon, magnifier, note, one_line, section_label};
+use crate::ui::widgets::{branch_icon, magnifier, note, note_with, one_line, section_label};
 use crate::workers::preview::Want;
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -627,15 +627,20 @@ fn code_view(
     if let Some(Content::Markdown { .. }) = file.content.as_deref() {
         return crate::ui::preview::markdown::show(ui, path, file, font, menu, wants, actions);
     }
+    // Why the last ✎ Edit (from a menu or the palette) didn't work, under the note.
+    let edit_error = (file.edit_error.as_ref()).map(|e| e.hint(menu.editor));
+    let more = edit_error.as_deref();
     match file.content.as_deref() {
         None => note(ui, "Loading…"),
         Some(Content::Missing) => note(ui, "This file was deleted."),
         Some(Content::Binary { size }) => {
-            note(ui, &format!("Binary file — {}", format_size(*size)))
+            note_with(ui, &format!("Binary file — {}", format_size(*size)), more)
         }
-        Some(Content::TooLarge { size }) => {
-            note(ui, &format!("Too large to show — {}", format_size(*size)))
-        }
+        Some(Content::TooLarge { size }) => note_with(
+            ui,
+            &format!("Too large to show — {}", format_size(*size)),
+            more,
+        ),
         Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
         Some(Content::Preview { .. } | Content::Table { .. } | Content::Markdown { .. }) => {} // drawn above
         Some(Content::Text(_)) => {
@@ -1472,6 +1477,55 @@ mod tests {
         });
         assert!(file.find.open);
         assert!(!left, "Ctrl+F went on to the terminal");
+    }
+
+    #[test]
+    fn a_failed_edit_on_a_tab_without_text_says_why() {
+        use crate::files::edit_text::CantEdit;
+        let (ctx, font) = crate::testutil::ready_ctx();
+        let root = PathBuf::from("/p");
+        let path = root.join("app.exe");
+        let menu = MenuContext {
+            root: &root,
+            editor: Some("VS Code"),
+            claude_ready: false,
+        };
+        let draw = |content: Content, cant: CantEdit| {
+            let mut file = OpenFile {
+                content: Some(std::sync::Arc::new(content)),
+                edit_error: Some(cant),
+                ..Default::default()
+            };
+            let (mut wants, mut actions) = (Vec::new(), Vec::new());
+            crate::testutil::frame_at(&ctx, 1.0, vec![], |ui| {
+                code_view(
+                    ui,
+                    &path,
+                    Some(&mut file),
+                    &mut wants,
+                    &font,
+                    &menu,
+                    &mut actions,
+                );
+            })
+        };
+        let shapes = draw(Content::Binary { size: 2048 }, CantEdit::Binary);
+        assert!(
+            crate::testutil::text_center(&shapes, "Blaze can only edit text.").is_some(),
+            "binary"
+        );
+        let shapes = draw(
+            Content::TooLarge { size: 9 << 20 },
+            CantEdit::TooLarge(9 << 20),
+        );
+        assert!(
+            crate::testutil::text_center(
+                &shapes,
+                "Too large to edit in Blaze (over 1 MB). Use Open in VS Code."
+            )
+            .is_some(),
+            "too large"
+        );
     }
 
     fn header_texts(branch: Option<&str>) -> Vec<String> {

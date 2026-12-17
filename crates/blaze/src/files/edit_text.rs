@@ -104,12 +104,12 @@ pub fn decode(bytes: &[u8]) -> Result<RawText, CantEdit> {
     })
 }
 
-/// The bytes to save: `text` with the file's line endings (a pasted `\r\n` too) and BOM.
+/// The bytes to save: `text` with the file's line endings and BOM. A `\r` left in the text
+/// (a stray one in the file) stays; pasted text is made plain by the editor.
 pub fn encode(text: &str, ending: LineEnding, bom: bool) -> Vec<u8> {
-    let plain = text.replace("\r\n", "\n");
     let body = match ending {
-        LineEnding::Lf => plain,
-        LineEnding::CrLf => plain.replace('\n', "\r\n"),
+        LineEnding::Lf => text.to_owned(),
+        LineEnding::CrLf => text.replace('\n', "\r\n"),
     };
     let mut out = Vec::with_capacity(body.len() + BOM.len());
     if bom {
@@ -199,9 +199,11 @@ pub fn save_file(path: &Path, bytes: &[u8], expect: &Expect) -> Result<(), SaveE
 /// its indent step in spaces (2 or 4; 4 when unsure).
 pub fn indent_unit(text: &str) -> String {
     let (mut tabs, mut spaces, mut least) = (0, 0, usize::MAX);
+    // A comment block's " * " lines are lined up with its "/**", not indented a step.
     let indented = text
         .lines()
         .filter(|l| l.starts_with([' ', '\t']) && !l.trim().is_empty())
+        .filter(|l| !l.trim_start().starts_with('*'))
         .take(1000);
     for line in indented {
         if line.starts_with('\t') {
@@ -217,6 +219,17 @@ pub fn indent_unit(text: &str) -> String {
         "  ".to_owned()
     } else {
         "    ".to_owned()
+    }
+}
+
+/// What Tab inserts in the file at `path`: a tab in a tab-separated file (it separates the
+/// columns), else what the file's indented lines use.
+pub fn indent_for(path: &Path, text: &str) -> String {
+    let tsv = (path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
+    if tsv {
+        "\t".to_owned()
+    } else {
+        indent_unit(text)
     }
 }
 
@@ -370,16 +383,12 @@ mod tests {
             b"\xEF\xBB\xBF\tx\r\ny",
             b"no newline",
             b"",
+            // A stray carriage return before a line end.
+            b"a\r\r\nb\r\n",
         ] {
             let r = decode(bytes).unwrap();
             assert_eq!(encode(&r.text, r.ending, r.bom), bytes);
         }
-    }
-
-    #[test]
-    fn encode_turns_pasted_crlf_into_the_files_ending() {
-        assert_eq!(encode("a\r\nb\n", LineEnding::Lf, false), b"a\nb\n");
-        assert_eq!(encode("a\r\nb\n", LineEnding::CrLf, false), b"a\r\nb\r\n");
     }
 
     #[test]
@@ -493,6 +502,15 @@ mod tests {
         assert_eq!(indent_unit("  a\n    b"), "  ");
         assert_eq!(indent_unit("    a\n        b"), "    ");
         assert_eq!(indent_unit("x\ny"), "    ");
+        // A comment block's " * " lines aren't an indent step.
+        let js = "/**\n * Adds.\n */\nfunction add() {\n  return 1;\n}\n";
+        assert_eq!(indent_unit(js), "  ");
+    }
+
+    #[test]
+    fn tab_inserts_a_tab_in_tab_separated_files() {
+        assert_eq!(indent_for(Path::new("/p/rows.tsv"), "a\tb\n"), "\t");
+        assert_eq!(indent_for(Path::new("/p/a.rs"), "  a"), "  ");
     }
 
     #[test]

@@ -12,11 +12,20 @@ use crate::theme::*;
 
 /// Faint centered text for empty and loading states.
 pub fn note(ui: &mut Ui, text: &str) {
+    note_with(ui, text, None);
+}
+
+/// A note with a second line under it (why the last ✎ Edit didn't work).
+pub fn note_with(ui: &mut Ui, text: &str, more: Option<&str>) {
     let t = colors(ui);
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.35).min(120.0));
         ui.set_max_width(ui.available_width() - 32.0);
         ui.add(Label::new(RichText::new(text).color(t.text_faint)).wrap());
+        if let Some(more) = more {
+            ui.add_space(6.0);
+            ui.add(Label::new(RichText::new(more).color(t.text_muted)).wrap());
+        }
     });
 }
 

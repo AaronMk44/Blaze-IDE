@@ -105,13 +105,14 @@ Claude does most of the editing. For a small fix you don't need another editor.
   becomes an editor, at the line you were looking at.
 - Ctrl+S (or **Save**) writes the file. Until then the tab name has a **●** in front and the bar
   says "unsaved changes". There is no auto-save.
-- Tab indents with the file's own indent (spaces or a tab), Shift+Tab outdents, Enter keeps the
-  indent. Ctrl+Z undoes, Ctrl+F finds. Right-click for Cut, Copy, Paste and Select all.
+- Tab indents with the file's own indent (spaces or a tab; a real tab in a `.tsv` file),
+  Shift+Tab outdents, Enter keeps the indent. Ctrl+Z undoes, Ctrl+F finds. Right-click for Cut,
+  Copy, Paste and Select all. Click a line number to select that line, Shift+click for a range.
 - Blaze keeps the file's line endings (LF or CRLF) and its UTF-8 byte order mark.
 - When Claude or another program changes the file while you edit: with nothing unsaved the
-  editor takes the new text quietly. With unsaved changes a bar offers **Load theirs** or
-  **Keep mine** (Ctrl+Z after Load theirs brings your text back). Saving over a change made on
-  disk asks first.
+  editor takes the new text quietly, keeping your place (Ctrl+Z won't undo their change). With
+  unsaved changes a bar offers **Load theirs** or **Keep mine** (Ctrl+Z after Load theirs brings
+  your text back). Saving over a change made on disk asks first.
 - **Done** goes back to the viewer. Done, closing the tab or closing Blaze with unsaved changes
   asks whether to save. Removing a project or branch folder waits until its files are saved
   or closed. Commit and Merge say that they use what's saved on disk.
