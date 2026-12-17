@@ -9,6 +9,8 @@ use std::time::{Instant, SystemTime};
 use egui_dock::{DockState, NodeIndex};
 
 use super::changes::{ChangeKind, ChangeLog};
+use super::edit_text::{CantEdit, ForEdit, SaveError};
+use super::editing::{After, Ask, DiskOutcome, Editing};
 use super::find::{FindBar, Found};
 use super::highlight::Span;
 use super::line_pick::LinePick;
@@ -37,6 +39,17 @@ pub enum Tab {
 /// Of the Diff tab's first split, the part the tabs above it keep.
 const DIFF_SPLIT: f32 = 0.4;
 
+/// Whether a file tab is being edited in Blaze.
+#[derive(Default)]
+pub enum Edit {
+    #[default]
+    Off,
+    /// ✎ Edit was pressed and the file is being read; the cursor goes to this line
+    /// (1-based) once it's in.
+    Opening(Option<u32>),
+    On(Box<Editing>),
+}
+
 /// A file shown in a tab.
 #[derive(Default)]
 pub struct OpenFile {
@@ -57,9 +70,45 @@ pub struct OpenFile {
     /// The find bar (Ctrl+F) over the file's text, and what it found.
     pub find: FindBar,
     pub found: Found,
+    /// Editing in Blaze.
+    pub edit: Edit,
+    /// Why the last ✎ Edit failed (worded when drawn, with the editor's name). Cleared by
+    /// the next one.
+    pub edit_error: Option<CantEdit>,
 }
 
 impl OpenFile {
+    pub fn editing(&mut self) -> Option<&mut Editing> {
+        match &mut self.edit {
+            Edit::On(ed) => Some(ed),
+            _ => None,
+        }
+    }
+
+    /// Being edited, with changes not saved yet.
+    pub fn is_dirty(&self) -> bool {
+        matches!(&self.edit, Edit::On(ed) if ed.is_dirty())
+    }
+
+    /// Stop editing and go back to the preview (Markdown, CSV, SVG).
+    fn stop_editing(&mut self) {
+        self.edit = Edit::Off;
+        self.preview.view.show_source = false;
+    }
+
+    /// May this tab close now? Not with unsaved changes: the editor asks "Save changes?"
+    /// first.
+    pub fn may_close(&mut self) -> bool {
+        match self.editing() {
+            Some(ed) if ed.is_dirty() => {
+                ed.ask = Some(Ask::SaveChanges(After::Close));
+                ed.focus = true;
+                false
+            }
+            _ => true,
+        }
+    }
+
     /// Ctrl+F: open the find bar, switching a Markdown, CSV or SVG tab to its text first.
     /// False for a file without text to search (a picture, a PDF, a binary file).
     pub fn open_find(&mut self) -> bool {
@@ -98,6 +147,8 @@ pub struct Refresh {
     pub list: Vec<PathBuf>,
     /// (file, version) to read again.
     pub load: Vec<(PathBuf, u64)>,
+    /// Files being edited to read again for the editor (to see what changed on disk).
+    pub edit: Vec<PathBuf>,
 }
 
 pub struct ProjectFiles {
@@ -220,9 +271,187 @@ impl ProjectFiles {
     pub fn open_file_at(&mut self, path: PathBuf, line: Option<u32>) -> Option<u64> {
         let load = self.open_file(path.clone());
         if let Some(file) = self.open.get_mut(&path) {
-            file.goto_line = line;
+            match file.editing() {
+                Some(ed) => {
+                    if line.is_some() {
+                        ed.goto = line;
+                    }
+                    ed.focus = true;
+                }
+                None => file.goto_line = line,
+            }
         }
         load
+    }
+
+    /// ✎ Edit: start editing `path`'s tab, at `line` if given. True when the file must be read
+    /// for editing (send a `ReadForEdit`). An editor that is already on goes to the line and
+    /// takes the keyboard.
+    pub fn start_edit(&mut self, path: &Path, line: Option<u32>) -> bool {
+        let Some(file) = self.open.get_mut(path) else {
+            return false;
+        };
+        file.edit_error = None;
+        file.preview.view.show_source = true;
+        match &mut file.edit {
+            Edit::Off => {
+                file.edit = Edit::Opening(line);
+                true
+            }
+            Edit::Opening(at) => {
+                if line.is_some() {
+                    *at = line;
+                }
+                false
+            }
+            Edit::On(ed) => {
+                if line.is_some() {
+                    ed.goto = line;
+                }
+                ed.focus = true;
+                false
+            }
+        }
+    }
+
+    /// A read for editing finished: start editing, or say why it can't. For a file already
+    /// being edited, it is a fresh look at the disk after a change.
+    pub fn edit_read(
+        &mut self,
+        path: &Path,
+        result: Result<ForEdit, CantEdit>,
+    ) -> Option<DiskOutcome> {
+        let file = self.open.get_mut(path)?;
+        match &mut file.edit {
+            Edit::Off => None,
+            Edit::Opening(line) => {
+                let line = *line;
+                match result {
+                    Ok(read) => file.edit = Edit::On(Box::new(Editing::new(read, line))),
+                    Err(e) => {
+                        file.edit = Edit::Off;
+                        file.edit_error = Some(e);
+                    }
+                }
+                None
+            }
+            Edit::On(ed) => {
+                let error = result.as_ref().err().cloned();
+                let outcome = ed.disk_read(result);
+                if outcome == DiskOutcome::Unreadable {
+                    file.stop_editing();
+                    file.edit_error = error;
+                }
+                Some(outcome)
+            }
+        }
+    }
+
+    /// Done: stop editing. With unsaved changes it asks first (false).
+    pub fn done_editing(&mut self, path: &Path) -> bool {
+        let Some(file) = self.open.get_mut(path) else {
+            return true;
+        };
+        if let Some(ed) = file.editing()
+            && ed.is_dirty()
+        {
+            ed.ask = Some(Ask::SaveChanges(After::Done));
+            ed.focus = true;
+            return false;
+        }
+        file.stop_editing();
+        true
+    }
+
+    /// "Don't save": drop the unsaved changes and stop editing. Returns what the question
+    /// was for: `After::Close` means close the tab too.
+    pub fn discard_edits(&mut self, path: &Path) -> After {
+        let Some(file) = self.open.get_mut(path) else {
+            return After::Stay;
+        };
+        let after = match file.editing().and_then(|ed| ed.ask) {
+            Some(Ask::SaveChanges(after)) => after,
+            _ => After::Stay,
+        };
+        file.stop_editing();
+        after
+    }
+
+    /// May `tab` close now? A file with unsaved changes is brought to the front and asks
+    /// "Save changes?" instead.
+    pub fn request_close(&mut self, tab: &Tab) -> bool {
+        let Tab::File(path) = tab else {
+            return true;
+        };
+        if self.open.get_mut(path).is_none_or(OpenFile::may_close) {
+            return true;
+        }
+        self.bring_to_front(tab);
+        false
+    }
+
+    /// Close `path`'s tab without asking.
+    pub fn close_file(&mut self, path: &Path) {
+        if let Some(at) = self.dock.find_tab(&Tab::File(path.to_path_buf())) {
+            self.dock.remove_tab(at);
+        }
+        self.forget_closed();
+    }
+
+    /// A save finished. Returns what to read again (the viewer's copy, which the save
+    /// changed). The tab may close or stop editing if the save was asked for that, and a
+    /// save that needs an answer brings its tab to the front.
+    pub fn saved(&mut self, path: &Path, result: Result<Vec<u8>, SaveError>) -> Refresh {
+        let mut refresh = Refresh::default();
+        let Some(file) = self.open.get_mut(path) else {
+            return refresh;
+        };
+        let Some(ed) = file.editing() else {
+            return refresh;
+        };
+        let worked = result.is_ok();
+        let after = ed.saved(result);
+        let asks = ed.ask.is_some();
+        if worked {
+            file.version += 1;
+            refresh.load.push((path.to_path_buf(), file.version));
+        }
+        let tab = Tab::File(path.to_path_buf());
+        match after {
+            Some(After::Done) => {
+                self.done_editing(path);
+            }
+            Some(After::Close) => {
+                if self.request_close(&tab) {
+                    self.close_file(path);
+                    refresh.load.clear();
+                }
+            }
+            Some(After::Stay) | None => {}
+        }
+        if asks {
+            self.bring_to_front(&tab);
+        }
+        refresh
+    }
+
+    /// Files with unsaved changes, sorted.
+    pub fn unsaved(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .open
+            .iter()
+            .filter(|(_, f)| f.is_dirty())
+            .map(|(p, _)| p.clone())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// An editor here is asking a question (it holds the keyboard).
+    pub fn asking(&self) -> bool {
+        self.open
+            .values()
+            .any(|f| matches!(&f.edit, Edit::On(ed) if ed.ask.is_some()))
     }
 
     /// The file in the focused tab.
@@ -297,18 +526,18 @@ impl ProjectFiles {
         loads
     }
 
-    /// Close the tab in front. False if there are no tabs.
+    /// Close the tab in front (a file with unsaved changes asks first). False if there are
+    /// no tabs.
     pub fn close_active_tab(&mut self) -> bool {
-        let Some(at) = self
-            .dock
-            .find_active_focused()
-            .map(|(_, tab)| tab.clone())
-            .and_then(|tab| self.dock.find_tab(&tab))
-        else {
+        let Some(tab) = self.dock.find_active_focused().map(|(_, tab)| tab.clone()) else {
             return false;
         };
-        self.dock.remove_tab(at);
-        self.forget_closed();
+        if self.request_close(&tab)
+            && let Some(at) = self.dock.find_tab(&tab)
+        {
+            self.dock.remove_tab(at);
+            self.forget_closed();
+        }
         true
     }
 
@@ -378,6 +607,9 @@ impl ProjectFiles {
                 let entry = (change.path.clone(), file.version);
                 refresh.load.retain(|(p, _)| *p != entry.0);
                 refresh.load.push(entry);
+                if matches!(file.edit, Edit::On(_)) && !refresh.edit.contains(&change.path) {
+                    refresh.edit.push(change.path.clone());
+                }
             }
             self.changes.record(change.path, change.kind, now);
         }
@@ -400,6 +632,9 @@ impl ProjectFiles {
             if !tracked && path.parent().is_some_and(|p| dirs.iter().any(|d| d == p)) {
                 file.version += 1;
                 refresh.load.push((path.clone(), file.version));
+                if matches!(file.edit, Edit::On(_)) {
+                    refresh.edit.push(path.clone());
+                }
             }
         }
         refresh
@@ -409,6 +644,8 @@ impl ProjectFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::edit_text::{CantEdit, ForEdit, SaveError};
+    use crate::files::editing::{After, Ask};
     use crate::files::listing::Entry;
     use crate::files::load::TextFile;
 
@@ -681,6 +918,7 @@ mod tests {
             Refresh {
                 list: vec![PathBuf::from("/p/src"), PathBuf::from("/p")],
                 load: vec![(PathBuf::from("/p/a.rs"), 2)],
+                edit: Vec::new(),
             }
         );
         assert!(p.changes.is_changed(Path::new("/p/a.rs")));
@@ -898,5 +1136,204 @@ mod tests {
         pf.show_git();
         assert!(pf.close_active_tab());
         assert!(!pf.has_git_tab());
+    }
+
+    fn for_edit(text: &str) -> ForEdit {
+        ForEdit {
+            raw: crate::files::edit_text::decode(text.as_bytes()).unwrap(),
+            bytes: text.as_bytes().to_vec(),
+            read_only: false,
+        }
+    }
+
+    /// sample(), with a.rs being edited and its text `text` typed over the disk's `old`.
+    fn editing(text: &str) -> ProjectFiles {
+        let mut p = sample();
+        let a = Path::new("/p/a.rs");
+        assert!(p.start_edit(a, None));
+        p.edit_read(a, Ok(for_edit("old")));
+        let ed = p.open.get_mut(a).unwrap().editing().unwrap();
+        ed.text = text.to_owned();
+        ed.edited(Instant::now());
+        p
+    }
+
+    fn ask(p: &mut ProjectFiles, path: &str) -> Option<Ask> {
+        p.open
+            .get_mut(Path::new(path))
+            .unwrap()
+            .editing()
+            .unwrap()
+            .ask
+    }
+
+    #[test]
+    fn start_edit_asks_for_a_read_once() {
+        let mut p = sample();
+        assert!(p.start_edit(Path::new("/p/a.rs"), None));
+        assert!(!p.start_edit(Path::new("/p/a.rs"), None));
+        assert!(!p.start_edit(Path::new("/p/not-open.rs"), None));
+    }
+
+    #[test]
+    fn an_edit_read_turns_editing_on_at_the_line() {
+        let mut p = sample();
+        let a = Path::new("/p/a.rs");
+        p.start_edit(a, Some(4));
+        assert!(p.open[a].preview.view.show_source);
+        assert_eq!(p.edit_read(a, Ok(for_edit("x"))), None);
+        let ed = p.open.get_mut(a).unwrap().editing().unwrap();
+        assert_eq!((ed.goto, ed.text.as_str()), (Some(4), "x"));
+    }
+
+    #[test]
+    fn a_failed_edit_read_turns_it_off_and_says_why() {
+        let mut p = sample();
+        let a = Path::new("/p/a.rs");
+        p.start_edit(a, None);
+        p.edit_read(a, Err(CantEdit::NotUtf8));
+        let file = &p.open[a];
+        assert!(matches!(file.edit, Edit::Off));
+        assert_eq!(file.edit_error, Some(CantEdit::NotUtf8));
+        // The next Edit clears it.
+        p.start_edit(a, None);
+        assert_eq!(p.open[a].edit_error, None);
+    }
+
+    #[test]
+    fn done_with_unsaved_changes_asks() {
+        let mut p = editing("mine");
+        assert!(!p.done_editing(Path::new("/p/a.rs")));
+        assert_eq!(ask(&mut p, "/p/a.rs"), Some(Ask::SaveChanges(After::Done)));
+    }
+
+    #[test]
+    fn done_when_saved_goes_back_to_the_preview() {
+        let mut p = editing("old");
+        let a = Path::new("/p/a.rs");
+        assert!(p.done_editing(a));
+        assert!(matches!(p.open[a].edit, Edit::Off));
+        assert!(!p.open[a].preview.view.show_source);
+    }
+
+    #[test]
+    fn closing_an_unsaved_tab_asks_first() {
+        let mut p = editing("mine");
+        p.close_active_tab();
+        assert_eq!(tabs(&p), [PathBuf::from("/p/a.rs")]);
+        assert_eq!(ask(&mut p, "/p/a.rs"), Some(Ask::SaveChanges(After::Close)));
+    }
+
+    #[test]
+    fn dont_save_closes_the_tab_it_was_asked_for() {
+        let mut p = editing("mine");
+        let a = Path::new("/p/a.rs");
+        p.close_active_tab();
+        assert_eq!(p.discard_edits(a), After::Close);
+        assert!(matches!(p.open[a].edit, Edit::Off));
+        p.close_file(a);
+        assert!(tabs(&p).is_empty());
+    }
+
+    #[test]
+    fn request_close_asks_for_an_unsaved_tab() {
+        let a = Tab::File("/p/a.rs".into());
+        assert!(!editing("mine").request_close(&a));
+        assert!(editing("old").request_close(&a));
+        assert!(sample().request_close(&Tab::Git));
+    }
+
+    #[test]
+    fn changes_to_a_file_being_edited_ask_for_an_edit_read() {
+        let mut p = editing("mine");
+        p.open_file("/p/b.rs".into());
+        let refresh = p.changed(
+            vec![
+                change("/p/a.rs", ChangeKind::Modified, false),
+                change("/p/b.rs", ChangeKind::Modified, false),
+            ],
+            SystemTime::now(),
+        );
+        assert_eq!(refresh.edit, [PathBuf::from("/p/a.rs")]);
+    }
+
+    #[test]
+    fn a_viewer_reload_leaves_the_edit_buffer_alone() {
+        let mut p = editing("mine");
+        let a = Path::new("/p/a.rs");
+        let version = p.open[a].version;
+        p.loaded(a, version, text("disk"));
+        assert_eq!(p.open.get_mut(a).unwrap().editing().unwrap().text, "mine");
+    }
+
+    #[test]
+    fn unsaved_lists_dirty_files() {
+        let mut p = editing("mine");
+        let b = Path::new("/p/b.rs");
+        p.open_file(b.into());
+        p.start_edit(b, None);
+        p.edit_read(b, Ok(for_edit("same")));
+        assert_eq!(p.unsaved(), [PathBuf::from("/p/a.rs")]);
+        assert!(p.open[Path::new("/p/a.rs")].is_dirty() && !p.open[b].is_dirty());
+    }
+
+    #[test]
+    fn opening_an_edited_file_at_a_line_moves_its_cursor() {
+        let mut p = editing("mine");
+        let a = Path::new("/p/a.rs");
+        let ed = p.open.get_mut(a).unwrap().editing().unwrap();
+        ed.focus = false;
+        assert_eq!(p.open_file_at(a.into(), Some(9)), None);
+        let ed = p.open.get_mut(a).unwrap().editing().unwrap();
+        assert_eq!((ed.goto, ed.focus), (Some(9), true));
+    }
+
+    fn save_job(p: &mut ProjectFiles, path: &str) -> Vec<u8> {
+        let ed = p.open.get_mut(Path::new(path)).unwrap().editing().unwrap();
+        ed.save_job().unwrap().0
+    }
+
+    #[test]
+    fn a_finished_save_reads_the_viewer_copy_again() {
+        let mut p = editing("mine");
+        let a = Path::new("/p/a.rs");
+        let bytes = save_job(&mut p, "/p/a.rs");
+        let version = p.open[a].version;
+        let refresh = p.saved(a, Ok(bytes));
+        assert_eq!(refresh.load, [(a.to_path_buf(), version + 1)]);
+        assert!(!p.open[a].is_dirty());
+    }
+
+    #[test]
+    fn a_save_asked_for_by_close_closes_the_tab() {
+        let mut p = editing("mine");
+        let a = Path::new("/p/a.rs");
+        p.open.get_mut(a).unwrap().editing().unwrap().after_save = After::Close;
+        let bytes = save_job(&mut p, "/p/a.rs");
+        let refresh = p.saved(a, Ok(bytes));
+        assert!(tabs(&p).is_empty() && refresh.load.is_empty());
+    }
+
+    #[test]
+    fn a_save_asked_for_by_done_stops_editing() {
+        let mut p = editing("mine");
+        let a = Path::new("/p/a.rs");
+        p.open.get_mut(a).unwrap().editing().unwrap().after_save = After::Done;
+        let bytes = save_job(&mut p, "/p/a.rs");
+        p.saved(a, Ok(bytes));
+        assert!(matches!(p.open[a].edit, Edit::Off));
+        assert!(!p.open[a].preview.view.show_source);
+    }
+
+    #[test]
+    fn a_save_that_must_ask_brings_its_tab_to_the_front() {
+        let mut p = editing("mine");
+        let a = Path::new("/p/a.rs");
+        save_job(&mut p, "/p/a.rs");
+        p.open_file("/p/b.rs".into());
+        assert!(!p.asking());
+        p.saved(a, Err(SaveError::Changed(Some(b"theirs".to_vec()))));
+        assert_eq!(p.active_file(), Some(a.to_path_buf()));
+        assert!(p.asking());
     }
 }

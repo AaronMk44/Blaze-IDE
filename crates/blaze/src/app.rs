@@ -14,8 +14,9 @@ use crate::commands::{self, FrontFile, RunningSession, Situation};
 use crate::config::{self, Config, Mode, Project, Server, ThemeChoice};
 use crate::editor::{Editor, find_editor};
 use crate::external;
+use crate::files::editing::{After, RECOLOR_PAUSE};
 use crate::files::find::FindBar;
-use crate::files::project::{ProjectFiles, Refresh, Tab};
+use crate::files::project::{OpenFile, ProjectFiles, Refresh, Tab};
 use crate::git::state::Confirm;
 use crate::git::state::{GitAction, RepoState};
 use crate::git::worktree::Removed;
@@ -319,6 +320,33 @@ pub enum Action {
         id: String,
         actions: Vec<Action>,
     },
+    /// ✎ Edit: show the file in a tab (at a line if given) and edit it in Blaze.
+    EditFile {
+        path: PathBuf,
+        line: Option<u32>,
+    },
+    /// Save a file being edited.
+    SaveFile(PathBuf),
+    /// Save every file with unsaved changes.
+    SaveAll,
+    /// Stop editing (asks first when there are unsaved changes).
+    DoneEditing(PathBuf),
+    /// "Don't save": drop the unsaved changes and stop editing, closing the tab if the
+    /// question came from closing it.
+    DiscardEdits(PathBuf),
+    /// "Overwrite": save over a file that changed on disk.
+    Overwrite(PathBuf),
+    /// From the editor's right-click menu. Done by the editor view itself; the app ignores it.
+    EditCommand(PathBuf, EditCommand),
+}
+
+/// The editor's own right-click items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditCommand {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 }
 
 pub struct App {
@@ -963,10 +991,41 @@ impl App {
                     pf.git.mark_stale(Instant::now());
                     send_refresh(&self.files_worker.tx, root, refresh);
                 }
-                // Wired up with the editor.
-                FilesEvent::EditRead { .. }
-                | FilesEvent::Saved { .. }
-                | FilesEvent::EditColored { .. } => {}
+                FilesEvent::EditRead { path, result } => {
+                    for pf in self.files.values_mut() {
+                        pf.edit_read(&path, result.clone());
+                    }
+                }
+                FilesEvent::Saved { path, result } => {
+                    for pf in self.files.values_mut() {
+                        let saving = pf
+                            .open
+                            .get_mut(&path)
+                            .and_then(OpenFile::editing)
+                            .is_some_and(|ed| ed.is_saving());
+                        if !saving {
+                            continue;
+                        }
+                        let worked = result.is_ok();
+                        let refresh = pf.saved(&path, result.clone());
+                        if worked {
+                            // Blaze's own saves send no change event: the Git tab looks again.
+                            pf.git.mark_stale(Instant::now());
+                        }
+                        send_refresh(&self.files_worker.tx, pf.tree.root.clone(), refresh);
+                    }
+                }
+                FilesEvent::EditColored {
+                    path,
+                    generation,
+                    spans,
+                } => {
+                    for pf in self.files.values_mut() {
+                        if let Some(ed) = pf.open.get_mut(&path).and_then(OpenFile::editing) {
+                            ed.colored(generation, spans.clone());
+                        }
+                    }
+                }
                 FilesEvent::IgnoredChanged { root, dirs } => {
                     // git's status leaves ignored files out: the Git tab needn't look again.
                     let Some(pf) = files_for_root(&mut self.files, &root) else {
@@ -1143,7 +1202,7 @@ impl App {
             || self.branch_confirm.is_some()
             || self
                 .shown_files()
-                .is_some_and(|pf| pf.git.confirm.is_some())
+                .is_some_and(|pf| pf.git.confirm.is_some() || pf.asking())
     }
 
     /// Watch the shown project and any with a running session (Claude only edits while it
@@ -1431,6 +1490,40 @@ impl App {
                 }
             }
             Action::FindInTab => self.find_in_tab(),
+            Action::EditFile { path, line } => {
+                self.open_file_at(path.clone(), line);
+                let read = self
+                    .active_files()
+                    .is_some_and(|pf| pf.start_edit(&path, line));
+                if read {
+                    let _ = self.files_worker.tx.send(FilesCmd::ReadForEdit { path });
+                }
+            }
+            Action::SaveFile(path) => self.save_file(&path, false),
+            Action::Overwrite(path) => self.save_file(&path, true),
+            Action::SaveAll => {
+                let unsaved: Vec<PathBuf> = self
+                    .files
+                    .values()
+                    .flat_map(ProjectFiles::unsaved)
+                    .collect();
+                for path in unsaved {
+                    self.save_file(&path, false);
+                }
+            }
+            Action::DoneEditing(path) => {
+                for pf in self.files.values_mut() {
+                    pf.done_editing(&path);
+                }
+            }
+            Action::DiscardEdits(path) => {
+                for pf in self.files.values_mut() {
+                    if pf.open.contains_key(&path) && pf.discard_edits(&path) == After::Close {
+                        pf.close_file(&path);
+                    }
+                }
+            }
+            Action::EditCommand(..) => {}
             Action::FindInSession => self.find_in_session(),
             Action::StepRunning(forward) => self.step_running(forward),
             Action::ToggleDir(dir) => {
@@ -1891,7 +1984,8 @@ impl App {
         }
         // A terminal's find bar counts as its terminal: Ctrl+Shift+F there selects its text.
         let has_keys = self.terminal_has_keys(ctx) || self.find_target(ctx).is_some();
-        for shortcut in shortcuts::take(ctx, has_keys) {
+        let unsaved = self.front_unsaved();
+        for shortcut in shortcuts::take(ctx, has_keys, unsaved.is_some()) {
             // SSH mode shows no projects, Claude sessions or code tabs: only the right
             // panel's toggle applies there.
             if self.cfg.ui.mode == Mode::Ssh {
@@ -1921,6 +2015,11 @@ impl App {
                 Shortcut::PrevRunning => self.apply(ctx, Action::StepRunning(false)),
                 Shortcut::NextRunning => self.apply(ctx, Action::StepRunning(true)),
                 Shortcut::ToggleShells => self.apply(ctx, Action::ToggleShells),
+                Shortcut::Save => {
+                    if let Some(path) = unsaved.clone() {
+                        self.apply(ctx, Action::SaveFile(path));
+                    }
+                }
                 Shortcut::Search | Shortcut::Find => match shortcuts::find_in(shortcut, has_keys) {
                     Some(FindIn::Files) => self.find_in_files(),
                     Some(FindIn::Tab) => self.find_in_tab(),
@@ -2113,6 +2212,65 @@ impl App {
         {
             let _ = self.files_worker.tx.send(FilesCmd::Load { path, version });
         }
+    }
+
+    /// Save `path` wherever it is being edited. `overwrite`: whatever the disk holds now.
+    fn save_file(&mut self, path: &Path, overwrite: bool) {
+        for pf in self.files.values_mut() {
+            let Some(ed) = pf.open.get_mut(path).and_then(OpenFile::editing) else {
+                continue;
+            };
+            let job = if overwrite {
+                ed.overwrite_job()
+            } else {
+                ed.save_job()
+            };
+            if let Some((bytes, expect)) = job {
+                let _ = self.files_worker.tx.send(FilesCmd::Save {
+                    path: path.to_path_buf(),
+                    bytes,
+                    expect,
+                });
+            }
+        }
+    }
+
+    /// Ask for colors for the shown files' editors once typing pauses, and wake up then.
+    fn tick_edit_colors(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let Some(key) = self.shown_files_key() else {
+            return;
+        };
+        let Some(pf) = self.files.get_mut(&key) else {
+            return;
+        };
+        let mut waiting = false;
+        for (path, file) in &mut pf.open {
+            let Some(ed) = file.editing() else {
+                continue;
+            };
+            if let Some((generation, text)) = ed.recolor(now) {
+                let _ = self.files_worker.tx.send(FilesCmd::ColorEdit {
+                    path: path.clone(),
+                    generation,
+                    text,
+                });
+            }
+            waiting |= ed.wants_color();
+        }
+        if waiting {
+            ctx.request_repaint_after(RECOLOR_PAUSE);
+        }
+    }
+
+    /// The code tab in front of the shown files, when it has unsaved changes (Ctrl+S saves it).
+    fn front_unsaved(&mut self) -> Option<PathBuf> {
+        if self.cfg.ui.mode != Mode::Code || !self.cfg.ui.right_open {
+            return None;
+        }
+        let pf = self.active_files()?;
+        let path = pf.active_file()?;
+        pf.open.get(&path)?.is_dirty().then_some(path)
     }
 
     /// Show the next (or previous) running session, across all projects in sidebar order.
@@ -2556,6 +2714,7 @@ impl eframe::App for App {
         self.tick_usage();
         self.tick_branch_counts(&ctx);
         self.drain_file_events();
+        self.tick_edit_colors(&ctx);
         self.drain_git_events();
         self.drain_branch_events(&ctx);
         self.drain_preview_events();
@@ -2712,6 +2871,9 @@ fn send_refresh(tx: &crossbeam_channel::Sender<FilesCmd>, root: PathBuf, refresh
     }
     for (path, version) in refresh.load {
         let _ = tx.send(FilesCmd::Load { path, version });
+    }
+    for path in refresh.edit {
+        let _ = tx.send(FilesCmd::ReadForEdit { path });
     }
 }
 

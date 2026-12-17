@@ -23,6 +23,8 @@ pub enum Shortcut {
     Search,
     /// Ctrl+F: find in a code tab.
     Find,
+    /// Ctrl+S: save the code tab in front.
+    Save,
 }
 
 /// Where a find shortcut searches.
@@ -48,7 +50,9 @@ pub fn find_in(shortcut: Shortcut, terminal_has_keys: bool) -> Option<FindIn> {
 }
 
 /// Take this frame's shortcuts out of the input, so the terminal doesn't also get them.
-pub fn take(ctx: &Context, terminal_has_keys: bool) -> Vec<Shortcut> {
+/// Ctrl+S is taken only when the code tab in front has unsaved changes (`save_ready`), and
+/// then even from a terminal.
+pub fn take(ctx: &Context, terminal_has_keys: bool, save_ready: bool) -> Vec<Shortcut> {
     // Cmd on macOS never reaches the terminal, so there the plain shortcuts always work.
     let terminal_keeps_ctrl = terminal_has_keys && !cfg!(target_os = "macos");
     let ctrl = Modifiers::COMMAND;
@@ -76,6 +80,9 @@ pub fn take(ctx: &Context, terminal_has_keys: bool) -> Vec<Shortcut> {
             found.push(Shortcut::Search);
         } else if !terminal_keeps_ctrl && take(ctrl, Key::F) {
             found.push(Shortcut::Find);
+        }
+        if save_ready && take(ctrl, Key::S) {
+            found.push(Shortcut::Save);
         }
         // With Shift held, most layouts report `{` and `}` rather than `[` and `]`.
         if take(ctrl_shift, Key::OpenBracket) | take(ctrl_shift, Key::OpenCurlyBracket) {
@@ -122,6 +129,7 @@ pub fn label(shortcut: Shortcut, mac: bool) -> String {
         ToggleShells => format!("{ctrl}+{extra_shift}`"),
         Search => format!("{ctrl}+Shift+F"),
         Find => format!("{ctrl}+F"),
+        Save => format!("{ctrl}+S"),
     }
 }
 
@@ -146,6 +154,15 @@ mod tests {
 
     /// Run one frame with these key presses; return the shortcuts and the keys left over.
     fn press(keys: &[(Modifiers, Key)], terminal_has_keys: bool) -> (Vec<Shortcut>, usize) {
+        press_saving(keys, terminal_has_keys, false)
+    }
+
+    /// [`press`], when the code tab in front has unsaved changes (`save_ready`) or not.
+    fn press_saving(
+        keys: &[(Modifiers, Key)],
+        terminal_has_keys: bool,
+        save_ready: bool,
+    ) -> (Vec<Shortcut>, usize) {
         let ctx = Context::default();
         let input = RawInput {
             events: keys
@@ -163,7 +180,7 @@ mod tests {
         let mut taken = Vec::new();
         let mut left = 0;
         let mut output = ctx.run_pass(input, |ctx| {
-            taken = take(ctx, terminal_has_keys);
+            taken = take(ctx, terminal_has_keys, save_ready);
             left = ctx.input(|i| i.events.len());
         });
         output.textures_delta.clear(); // no painter here
@@ -330,5 +347,27 @@ mod tests {
         assert_eq!(cycle(3, None, true), Some(0));
         assert_eq!(cycle(3, None, false), Some(2));
         assert_eq!(cycle(0, None, true), None);
+    }
+
+    #[test]
+    fn ctrl_s_saves_when_the_front_tab_has_unsaved_changes_even_from_a_terminal() {
+        for terminal in [true, false] {
+            let (taken, left) = press_saving(&[(CTRL, Key::S)], terminal, true);
+            assert_eq!((taken, left), (vec![Shortcut::Save], 0));
+        }
+    }
+
+    #[test]
+    fn ctrl_s_is_left_alone_when_nothing_is_unsaved() {
+        for terminal in [true, false] {
+            let (taken, left) = press_saving(&[(CTRL, Key::S)], terminal, false);
+            assert_eq!((taken, left), (vec![], 1));
+        }
+    }
+
+    #[test]
+    fn the_save_shortcut_is_written_ctrl_s() {
+        assert_eq!(label(Shortcut::Save, false), "Ctrl+S");
+        assert_eq!(label(Shortcut::Save, true), "Cmd+S");
     }
 }

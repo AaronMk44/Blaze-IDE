@@ -10,6 +10,7 @@ use egui::{
     Layout, Margin, Panel, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, TextWrapMode, Ui,
     WidgetText, pos2, vec2,
 };
+use egui_dock::tab_viewer::OnCloseResponse;
 use egui_dock::{DockArea, TabViewer};
 
 use crate::app::{Action, App};
@@ -395,11 +396,22 @@ fn tabs(
     }
     let close = std::mem::take(&mut viewer.close);
     for tab in close {
-        if let Some(at) = pf.dock.find_tab(&tab) {
+        if pf.request_close(&tab)
+            && let Some(at) = pf.dock.find_tab(&tab)
+        {
             pf.dock.remove_tab(at);
         }
     }
     pf.forget_closed();
+}
+
+/// A code tab's title: `● main.rs` while it has unsaved changes.
+pub fn tab_title(name: &str, dirty: bool) -> String {
+    if dirty {
+        format!("● {name}")
+    } else {
+        name.to_owned()
+    }
 }
 
 struct CodeTabs<'a> {
@@ -428,10 +440,17 @@ impl TabViewer for CodeTabs<'_> {
 
     fn title(&mut self, tab: &mut CodeTab) -> WidgetText {
         let name = match tab {
-            CodeTab::File(path) => path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            ),
+            CodeTab::File(path) => {
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let dirty = self
+                    .open
+                    .get(path.as_path())
+                    .is_some_and(OpenFile::is_dirty);
+                tab_title(&name, dirty)
+            }
             CodeTab::Git => "Git".to_owned(),
             CodeTab::Search => "Search".to_owned(),
             CodeTab::Diff => self.git.diff_title(),
@@ -459,6 +478,22 @@ impl TabViewer for CodeTabs<'_> {
             CodeTab::Search => {
                 crate::ui::search_tab::show(ui, self.root, self.search, self.actions);
             }
+        }
+    }
+
+    /// The tab's close button: a file with unsaved changes asks first.
+    fn on_close(&mut self, tab: &mut CodeTab) -> OnCloseResponse {
+        let CodeTab::File(path) = tab else {
+            return OnCloseResponse::Close;
+        };
+        if self
+            .open
+            .get_mut(path.as_path())
+            .is_none_or(OpenFile::may_close)
+        {
+            OnCloseResponse::Close
+        } else {
+            OnCloseResponse::Focus
         }
     }
 
@@ -1448,5 +1483,11 @@ mod tests {
     #[test]
     fn the_header_has_no_label_outside_a_repo() {
         assert_eq!(header_texts(None), vec!["FILES".to_owned()]);
+    }
+
+    #[test]
+    fn an_unsaved_tab_has_a_dot() {
+        assert_eq!(tab_title("main.rs", true), "● main.rs");
+        assert_eq!(tab_title("main.rs", false), "main.rs");
     }
 }
