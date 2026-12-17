@@ -11,6 +11,9 @@ use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{RecursiveMode, Watcher};
 
 use crate::files::changes::ChangeKind;
+use crate::files::edit_text::{
+    CantEdit, EDIT_LIMIT, Expect, ForEdit, SaveError, raw_text_file, read_for_edit, save_file,
+};
 use crate::files::highlight::{Highlighter, Span};
 use crate::files::ignore_rules::IgnoreRules;
 use crate::files::listing::{AllFiles, Entry, list_all, list_dir};
@@ -28,6 +31,20 @@ pub enum Cmd {
     WatchGit { root: PathBuf, dirs: Vec<PathBuf> },
     /// List every file in a project, for quick-open.
     ListAll(PathBuf),
+    /// Read a file for editing (not the viewer's copy: tabs and line endings as they are).
+    ReadForEdit { path: PathBuf },
+    /// Save a file being edited, if the disk holds what `expect` says.
+    Save {
+        path: PathBuf,
+        bytes: Vec<u8>,
+        expect: Expect,
+    },
+    /// Color the text of a file being edited.
+    ColorEdit {
+        path: PathBuf,
+        generation: u64,
+        text: String,
+    },
 }
 
 #[derive(Debug)]
@@ -75,6 +92,20 @@ pub enum Event {
     GitChanged {
         root: PathBuf,
     },
+    EditRead {
+        path: PathBuf,
+        result: Result<ForEdit, CantEdit>,
+    },
+    /// A save finished: Ok holds the bytes written.
+    Saved {
+        path: PathBuf,
+        result: Result<Vec<u8>, SaveError>,
+    },
+    EditColored {
+        path: PathBuf,
+        generation: u64,
+        spans: Arc<Vec<Vec<Span>>>,
+    },
 }
 
 pub struct FilesWorker {
@@ -86,6 +117,8 @@ pub struct FilesWorker {
 const DEBOUNCE: Duration = Duration::from_millis(200);
 /// ...or at least this often while it keeps changing.
 const MAX_DELAY: Duration = Duration::from_secs(1);
+/// How long a file Blaze saved counts as Blaze's own change (see [`Worker::own_writes`]).
+const OWN_WRITE_WINDOW: Duration = Duration::from_secs(5);
 /// Quick-open lists at most this many files.
 pub(crate) const ALL_FILES_CAP: usize = 20_000;
 
@@ -120,6 +153,7 @@ pub fn spawn(ctx: egui::Context) -> FilesWorker {
         git_changed: Vec::new(),
         first_change: None,
         last_change: None,
+        own_writes: HashMap::new(),
     };
     std::thread::Builder::new()
         .name("blaze-files".into())
@@ -135,10 +169,13 @@ struct Job {
     path: PathBuf,
     version: u64,
     content: Arc<Content>,
+    /// The text of a file being edited (`version` is its generation), not the viewer's.
+    edit: bool,
 }
 
-/// The newest version asked for, per file. A coloring job for an older one stops early.
-type Latest = Arc<Mutex<HashMap<PathBuf, u64>>>;
+/// The newest version asked for, per file and kind (viewer or editor). A coloring job for an
+/// older one stops early.
+type Latest = Arc<Mutex<HashMap<(PathBuf, bool), u64>>>;
 
 struct Watched {
     _watcher: notify::RecommendedWatcher,
@@ -166,6 +203,10 @@ struct Worker {
     git_changed: Vec<PathBuf>,
     first_change: Option<Instant>,
     last_change: Option<Instant>,
+    /// Files this worker saved, with the bytes and when: a watcher change to one that still
+    /// holds exactly those bytes is Blaze's own save, so it isn't reported (it would count as
+    /// "changed by Claude").
+    own_writes: HashMap<PathBuf, (Vec<u8>, Instant)>,
 }
 
 impl Worker {
@@ -210,17 +251,53 @@ impl Worker {
             Cmd::Load { path, version } => {
                 let content = Arc::new(load(&path));
                 if content.text().is_some_and(|f| f.highlight) {
-                    self.latest.lock().unwrap().insert(path.clone(), version);
+                    self.latest
+                        .lock()
+                        .unwrap()
+                        .insert((path.clone(), false), version);
                     let _ = self.jobs.send(Job {
                         path: path.clone(),
                         version,
                         content: content.clone(),
+                        edit: false,
                     });
                 }
                 self.send(Event::Loaded {
                     path,
                     version,
                     content,
+                });
+            }
+            Cmd::ReadForEdit { path } => {
+                let result = read_for_edit(&path, EDIT_LIMIT);
+                self.send(Event::EditRead { path, result });
+            }
+            Cmd::Save {
+                path,
+                bytes,
+                expect,
+            } => {
+                let result = save_file(&path, &bytes, &expect).map(|()| {
+                    self.own_writes
+                        .insert(path.clone(), (bytes.clone(), Instant::now()));
+                    bytes
+                });
+                self.send(Event::Saved { path, result });
+            }
+            Cmd::ColorEdit {
+                path,
+                generation,
+                text,
+            } => {
+                self.latest
+                    .lock()
+                    .unwrap()
+                    .insert((path.clone(), true), generation);
+                let _ = self.jobs.send(Job {
+                    path,
+                    version: generation,
+                    content: Arc::new(Content::Text(raw_text_file(&text))),
+                    edit: true,
                 });
             }
             Cmd::ListAll(root) => {
@@ -339,6 +416,7 @@ impl Worker {
     fn flush(&mut self) {
         self.first_change = None;
         self.last_change = None;
+        self.drop_own_writes();
         let mut by_root: Vec<(PathBuf, Vec<Change>)> = Vec::new();
         for (root, change) in self.pending.drain(..) {
             match by_root.iter_mut().find(|(r, _)| *r == root) {
@@ -362,6 +440,28 @@ impl Worker {
         for root in std::mem::take(&mut self.git_changed) {
             self.send(Event::GitChanged { root });
         }
+    }
+}
+
+impl Worker {
+    /// Leave out pending changes that are only Blaze's own saves: the file still holds
+    /// exactly what was written. Only `Modified`: a save that brings back a deleted file is
+    /// reported, so the tree lists it.
+    fn drop_own_writes(&mut self) {
+        let now = Instant::now();
+        self.own_writes
+            .retain(|_, (_, at)| now.duration_since(*at) < OWN_WRITE_WINDOW);
+        if self.own_writes.is_empty() {
+            return;
+        }
+        let own = &self.own_writes;
+        self.pending.retain(|(_, change)| {
+            let ours = change.kind == ChangeKind::Modified
+                && own.get(&change.path).is_some_and(|(bytes, _)| {
+                    std::fs::read(&change.path).is_ok_and(|now| now == *bytes)
+                });
+            !ours
+        });
     }
 }
 
@@ -455,7 +555,8 @@ impl Colorer {
         // Loaded on the first job, so starting Blaze doesn't pay for it.
         let mut highlighter: Option<Highlighter> = None;
         while let Ok(job) = jobs.recv() {
-            let current = || self.latest.lock().unwrap().get(&job.path) == Some(&job.version);
+            let key = (job.path.clone(), job.edit);
+            let current = || self.latest.lock().unwrap().get(&key) == Some(&job.version);
             if !current() {
                 continue;
             }
@@ -466,10 +567,19 @@ impl Colorer {
             let Some(spans) = h.highlight(&job.path, file, &|| !current()) else {
                 continue;
             };
-            let event = Event::Highlighted {
-                path: job.path,
-                version: job.version,
-                spans: Arc::new(spans),
+            let spans = Arc::new(spans);
+            let event = if job.edit {
+                Event::EditColored {
+                    path: job.path,
+                    generation: job.version,
+                    spans,
+                }
+            } else {
+                Event::Highlighted {
+                    path: job.path,
+                    version: job.version,
+                    spans,
+                }
             };
             if self.tx.send(event).is_ok() {
                 self.ctx.request_repaint();
@@ -481,6 +591,7 @@ impl Colorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::edit_text::{Expect, SaveError};
     use crate::files::highlight::Token;
     use crate::testutil::TempDir;
     use std::fs;
@@ -805,5 +916,102 @@ mod tests {
             }
         }
         assert!(folder_events <= 10, "{folder_events} folder events");
+    }
+
+    #[test]
+    fn reads_a_file_for_editing() {
+        let t = TempDir::new("fw-edit-read");
+        let path = t.path().join("main.rs");
+        fs::write(&path, "a\r\nb").unwrap();
+        let w = spawn(egui::Context::default());
+        w.tx.send(Cmd::ReadForEdit { path: path.clone() }).unwrap();
+        let (p, result) = next(&w, |e| match e {
+            Event::EditRead { path, result } => Some((path, result)),
+            _ => None,
+        });
+        assert_eq!(p, path);
+        assert_eq!(result.unwrap().raw.text, "a\nb");
+    }
+
+    #[test]
+    fn a_save_is_refused_when_the_file_changed() {
+        let t = TempDir::new("fw-save-refused");
+        let path = t.path().join("a.txt");
+        fs::write(&path, "theirs").unwrap();
+        let w = spawn(egui::Context::default());
+        w.tx.send(Cmd::Save {
+            path: path.clone(),
+            bytes: b"mine".to_vec(),
+            expect: Expect::Same(b"old".to_vec()),
+        })
+        .unwrap();
+        let result = next(&w, |e| match e {
+            Event::Saved { result, .. } => Some(result),
+            _ => None,
+        });
+        assert_eq!(result, Err(SaveError::Changed(Some(b"theirs".to_vec()))));
+    }
+
+    /// Save `text` to `path` through the worker and wait until it's done.
+    fn save(w: &FilesWorker, path: &Path, text: &str) {
+        w.tx.send(Cmd::Save {
+            path: path.to_path_buf(),
+            bytes: text.as_bytes().to_vec(),
+            expect: Expect::Anything,
+        })
+        .unwrap();
+        let result = next(w, |e| match e {
+            Event::Saved { result, .. } => Some(result),
+            _ => None,
+        });
+        assert_eq!(result, Ok(text.as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn our_own_save_is_not_reported_as_a_change() {
+        let t = TempDir::new("fw-own-save");
+        let root = crate::project_info::canonical(t.path()).unwrap();
+        let mine = root.join("a.txt");
+        let other = root.join("b.txt");
+        fs::write(&mine, "old").unwrap();
+        let w = spawn(egui::Context::default());
+        watching(&w, &root);
+        save(&w, &mine, "mine");
+        fs::write(&other, "x").unwrap();
+        let all = changes_until(&w, &other);
+        assert!(!has(&all, &mine), "{all:?}");
+    }
+
+    #[test]
+    fn a_different_write_after_our_save_is_reported() {
+        let t = TempDir::new("fw-save-then-theirs");
+        let root = crate::project_info::canonical(t.path()).unwrap();
+        let file = root.join("a.txt");
+        fs::write(&file, "old").unwrap();
+        let w = spawn(egui::Context::default());
+        watching(&w, &root);
+        save(&w, &file, "mine");
+        fs::write(&file, "theirs").unwrap();
+        changes_until(&w, &file);
+    }
+
+    #[test]
+    fn colors_text_being_edited() {
+        let t = TempDir::new("fw-edit-color");
+        let w = spawn(egui::Context::default());
+        w.tx.send(Cmd::ColorEdit {
+            path: t.path().join("main.rs"),
+            generation: 3,
+            text: "fn main() {}\n".into(),
+        })
+        .unwrap();
+        let (generation, spans) = next(&w, |e| match e {
+            Event::EditColored {
+                generation, spans, ..
+            } => Some((generation, spans)),
+            _ => None,
+        });
+        assert_eq!(generation, 3);
+        assert!(!spans[0].is_empty());
     }
 }

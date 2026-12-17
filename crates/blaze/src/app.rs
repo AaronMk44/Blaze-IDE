@@ -963,6 +963,10 @@ impl App {
                     pf.git.mark_stale(Instant::now());
                     send_refresh(&self.files_worker.tx, root, refresh);
                 }
+                // Wired up with the editor.
+                FilesEvent::EditRead { .. }
+                | FilesEvent::Saved { .. }
+                | FilesEvent::EditColored { .. } => {}
                 FilesEvent::IgnoredChanged { root, dirs } => {
                     // git's status leaves ignored files out: the Git tab needn't look again.
                     let Some(pf) = files_for_root(&mut self.files, &root) else {
