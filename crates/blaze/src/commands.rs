@@ -45,6 +45,8 @@ pub struct Situation {
     pub snippets: Vec<(String, String)>,
     /// The project on screen can have branch folders (Code mode, its folder is there).
     pub can_branch: bool,
+    /// Some open file, in any project, has unsaved changes.
+    pub unsaved: bool,
 }
 
 pub struct RunningSession {
@@ -55,10 +57,16 @@ pub struct RunningSession {
     pub needs_you: bool,
 }
 
+#[derive(Default)]
 pub struct FrontFile {
     pub path: PathBuf,
     /// The path inside the project, with `/`.
     pub relative: String,
+    /// ✎ Edit would work on it now.
+    pub can_edit: bool,
+    pub editing: bool,
+    /// Being edited, with unsaved changes.
+    pub dirty: bool,
 }
 
 /// What a row does when picked.
@@ -216,6 +224,20 @@ pub fn commands(s: &Situation) -> Vec<Entry> {
                 vec![Action::AddToClaude(text)],
             );
         }
+        if file.dirty {
+            let save = vec![Action::SaveFile(file.path.clone())];
+            list.add("file-save", "File: Save", key(Shortcut::Save), save);
+        }
+        if file.editing {
+            let done = vec![Action::DoneEditing(file.path.clone())];
+            list.add("file-done", "File: Done editing", None, done);
+        } else if file.can_edit {
+            let edit = vec![Action::EditFile {
+                path: file.path.clone(),
+                line: None,
+            }];
+            list.add("file-edit", "File: Edit in Blaze", None, edit);
+        }
         if let Some(editor) = &s.editor {
             let open = vec![Action::OpenInEditor(file.path.clone(), None)];
             list.add(
@@ -239,6 +261,14 @@ pub fn commands(s: &Situation) -> Vec<Entry> {
             "File: Find in file",
             key(Shortcut::Find),
             vec![Action::FindInTab],
+        );
+    }
+    if s.unsaved {
+        list.add(
+            "file-save-all",
+            "File: Save all",
+            None,
+            vec![Action::SaveAll],
         );
     }
     if code && s.front_tab {
@@ -419,6 +449,9 @@ pub fn takes_keyboard(action: &Action) -> bool {
             | Action::OpenServerForm(_)
             | Action::OpenSnippetForm(_)
             | Action::OpenNewBranch(_)
+            | Action::EditFile { .. }
+            | Action::SaveFile(_)
+            | Action::DoneEditing(_)
     )
 }
 
@@ -445,6 +478,8 @@ mod tests {
             front_file: Some(FrontFile {
                 path: PathBuf::from("/p/src/main.rs"),
                 relative: "src/main.rs".into(),
+                can_edit: true,
+                ..Default::default()
             }),
             editor: Some("VS Code".into()),
             git: Some(true),
@@ -506,6 +541,7 @@ mod tests {
                 "Project: Rename",
                 "Project: Reveal folder",
                 "File: Add to Claude",
+                "File: Edit in Blaze",
                 "File: Open in VS Code",
                 reveal.as_str(),
                 "File: Copy path",
@@ -685,6 +721,7 @@ mod tests {
             front_file: Some(FrontFile {
                 path: "/p/a\nb.rs".into(),
                 relative: "a\nb.rs".into(),
+                ..Default::default()
             }),
             ..full()
         };
@@ -726,6 +763,97 @@ mod tests {
         );
     }
 
+    fn with_front(can_edit: bool, editing: bool, dirty: bool) -> Situation {
+        Situation {
+            front_file: Some(FrontFile {
+                path: PathBuf::from("/p/src/main.rs"),
+                relative: "src/main.rs".into(),
+                can_edit,
+                editing,
+                dirty,
+            }),
+            ..full()
+        }
+    }
+
+    fn actions_of(s: &Situation, label: &str) -> Vec<Action> {
+        let entry = commands(s).into_iter().find(|e| e.label == label);
+        match entry.map(|e| e.run) {
+            Some(Run::Actions(list)) => list,
+            other => panic!("{label}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_save_and_done_follow_the_front_file() {
+        let file = || PathBuf::from("/p/src/main.rs");
+        let shown = |s: &Situation| {
+            ["File: Edit in Blaze", "File: Save", "File: Done editing"].map(|l| has(s, l))
+        };
+        assert_eq!(
+            shown(&with_front(false, false, false)),
+            [false, false, false]
+        );
+        assert_eq!(shown(&with_front(true, false, false)), [true, false, false]);
+        assert_eq!(shown(&with_front(true, true, false)), [false, false, true]);
+        assert_eq!(shown(&with_front(true, true, true)), [false, true, true]);
+        let editing = with_front(true, true, true);
+        assert_eq!(
+            actions_of(&with_front(true, false, false), "File: Edit in Blaze"),
+            [Action::EditFile {
+                path: file(),
+                line: None
+            }]
+        );
+        assert_eq!(
+            actions_of(&editing, "File: Save"),
+            [Action::SaveFile(file())]
+        );
+        assert_eq!(
+            actions_of(&editing, "File: Done editing"),
+            [Action::DoneEditing(file())]
+        );
+        let save = commands(&editing)
+            .into_iter()
+            .find(|e| e.label == "File: Save")
+            .unwrap();
+        assert_eq!(save.keys.as_deref(), Some("Ctrl+S"));
+        let labels = labels(&editing);
+        let add = labels
+            .iter()
+            .position(|l| l == "File: Add to Claude")
+            .unwrap();
+        assert_eq!(labels[add + 1], "File: Save");
+    }
+
+    #[test]
+    fn save_all_shows_when_anything_is_unsaved() {
+        assert!(!has(&full(), "File: Save all"));
+        let unsaved = Situation {
+            unsaved: true,
+            front_file: None,
+            front_tab: false,
+            ..full()
+        };
+        assert!(has(&unsaved, "File: Save all"));
+        assert_eq!(actions_of(&unsaved, "File: Save all"), [Action::SaveAll]);
+    }
+
+    #[test]
+    fn editing_commands_keep_the_keyboard_off_the_terminal() {
+        let path = PathBuf::from("/p/a.rs");
+        for action in [
+            Action::EditFile {
+                path: path.clone(),
+                line: None,
+            },
+            Action::SaveFile(path.clone()),
+            Action::DoneEditing(path),
+        ] {
+            assert!(takes_keyboard(&action), "{action:?}");
+        }
+    }
+
     #[test]
     fn nothing_in_the_list_ends_or_deletes_anything() {
         let ssh = Situation {
@@ -751,6 +879,8 @@ mod tests {
                                 | Action::ConfirmExit
                                 | Action::Git(GitAction::AskDiscard(_))
                                 | Action::Git(GitAction::AskAbort)
+                                | Action::DiscardEdits(_)
+                                | Action::Overwrite(_)
                         ),
                         "{} runs {a:?}",
                         entry.label

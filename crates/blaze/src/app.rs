@@ -16,7 +16,7 @@ use crate::editor::{Editor, find_editor};
 use crate::external;
 use crate::files::editing::{After, RECOLOR_PAUSE};
 use crate::files::find::FindBar;
-use crate::files::project::{OpenFile, ProjectFiles, Refresh, Tab};
+use crate::files::project::{Edit, OpenFile, ProjectFiles, Refresh, Tab};
 use crate::git::state::Confirm;
 use crate::git::state::{GitAction, RepoState};
 use crate::git::worktree::Removed;
@@ -705,9 +705,18 @@ impl App {
                 if let Tab::File(path) = tab {
                     let relative = crate::files::listing::to_relative(&pf.tree.root, path)
                         .unwrap_or_else(|| path.display().to_string());
+                    let open = pf.open.get(path.as_path());
+                    let editor = self.editor.as_ref().map(|e| e.name.as_str());
+                    let can_edit = open.is_some_and(|f| {
+                        matches!(f.edit, Edit::Off)
+                            && ui::editor::edit_offer(f, editor) == ui::editor::EditOffer::Enabled
+                    });
                     front_file = Some(FrontFile {
                         path: path.clone(),
                         relative,
+                        can_edit,
+                        editing: open.is_some_and(|f| matches!(f.edit, Edit::On(_))),
+                        dirty: open.is_some_and(OpenFile::is_dirty),
                     });
                 }
             }
@@ -751,6 +760,7 @@ impl App {
                 .collect(),
             snippets,
             can_branch,
+            unsaved: self.files.values().any(|pf| !pf.unsaved().is_empty()),
         }
     }
 
