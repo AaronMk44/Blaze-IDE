@@ -1518,9 +1518,11 @@ impl App {
             }
             Action::FindInTab => self.find_in_tab(),
             Action::EditFile { path, line } => {
-                // From the palette or a menu: where the text view was showing, if it was.
-                let line = line.or_else(|| ui::editor::middle_line(ctx, &path));
-                self.open_file_at(path.clone(), line);
+                // A tab already open starts where its text view was (a new tab: the top).
+                let open = (self.active_files()).is_some_and(|pf| pf.open.contains_key(&path));
+                let shown = open.then(|| ui::editor::middle_line(ctx, &path)).flatten();
+                // The line goes to the editor only: an Edit that fails leaves the view alone.
+                self.open_file_at(path.clone(), None);
                 // One editor per file: the editing actions find it by its path.
                 let Some(key) = self.shown_files_key() else {
                     return;
@@ -1537,7 +1539,7 @@ impl App {
                 }
                 let read = self
                     .active_files()
-                    .is_some_and(|pf| pf.start_edit(&path, line));
+                    .is_some_and(|pf| pf.start_edit_at(&path, line, shown));
                 if read {
                     let _ = self.files_worker.tx.send(FilesCmd::ReadForEdit { path });
                 }
@@ -2427,7 +2429,8 @@ impl App {
         if self.close_prompt {
             return;
         }
-        let hidden = hidden_question(&self.files, self.shown_files_key().as_deref());
+        let shown = self.shown_files_key();
+        let hidden = hidden_question(&self.files, shown.as_deref(), |k| self.can_show(k));
         if hidden.is_some() && hidden != self.brought_question {
             let (key, path) = hidden.clone().unwrap_or_default();
             self.show_unsaved(ctx, &key, path);
@@ -2435,14 +2438,39 @@ impl App {
         self.brought_question = hidden;
     }
 
-    /// Show `path`, a file of files state `key`: its project, in Code mode, its tab in front.
+    /// A session of `project` that runs (or ran) in `folder`, to show that folder.
+    fn session_in_folder(&self, project: &str, folder: &Path) -> Option<String> {
+        (self.live.iter())
+            .filter(|l| l.project == project && same_path(&l.folder, folder))
+            .max_by_key(|l| l.running())
+            .map(|l| l.id().to_owned())
+    }
+
+    /// Whether files state `key` can be shown: a project's own folder, or a branch folder
+    /// with a session to select.
+    fn can_show(&self, key: &str) -> bool {
+        match key.split_once('|') {
+            None => true,
+            Some((project, _)) => (self.files.get(key))
+                .is_some_and(|pf| self.session_in_folder(project, &pf.tree.root).is_some()),
+        }
+    }
+
+    /// Show `path`, a file of files state `key`: its project (and, in a branch folder, a
+    /// session there), in Code mode, its tab in front.
     fn show_unsaved(&mut self, ctx: &egui::Context, key: &str, path: PathBuf) {
         let project = key.split('|').next().unwrap_or(key).to_owned();
         if self.cfg.ui.mode != Mode::Code {
             self.apply(ctx, Action::SetMode(Mode::Code));
         }
         if self.cfg.ui.active_project.as_deref() != Some(project.as_str()) {
-            self.apply(ctx, Action::SelectProject(project));
+            self.apply(ctx, Action::SelectProject(project.clone()));
+        }
+        if key.contains('|')
+            && let Some(root) = self.files.get(key).map(|pf| pf.tree.root.clone())
+            && let Some(session) = self.session_in_folder(&project, &root)
+        {
+            self.select_session(&project, &session);
         }
         if !self.cfg.ui.right_open {
             self.cfg.ui.right_open = true;
@@ -3108,10 +3136,11 @@ pub fn edited_elsewhere<'a>(
 }
 
 /// The first file asking a question (files state key, path) in a files state that isn't
-/// `shown`: none while the shown one asks.
+/// `shown` but that `can_show` can bring into view: none while the shown one asks.
 pub fn hidden_question(
     files: &HashMap<String, ProjectFiles>,
     shown: Option<&str>,
+    can_show: impl Fn(&str) -> bool,
 ) -> Option<(String, PathBuf)> {
     if shown
         .and_then(|k| files.get(k))
@@ -3120,7 +3149,7 @@ pub fn hidden_question(
         return None;
     }
     let mut asking: Vec<(String, PathBuf)> = (files.iter())
-        .filter(|(k, _)| Some(k.as_str()) != shown)
+        .filter(|(k, _)| Some(k.as_str()) != shown && can_show(k))
         .flat_map(|(k, pf)| {
             (pf.open.iter())
                 .filter(|(_, f)| matches!(&f.edit, Edit::On(ed) if ed.ask.is_some()))
@@ -3228,28 +3257,44 @@ mod tests {
         for key in ["shop-app", "try-redis"] {
             files.insert(key.to_owned(), ProjectFiles::new(PathBuf::from("/w")));
         }
-        assert_eq!(hidden_question(&files, Some("try-redis")), None);
-        let read = ForEdit {
-            raw: decode(b"a").unwrap(),
-            bytes: b"a".to_vec(),
-            read_only: false,
+        let any = |_: &str| true;
+        assert_eq!(hidden_question(&files, Some("try-redis"), any), None);
+        let open = |files: &mut HashMap<String, ProjectFiles>, key: &str, path: &PathBuf| {
+            let read = ForEdit {
+                raw: decode(b"a").unwrap(),
+                bytes: b"a".to_vec(),
+                read_only: false,
+            };
+            let mut ed = Editing::new(read, None);
+            ed.ask = Some(Ask::Overwrite);
+            let file = OpenFile {
+                edit: Edit::On(Box::new(ed)),
+                ..Default::default()
+            };
+            let pf = (files.entry(key.to_owned()))
+                .or_insert_with(|| ProjectFiles::new(PathBuf::from("/w")));
+            pf.open.insert(path.clone(), file);
         };
-        let mut ed = Editing::new(read, None);
-        ed.ask = Some(Ask::Overwrite);
-        let file = OpenFile {
-            edit: Edit::On(Box::new(ed)),
-            ..Default::default()
-        };
-        files
-            .get_mut("shop-app")
-            .unwrap()
-            .open
-            .insert(path.clone(), file);
+        open(&mut files, "shop-app", &path);
         assert_eq!(
-            hidden_question(&files, Some("try-redis")),
+            hidden_question(&files, Some("try-redis"), any),
+            Some(("shop-app".to_owned(), path.clone()))
+        );
+        assert_eq!(
+            hidden_question(&files, Some("shop-app"), any),
+            None,
+            "shown"
+        );
+        // A branch folder with no session to select can't be shown: the next one can.
+        let fix = PathBuf::from("/w/shop-app-fix-login/main.rs");
+        open(&mut files, "shop-app|/w/shop-app-fix-login", &fix);
+        let main_only = |k: &str| !k.contains('|');
+        assert_eq!(
+            hidden_question(&files, Some("try-redis"), main_only),
             Some(("shop-app".to_owned(), path))
         );
-        assert_eq!(hidden_question(&files, Some("shop-app")), None, "shown");
+        files.remove("shop-app");
+        assert_eq!(hidden_question(&files, Some("try-redis"), main_only), None);
     }
 
     #[test]

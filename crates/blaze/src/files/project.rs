@@ -313,6 +313,14 @@ impl ProjectFiles {
         }
     }
 
+    /// Edit from a menu or the palette: at `asked` if given, else (a file not being edited
+    /// yet) at `shown`, the line its text view showed. An editor already open keeps its place.
+    pub fn start_edit_at(&mut self, path: &Path, asked: Option<u32>, shown: Option<u32>) -> bool {
+        let editing = (self.open.get(path)).is_some_and(|f| !matches!(f.edit, Edit::Off));
+        let line = asked.or(shown.filter(|_| !editing));
+        self.start_edit(path, line)
+    }
+
     /// A read for editing finished: start editing, or say why it can't. For a file already
     /// being edited, it is a fresh look at the disk after a change.
     pub fn edit_read(
@@ -1209,6 +1217,23 @@ mod tests {
         assert!(p.open[a].preview.view.show_source);
         let ed = p.open.get_mut(a).unwrap().editing().unwrap();
         assert_eq!((ed.goto, ed.text.as_str()), (Some(4), "x"));
+    }
+
+    #[test]
+    fn edit_from_a_menu_keeps_an_open_editors_place() {
+        // The text view last showed line 20; the editor has since moved on.
+        let mut p = editing("mine");
+        let a = Path::new("/p/a.rs");
+        p.open.get_mut(a).unwrap().editing().unwrap().goto = None;
+        assert!(!p.start_edit_at(a, None, Some(20)));
+        assert_eq!(p.open.get_mut(a).unwrap().editing().unwrap().goto, None);
+        assert!(!p.start_edit_at(a, Some(7), Some(20)));
+        assert_eq!(p.open.get_mut(a).unwrap().editing().unwrap().goto, Some(7));
+        // Not being edited yet: it starts where the view was.
+        let mut p = sample();
+        assert!(p.start_edit_at(a, None, Some(20)));
+        assert!(matches!(p.open[a].edit, Edit::Opening(Some(20))));
+        assert_eq!(p.open[a].goto_line, None, "the viewer isn't moved");
     }
 
     #[test]

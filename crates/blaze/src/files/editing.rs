@@ -251,6 +251,8 @@ impl Editing {
             // what's on disk: the next change reads again, and a save checks first.
             Err(CantEdit::Error(_)) => DiskOutcome::Nothing,
             Err(_) if !self.is_dirty() => DiskOutcome::Unreadable,
+            // Keep mine was already chosen over a version Blaze can't read.
+            Err(_) if self.base == Expect::Anything => DiskOutcome::Nothing,
             Err(_) => {
                 self.theirs = Some(Theirs::Unreadable);
                 self.disk = DiskState::Changed;
@@ -586,6 +588,17 @@ mod tests {
         assert_eq!(ed.disk, DiskState::Same);
         ed.load_theirs();
         assert_eq!(ed.text, "old mine", "nothing of theirs left to load");
+    }
+
+    #[test]
+    fn keep_mine_over_an_unreadable_file_stays_kept() {
+        // Read again later (the project watched again): still unreadable, nothing new.
+        let mut ed = Editing::new(read(b"a"), None);
+        typed(&mut ed, "b");
+        assert_eq!(ed.disk_read(Err(CantEdit::NotUtf8)), DiskOutcome::Conflict);
+        ed.keep_mine();
+        assert_eq!(ed.disk_read(Err(CantEdit::NotUtf8)), DiskOutcome::Nothing);
+        assert_eq!(ed.disk, DiskState::Same);
     }
 
     #[test]

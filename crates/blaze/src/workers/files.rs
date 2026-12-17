@@ -12,7 +12,8 @@ use notify::{RecursiveMode, Watcher};
 
 use crate::files::changes::ChangeKind;
 use crate::files::edit_text::{
-    CantEdit, EDIT_LIMIT, Expect, ForEdit, SaveError, raw_text_file, read_for_edit, save_file,
+    CantEdit, EDIT_LIMIT, Expect, ForEdit, READ_RETRY, SaveError, raw_text_file, read_for_edit,
+    retry_read, save_file,
 };
 use crate::files::highlight::{Highlighter, Span};
 use crate::files::ignore_rules::IgnoreRules;
@@ -269,7 +270,7 @@ impl Worker {
                 });
             }
             Cmd::ReadForEdit { path } => {
-                let result = read_for_edit(&path, EDIT_LIMIT);
+                let result = retry_read(|| read_for_edit(&path, EDIT_LIMIT), &READ_RETRY);
                 self.send(Event::EditRead { path, result });
             }
             Cmd::Save {

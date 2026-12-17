@@ -198,22 +198,29 @@ fn selected(state: &TextEditState) -> (usize, usize) {
     })
 }
 
+/// Pasted text (a middle-click paste too, which needs no keyboard) gets plain `\n` line ends:
+/// saving gives every line the file's own ending. A terminal's paste is unchanged by it: the
+/// terminal sends every line end as `\r`.
+fn plain_new_lines(ui: &Ui) {
+    ui.input_mut(|i| {
+        for event in &mut i.events {
+            if let Event::Paste(text) | Event::MiddleClickPaste { text, .. } = event
+                && text.contains('\r')
+            {
+                *text = text.replace("\r\n", "\n").replace('\r', "\n");
+            }
+        }
+    });
+}
+
 /// The editor's own keys, before the `TextEdit` sees them: Esc stays in the editor, Tab and
-/// Shift+Tab indent with the file's unit, Enter keeps the indent, pasted `\r\n` becomes `\n`.
-/// True if the text changed.
+/// Shift+Tab indent with the file's unit, Enter keeps the indent. True if the text changed.
 fn keys(ui: &Ui, ed: &mut Editing, state: &mut TextEditState) -> bool {
     let (outdents, indents, enters) = ui.input_mut(|i| {
         i.consume_key(Modifiers::NONE, Key::Escape);
         let outdents = i.count_and_consume_key(Modifiers::SHIFT, Key::Tab);
         let indents = i.count_and_consume_key(Modifiers::NONE, Key::Tab);
         let enters = i.count_and_consume_key(Modifiers::NONE, Key::Enter);
-        for event in &mut i.events {
-            if let Event::Paste(text) = event
-                && text.contains('\r')
-            {
-                *text = text.replace("\r\n", "\n").replace('\r', "\n");
-            }
-        }
         (outdents, indents, enters)
     });
     let mut changed = false;
@@ -272,6 +279,7 @@ pub fn body(
         ed.view_ready = true;
     }
     let mut changed = false;
+    plain_new_lines(ui);
     if ctx.memory(|m| m.has_focus(id)) {
         changed = keys(ui, ed, &mut state);
     }
@@ -421,6 +429,16 @@ pub fn body(
     let gutter = ui
         .interact(gutter_rect, id.with("gutter"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
+    // The selection as the press finds it: by the release, the click outside the text has
+    // taken the keyboard away and the text box has dropped its selection.
+    if gutter.is_pointer_button_down_on() && ui.input(|i| i.pointer.any_pressed()) {
+        let state = TextEditState::load(&ctx, id).unwrap_or_default();
+        let range = state
+            .cursor
+            .char_range()
+            .map_or((0, 0), |r| (r.secondary.index.0, r.primary.index.0));
+        ctx.data_mut(|d| d.insert_temp(id.with("gutter-from"), range));
+    }
     if gutter.clicked()
         && let Some(pos) = gutter.interact_pointer_pos()
     {
@@ -428,28 +446,40 @@ pub fn body(
             .rows
             .partition_point(|r| origin.y + r.rect().bottom() < pos.y)
             .min(galley.rows.len().saturating_sub(1));
-        // Shift+click: every line from the last plain click's line to this one.
-        let anchor_id = id.with("gutter-anchor");
-        let shift = ui.input(|i| i.modifiers.shift);
-        let anchor = match ctx.data(|d| d.get_temp::<usize>(anchor_id)) {
-            Some(anchor) if shift => anchor.min(galley.rows.len() - 1),
-            _ => {
-                ctx.data_mut(|d| d.insert_temp(anchor_id, row));
-                row
+        let row_len = |n: usize| galley.rows[n].char_count_including_newline().0;
+        let row_start = |n: usize| -> usize { (0..n).map(row_len).sum() };
+        let row_of = |at: usize| -> usize {
+            let mut start = 0;
+            for n in 0..galley.rows.len() {
+                start += row_len(n);
+                if at < start {
+                    return n;
+                }
             }
+            galley.rows.len() - 1
+        };
+        let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
+        // Shift+click: every line from the selection's fixed end (or the cursor) to this one.
+        // A selection made upward has that end after its line's last char.
+        let shift = ui.input(|i| i.modifiers.shift);
+        let pressed_on = ctx.data_mut(|d| d.remove_temp::<(usize, usize)>(id.with("gutter-from")));
+        let anchor = match pressed_on {
+            Some((fixed, moving)) if shift => {
+                row_of(if fixed > moving { fixed - 1 } else { fixed })
+            }
+            _ => row,
         };
         let (first, last) = (anchor.min(row), anchor.max(row));
-        let row_start = |n: usize| -> usize {
-            (galley.rows[..n].iter())
-                .map(|r| r.char_count_including_newline().0)
-                .sum()
+        let (start, end) = (row_start(first), row_start(last) + row_len(last));
+        // The cursor ends on the clicked line.
+        let (fixed, moving) = if row < anchor {
+            (end, start)
+        } else {
+            (start, end)
         };
-        let start = row_start(first);
-        let end = row_start(last) + galley.rows[last].char_count_including_newline().0;
-        let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::two(
-            CCursor::new(start),
-            CCursor::new(end),
+            CCursor::new(fixed),
+            CCursor::new(moving),
         )));
         state.store(&ctx, id);
         ctx.memory_mut(|m| m.request_focus(id));
@@ -473,7 +503,7 @@ pub fn forget(ctx: &egui::Context, path: &Path) {
         d.remove::<f32>(id.with("scroll-to"));
         d.remove::<u32>(id.with("reveal"));
         d.remove::<(usize, usize)>(id.with("menu-selection"));
-        d.remove::<usize>(id.with("gutter-anchor"));
+        d.remove::<(usize, usize)>(id.with("gutter-from"));
     });
 }
 
@@ -856,7 +886,6 @@ pub fn show_questions(ctx: &egui::Context, files: &mut ProjectFiles, actions: &m
     }
 }
 
-/// "Save changes to main.rs?" — Cancel has the keyboard, so Enter and Esc cancel.
 /// "Save over their change?": the file changed on disk, or was deleted, since editing began.
 fn overwrite_question(name: &str, deleted: bool, focus_cancel: bool) -> Confirm {
     let (title, did, risky, warning) = if deleted {
@@ -884,6 +913,7 @@ fn overwrite_question(name: &str, deleted: bool, focus_cancel: bool) -> Confirm 
     }
 }
 
+/// "Save changes to main.rs?" — Cancel has the keyboard, so Enter and Esc cancel.
 fn save_question(ctx: &egui::Context, name: &str, focus_cancel: bool) -> Option<SaveAnswer> {
     let t = colors_of(ctx.global_style().visuals.dark_mode);
     let frame = Frame::new()
@@ -1178,6 +1208,24 @@ mod tests {
     }
 
     #[test]
+    fn a_middle_click_paste_gets_plain_new_lines_too() {
+        // Linux pastes its selection with a middle click, keyboard or not.
+        let (ctx, font) = ready_ctx();
+        let mut ed = editing("x");
+        let shapes = frame(&ctx, &font, &mut ed, 1.0, vec![]);
+        ctx.memory_mut(|m| m.surrender_focus(edit_id(Path::new(P))));
+        let at = text_center(&shapes, "x").unwrap();
+        frame(&ctx, &font, &mut ed, 1.1, vec![Event::PointerMoved(at)]);
+        let paste = Event::MiddleClickPaste {
+            pos: at,
+            text: "a\r\nb".into(),
+        };
+        frame(&ctx, &font, &mut ed, 1.2, vec![paste]);
+        assert!(ed.text.contains("a\nb"), "{:?}", ed.text);
+        assert!(!ed.text.contains('\r'));
+    }
+
+    #[test]
     fn goto_moves_the_cursor_to_its_line() {
         let (ctx, font) = ready_ctx();
         let mut ed = editing("a\nb\nc\nd");
@@ -1234,9 +1282,13 @@ mod tests {
         click_line(&mut ed, "1", true);
         assert_eq!(
             selection(&ctx),
-            Some((0, 8)),
-            "still from line 2: lines 1 to 2"
+            Some((8, 0)),
+            "still from line 2: lines 1 to 2, the cursor on line 1"
         );
+        // Moved in the text to line 4: the range starts there.
+        put_cursor(&ctx, 15);
+        click_line(&mut ed, "5", true);
+        assert_eq!(selection(&ctx), Some((14, 23)), "lines 4 to 5");
     }
 
     #[test]

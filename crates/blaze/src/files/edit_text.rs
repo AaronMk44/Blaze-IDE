@@ -148,6 +148,30 @@ pub fn read_for_edit(path: &Path, limit: u64) -> Result<ForEdit, CantEdit> {
     })
 }
 
+/// Pauses before reading a file again when a read failed (another program had it open, as
+/// antivirus or a spreadsheet does for a moment).
+pub const READ_RETRY: [std::time::Duration; 2] = [
+    std::time::Duration::from_millis(150),
+    std::time::Duration::from_millis(350),
+];
+
+/// `read`, tried again after each of `pauses` while it fails to read (not for a missing,
+/// binary or too large file). Disk work: the files worker calls it.
+pub fn retry_read<T>(
+    mut read: impl FnMut() -> Result<T, CantEdit>,
+    pauses: &[std::time::Duration],
+) -> Result<T, CantEdit> {
+    let mut result = read();
+    for pause in pauses {
+        if !matches!(result, Err(CantEdit::Error(_))) {
+            break;
+        }
+        std::thread::sleep(*pause);
+        result = read();
+    }
+    result
+}
+
 fn read_error(e: io::Error) -> CantEdit {
     if e.kind() == io::ErrorKind::NotFound {
         CantEdit::Missing
@@ -199,11 +223,16 @@ pub fn save_file(path: &Path, bytes: &[u8], expect: &Expect) -> Result<(), SaveE
 /// its indent step in spaces (2 or 4; 4 when unsure).
 pub fn indent_unit(text: &str) -> String {
     let (mut tabs, mut spaces, mut least) = (0, 0, usize::MAX);
-    // A comment block's " * " lines are lined up with its "/**", not indented a step.
+    // A comment block's " * " lines sit one space in from its "/**" (an odd indent), not a
+    // step in. A Markdown bullet nested a step in ("  * b") still counts.
+    let comment = |l: &&str| {
+        let spaces = l.len() - l.trim_start_matches(' ').len();
+        spaces % 2 == 1 && l[spaces..].starts_with('*')
+    };
     let indented = text
         .lines()
         .filter(|l| l.starts_with([' ', '\t']) && !l.trim().is_empty())
-        .filter(|l| !l.trim_start().starts_with('*'))
+        .filter(|l| !comment(l))
         .take(1000);
     for line in indented {
         if line.starts_with('\t') {
@@ -497,6 +526,38 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_file_is_read_again_after_a_pause() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let pauses = [Duration::ZERO, Duration::ZERO];
+        let tries = Cell::new(0);
+        let locked_twice = || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 3 {
+                Err(CantEdit::Error("The file is in use.".into()))
+            } else {
+                Ok("text")
+            }
+        };
+        assert_eq!(retry_read(locked_twice, &pauses), Ok("text"));
+        assert_eq!(tries.get(), 3);
+        tries.set(0);
+        let not_text = || {
+            tries.set(tries.get() + 1);
+            Err::<&str, _>(CantEdit::NotUtf8)
+        };
+        assert_eq!(retry_read(not_text, &pauses), Err(CantEdit::NotUtf8));
+        assert_eq!(tries.get(), 1, "only a failed read is tried again");
+        tries.set(0);
+        let always = || {
+            tries.set(tries.get() + 1);
+            Err::<&str, _>(CantEdit::Error("in use".into()))
+        };
+        assert!(retry_read(always, &pauses).is_err());
+        assert_eq!(tries.get(), 3);
+    }
+
+    #[test]
     fn indent_unit_follows_the_file() {
         assert_eq!(indent_unit("\tx\n\ty"), "\t");
         assert_eq!(indent_unit("  a\n    b"), "  ");
@@ -505,6 +566,8 @@ mod tests {
         // A comment block's " * " lines aren't an indent step.
         let js = "/**\n * Adds.\n */\nfunction add() {\n  return 1;\n}\n";
         assert_eq!(indent_unit(js), "  ");
+        // Markdown bullets nested two spaces in are an indent step.
+        assert_eq!(indent_unit("* a\n  * b\n    * c\n"), "  ");
     }
 
     #[test]
