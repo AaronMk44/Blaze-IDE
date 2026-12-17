@@ -14,6 +14,7 @@ use crate::preview::protocol::{Info, Job};
 use crate::preview::state::Shot;
 use crate::preview::{PreviewKind, STEPS, size_step};
 use crate::theme::*;
+use crate::ui::editor::EditButton;
 use crate::ui::files_panel::text_view;
 use crate::ui::widgets::note;
 use crate::workers::preview::Want;
@@ -28,6 +29,7 @@ enum ZoomTo {
     Zoom(f32, Option<Vec2>),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     path: &Path,
@@ -36,6 +38,7 @@ pub fn show(
     size: u64,
     wants: &mut Vec<Want>,
     font: &TermFont,
+    mut edit: EditButton,
 ) {
     let version = file.version;
     let OpenFile {
@@ -63,7 +66,7 @@ pub fn show(
             && kind == PreviewKind::Svg
         {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            bar(ui, message, |_| {});
+            bar(ui, message, |ui| edit.show(ui, path));
             let find = Some((find, found));
             return text_view(
                 ui,
@@ -133,6 +136,8 @@ pub fn show(
         &image_bar_text(width, height, &format, size, zoom),
         |ui| {
             if source.is_some() {
+                edit.show(ui, path);
+                ui.add_space(8.0);
                 switch(ui, &["Picture", "Source"], &mut tab);
                 ui.add_space(8.0);
             }
@@ -283,6 +288,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut wants = Vec::new();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut actions = Vec::new();
+            let edit = EditButton::new(&file, None, &mut actions);
             show(
                 ui,
                 Path::new("a.png"),
@@ -291,6 +298,7 @@ mod tests {
                 2048,
                 &mut wants,
                 &TermFont::default(),
+                edit,
             );
         });
         output.textures_delta.clear(); // no painter here
@@ -347,6 +355,8 @@ mod tests {
             .textures_delta
             .clear();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut actions = Vec::new();
+            let edit = EditButton::new(&file, None, &mut actions);
             show(
                 ui,
                 &path,
@@ -355,6 +365,7 @@ mod tests {
                 9,
                 &mut Vec::new(),
                 &font,
+                edit,
             );
         });
         output.textures_delta.clear();

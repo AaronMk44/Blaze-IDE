@@ -2754,6 +2754,12 @@ impl eframe::App for App {
         ui::close_prompt::show(self, &ctx, &mut actions);
         if !self.close_prompt
             && let Some(id) = self.shown_files_key()
+            && let Some(pf) = self.files.get_mut(&id)
+        {
+            ui::editor::show_questions(&ctx, pf, &mut actions);
+        }
+        if !self.close_prompt
+            && let Some(id) = self.shown_files_key()
             && let Some(confirm) = self
                 .files
                 .get_mut(&id)

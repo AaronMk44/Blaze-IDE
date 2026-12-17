@@ -26,6 +26,7 @@ use crate::preview::protocol::Job;
 use crate::preview::state::{PreviewState, Shot};
 use crate::preview::{PreviewKind, STEPS, preview_kind, size_step};
 use crate::theme::*;
+use crate::ui::editor::EditButton;
 use crate::ui::file_menu::MenuContext;
 use crate::ui::files_panel::{CodeFonts, MAX_DRAW_CHARS, code_fonts, line_job, text_tab};
 use crate::ui::widgets::{check_mark, note};
@@ -70,7 +71,10 @@ pub fn show(
     }
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut tab = usize::from(file.preview.view.show_source);
+    let mut edit = EditButton::new(file, menu.editor, actions);
     bar(ui, &markdown_bar_text(doc.words), |ui| {
+        edit.show(ui, path);
+        ui.add_space(8.0);
         switch(ui, &["Preview", "Text"], &mut tab);
     });
     file.preview.view.show_source = tab == 1;

@@ -5,9 +5,10 @@ use std::path::Path;
 
 use egui::Ui;
 
-use crate::app::Action;
+use crate::app::{Action, EditCommand};
 use crate::external::reveal_label;
 use crate::files::listing::to_relative;
+use crate::preview::{PreviewKind, preview_kind};
 
 /// What the menus need to know besides the file.
 pub struct MenuContext<'a> {
@@ -32,6 +33,7 @@ pub enum Item {
 const NO_CLAUDE: &str = "Open a running Claude session first";
 const NO_EDITOR: &str = "Set editor in Blaze's config.toml";
 const UNTYPABLE: &str = "This name can't be typed into Claude";
+const SAVE_FIRST: &str = "Save first. Claude reads the file on disk.";
 
 fn button(label: impl Into<String>, action: Action) -> Item {
     Item::Button {
@@ -74,9 +76,40 @@ fn open_in_editor(path: &Path, line: Option<u32>, cx: &MenuContext) -> Item {
     }
 }
 
+/// Files Blaze can edit: text, and the text behind Markdown, CSV and SVG previews.
+fn editable(path: &Path) -> bool {
+    matches!(preview_kind(path), None | Some(PreviewKind::Svg))
+}
+
+fn edit_in_blaze(path: &Path, line: Option<u32>) -> Item {
+    button(
+        "Edit in Blaze",
+        Action::EditFile {
+            path: path.to_path_buf(),
+            line,
+        },
+    )
+}
+
+/// Greyed with "Save first" while the file has unsaved changes.
+fn unless_unsaved(item: Item, dirty: bool) -> Item {
+    match item {
+        Item::Button { label, action, .. } if dirty => Item::Button {
+            label,
+            enabled: false,
+            hint: Some(SAVE_FIRST),
+            action,
+        },
+        item => item,
+    }
+}
+
 /// The menu of a file or folder in the tree; also a file tab's (`is_dir` false).
 pub fn tree_items(path: &Path, is_dir: bool, cx: &MenuContext) -> Vec<Item> {
     let mut items = vec![add_to_claude("Add to Claude".into(), path, None, cx)];
+    if !is_dir && editable(path) {
+        items.push(edit_in_blaze(path, None));
+    }
     if !is_dir {
         items.push(open_in_editor(path, None, cx));
     }
@@ -96,16 +129,54 @@ pub fn tree_items(path: &Path, is_dir: bool, cx: &MenuContext) -> Vec<Item> {
     items
 }
 
-/// The code viewer's menu for lines `first..=last`.
-pub fn code_items(path: &Path, (first, last): (u32, u32), cx: &MenuContext) -> Vec<Item> {
-    let label = if first == last {
+fn add_lines_label((first, last): (u32, u32)) -> String {
+    if first == last {
         format!("Add line {first} to Claude")
     } else {
         format!("Add lines {first}–{last} to Claude")
-    };
+    }
+}
+
+/// The code viewer's menu for lines `first..=last`.
+pub fn code_items(path: &Path, (first, last): (u32, u32), cx: &MenuContext) -> Vec<Item> {
     vec![
-        add_to_claude(label, path, Some((first, last)), cx),
+        add_to_claude(
+            add_lines_label((first, last)),
+            path,
+            Some((first, last)),
+            cx,
+        ),
+        edit_in_blaze(path, Some(first)),
         open_in_editor(path, Some(first), cx),
+        Item::Separator,
+        button("Copy path", Action::CopyText(path.display().to_string())),
+    ]
+}
+
+/// The editor's menu for lines `first..=last`. Claude and the other editor read the file
+/// on disk, so their items are greyed while it has unsaved changes (`dirty`).
+pub fn editing_items(
+    path: &Path,
+    (first, last): (u32, u32),
+    dirty: bool,
+    cx: &MenuContext,
+) -> Vec<Item> {
+    let command =
+        |label: &str, command| button(label, Action::EditCommand(path.to_path_buf(), command));
+    let add = add_to_claude(
+        add_lines_label((first, last)),
+        path,
+        Some((first, last)),
+        cx,
+    );
+    vec![
+        command("Cut", EditCommand::Cut),
+        command("Copy", EditCommand::Copy),
+        command("Paste", EditCommand::Paste),
+        command("Select all", EditCommand::SelectAll),
+        Item::Separator,
+        unless_unsaved(add, dirty),
+        unless_unsaved(open_in_editor(path, Some(first), cx), dirty),
         Item::Separator,
         button("Copy path", Action::CopyText(path.display().to_string())),
     ]
@@ -155,6 +226,7 @@ pub fn show(ui: &mut Ui, items: Vec<Item>, actions: &mut Vec<Action>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::EditCommand;
     use crate::external::reveal_label;
     use std::path::PathBuf;
 
@@ -191,6 +263,7 @@ mod tests {
             labels(&items),
             own(&[
                 ("Add to Claude", true),
+                ("Edit in Blaze", true),
                 ("Open in VS Code", true),
                 (reveal_label(), true),
                 ("—", true),
@@ -205,8 +278,15 @@ mod tests {
         let Item::Button { action, .. } = &items[1] else {
             panic!("not a button");
         };
+        assert!(
+            matches!(action, Action::EditFile { path, line: None } if *path == file()),
+            "{action:?}"
+        );
+        let Item::Button { action, .. } = &items[2] else {
+            panic!("not a button");
+        };
         assert!(matches!(action, Action::OpenInEditor(p, None) if *p == file()));
-        let Item::Button { action, .. } = &items[5] else {
+        let Item::Button { action, .. } = &items[6] else {
             panic!("not a button");
         };
         let relative = Path::new("src").join("main.rs").display().to_string();
@@ -272,7 +352,7 @@ mod tests {
             enabled,
             hint,
             ..
-        } = &items[1]
+        } = &items[2]
         else {
             panic!("not a button");
         };
@@ -288,19 +368,24 @@ mod tests {
             labels(&one),
             own(&[
                 ("Add line 12 to Claude", true),
+                ("Edit in Blaze", true),
                 ("Open in VS Code at line 12", true),
                 ("—", true),
                 ("Copy path", true),
             ])
         );
+        let Item::Button { action, .. } = &one[1] else {
+            panic!("not a button");
+        };
+        assert!(matches!(action, Action::EditFile { line: Some(12), .. }));
         let range = code_items(&file(), (10, 20), &cx(Some("VS Code"), true));
         assert_eq!(labels(&range)[0].0, "Add lines 10–20 to Claude");
-        assert_eq!(labels(&range)[1].0, "Open in VS Code at line 10");
+        assert_eq!(labels(&range)[2].0, "Open in VS Code at line 10");
         let Item::Button { action, .. } = &range[0] else {
             panic!("not a button");
         };
         assert!(matches!(action, Action::AddToClaude(t) if t == "@src/main.rs lines 10-20 "));
-        let Item::Button { action, .. } = &range[1] else {
+        let Item::Button { action, .. } = &range[2] else {
             panic!("not a button");
         };
         assert!(matches!(action, Action::OpenInEditor(p, Some(10)) if *p == file()));
@@ -318,5 +403,52 @@ mod tests {
             "@src/main.rs lines 10-20 "
         );
         assert_eq!(mention("my docs/a.md", None), "@\"my docs/a.md\" ");
+    }
+
+    #[test]
+    fn pictures_have_no_edit_item() {
+        for name in ["logo.png", "report.pdf", "plan.docx", "deck.pptx"] {
+            let items = tree_items(&Path::new("/p").join(name), false, &cx(None, true));
+            assert!(
+                labels(&items).iter().all(|(l, _)| l != "Edit in Blaze"),
+                "{name}"
+            );
+        }
+        for name in ["README.md", "data.csv", "icon.svg", "main.rs"] {
+            let items = tree_items(&Path::new("/p").join(name), false, &cx(None, true));
+            assert_eq!(labels(&items)[1].0, "Edit in Blaze", "{name}");
+        }
+    }
+
+    #[test]
+    fn the_editing_menu_greys_claude_and_the_editor_while_unsaved() {
+        let saved = editing_items(&file(), (3, 3), false, &cx(Some("VS Code"), true));
+        assert_eq!(
+            labels(&saved),
+            own(&[
+                ("Cut", true),
+                ("Copy", true),
+                ("Paste", true),
+                ("Select all", true),
+                ("—", true),
+                ("Add line 3 to Claude", true),
+                ("Open in VS Code at line 3", true),
+                ("—", true),
+                ("Copy path", true),
+            ])
+        );
+        let Item::Button { action, .. } = &saved[0] else {
+            panic!("not a button");
+        };
+        assert!(matches!(action, Action::EditCommand(p, EditCommand::Cut) if *p == file()));
+        let unsaved = editing_items(&file(), (3, 4), true, &cx(Some("VS Code"), true));
+        for i in [5, 6] {
+            let Item::Button { enabled, hint, .. } = &unsaved[i] else {
+                panic!("not a button");
+            };
+            assert!(!enabled);
+            assert_eq!(*hint, Some("Save first. Claude reads the file on disk."));
+        }
+        assert_eq!(labels(&unsaved)[5].0, "Add lines 3–4 to Claude");
     }
 }

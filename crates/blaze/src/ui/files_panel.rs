@@ -25,6 +25,7 @@ use crate::files::search::SearchPanel;
 use crate::files::tree::{DirListing, Row, RowKind};
 use crate::git::state::{GitAction, GitPanel};
 use crate::theme::*;
+use crate::ui::editor::EditButton;
 use crate::ui::file_menu::{self, MenuContext};
 use crate::ui::find_bar::{self, BarEvent, count_text};
 use crate::ui::widgets::{branch_icon, magnifier, note, one_line, section_label};
@@ -504,6 +505,16 @@ impl TabViewer for CodeTabs<'_> {
         if self.active == Some(&*tab) {
             self.active_rect = Some(response.rect);
         }
+        // Bringing an editing tab to the front gives its editor the keyboard.
+        if response.clicked()
+            && let CodeTab::File(path) = tab
+            && let Some(ed) = self
+                .open
+                .get_mut(path.as_path())
+                .and_then(OpenFile::editing)
+        {
+            ed.focus = true;
+        }
         if let CodeTab::File(path) = tab
             && response.hovered()
         {
@@ -593,9 +604,8 @@ fn code_view(
         file.open_find();
     }
     // Being edited: the editor, whatever the file's preview.
-    if let Edit::On(ed) = &mut file.edit {
-        crate::ui::editor::body(ui, path, ed, None, font);
-        return;
+    if let Edit::On(_) = file.edit {
+        return crate::ui::editor::show(ui, path, file, font, menu, actions);
     }
     // Only text has lines to go to; previews ignore the line.
     if !matches!(
@@ -606,10 +616,12 @@ fn code_view(
     }
     if let Some(Content::Preview { kind, size, .. }) = file.content.as_deref() {
         let (kind, size) = (*kind, *size);
-        return crate::ui::preview::show(ui, path, file, kind, size, wants, font);
+        let edit = EditButton::new(file, menu.editor, actions);
+        return crate::ui::preview::show(ui, path, file, kind, size, wants, font, edit);
     }
     if let Some(Content::Table { .. }) = file.content.as_deref() {
-        return crate::ui::preview::table::show(ui, path, file, font);
+        let edit = EditButton::new(file, menu.editor, actions);
+        return crate::ui::preview::table::show(ui, path, file, font, edit);
     }
     if let Some(Content::Markdown { .. }) = file.content.as_deref() {
         return crate::ui::preview::markdown::show(ui, path, file, font, menu, wants, actions);
@@ -625,7 +637,21 @@ fn code_view(
         }
         Some(Content::Error(e)) => note(ui, &format!("Couldn't read this file: {e}")),
         Some(Content::Preview { .. } | Content::Table { .. } | Content::Markdown { .. }) => {} // drawn above
-        Some(Content::Text(_)) => text_tab(ui, path, file, font, menu, actions),
+        Some(Content::Text(_)) => {
+            let tab = ui.max_rect();
+            text_tab(ui, path, file, font, menu, actions);
+            // ✎ Edit floats at the top right, clear of the scroll bar.
+            let corner = Rect::from_min_max(
+                pos2(tab.left(), tab.top() + 6.0),
+                pos2(tab.right() - 18.0, tab.top() + 28.0),
+            );
+            let mut corner_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(corner)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            EditButton::new(file, menu.editor, actions).show(&mut corner_ui, path);
+        }
     }
 }
 
@@ -869,6 +895,8 @@ pub(crate) fn text_view(
         if let Some(found) = found.as_deref_mut() {
             found.top = range.start;
         }
+        let middle = (range.start + range.end) / 2 + 1;
+        crate::ui::editor::note_middle_line(ui.ctx(), path, middle as u32);
         let width = (gutter + code_w).max(ui.available_width());
         ui.set_min_width(width);
         // Esc clears picked lines when the pointer is over the code, and is used up: the

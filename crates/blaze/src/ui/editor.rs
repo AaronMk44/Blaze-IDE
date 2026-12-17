@@ -1,7 +1,7 @@
 //! The editor: a file's text in an egui `TextEdit`, with line numbers, colors and the
 //! keys an editor needs (Tab indents with the file's unit, Enter keeps the indent, Esc stays).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,17 +10,25 @@ use egui::text::{CCursor, CCursorRange, LayoutJob};
 use egui::text_edit::TextEditState;
 use egui::util::undoer::{Settings, Undoer};
 use egui::{
-    Align2, Color32, CursorIcon, Event, EventFilter, Frame, Galley, Id, Key, Margin, Modifiers,
-    ScrollArea, Sense, Shape, TextBuffer, TextEdit, Ui, pos2, vec2,
+    Align, Align2, Button, Color32, CursorIcon, Event, EventFilter, FontId, Frame, Galley, Id, Key,
+    Layout, Margin, Modal, Modifiers, RichText, ScrollArea, Sense, Shape, Stroke, TextBuffer,
+    TextEdit, Ui, pos2, vec2,
 };
 
-use crate::files::edit_text::{byte_at, new_line, raw_text_file, tab};
-use crate::files::editing::Editing;
+use crate::app::{Action, EditCommand};
+use crate::files::edit_text::{CantEdit, byte_at, new_line, raw_text_file, tab};
+use crate::files::editing::{After, Ask, DiskState, Editing};
 use crate::files::find::Found;
 use crate::files::highlight::{Span, Token};
-use crate::files::load::TextFile;
-use crate::theme::{Colors, MONO_SIZE, colors, mono_font};
-use crate::ui::files_panel::{CodeFonts, code_fonts, format, highlight, jump_offset, line_marks};
+use crate::files::load::{Content, TextFile};
+use crate::files::project::{Edit, OpenFile, ProjectFiles};
+use crate::git::state::Confirm;
+use crate::theme::*;
+use crate::ui::file_menu::{self, MenuContext, editing_items};
+use crate::ui::files_panel::{
+    CodeFonts, code_fonts, find_strip, format, highlight, jump_offset, line_marks, reveal_offset,
+};
+use crate::ui::preview::bar::{bar, bar_button_ui};
 
 /// Undo keeps whole copies of the text: at most about this much in all.
 const UNDO_BYTES: usize = 32 << 20;
@@ -273,7 +281,8 @@ pub fn body(
         state.cursor.set_char_range(Some(CCursorRange::one(at)));
     }
     state.store(&ctx, id);
-    if ed.focus || goto.is_some() {
+    let wants_focus = ed.focus || goto.is_some();
+    if wants_focus {
         ctx.memory_mut(|m| m.request_focus(id));
         ed.focus = false;
     }
@@ -310,6 +319,8 @@ pub fn body(
     if let Some(line) = goto {
         let y = jump_offset(line, lines.lines.len(), row_h, view.y);
         area = area.vertical_scroll_offset(y);
+    } else if let Some(y) = ctx.data_mut(|d| d.remove_temp::<f32>(id.with("scroll-to"))) {
+        area = area.vertical_scroll_offset(y);
     }
     let shown = area.show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -333,6 +344,24 @@ pub fn body(
         (left, behind, output)
     });
     let (left, behind, output) = shown.inner;
+    // A click on a bar button this frame (Load theirs) takes the focus away while the text
+    // is drawn: ask again.
+    if wants_focus && !ctx.memory(|m| m.has_focus(id)) {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    // A find match out of view: scroll to it next frame.
+    if let Some(line) = ctx.data_mut(|d| d.remove_temp::<u32>(id.with("reveal")))
+        && let Some(y) = reveal_offset(
+            line,
+            lines.lines.len(),
+            row_h,
+            shown.inner_rect.height(),
+            shown.state.clamped_offset().y,
+        )
+    {
+        ctx.data_mut(|d| d.insert_temp(id.with("scroll-to"), y));
+        ctx.request_repaint();
+    }
     let response = output.response.response.clone();
     let galley = &output.galley;
     let origin = output.galley_pos;
@@ -419,14 +448,457 @@ pub fn body(
     response
 }
 
+/// Whether a tab offers ✎ Edit, and why not when greyed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditOffer {
+    /// No text to edit: pictures, PDF, Word, binary, too large to show.
+    Hidden,
+    Enabled,
+    Disabled(String),
+}
+
+pub fn edit_offer(file: &OpenFile, editor: Option<&str>) -> EditOffer {
+    match file.content.as_deref() {
+        None => EditOffer::Disabled("Loading…".to_owned()),
+        Some(Content::Missing) => EditOffer::Disabled(CantEdit::Missing.hint(editor)),
+        Some(Content::Error(e)) => EditOffer::Disabled(CantEdit::Error(e.clone()).hint(editor)),
+        Some(content) => match content.text() {
+            None => EditOffer::Hidden,
+            Some(text) => match &text.cant_edit {
+                Some(cant) => EditOffer::Disabled(cant.hint(editor)),
+                None => EditOffer::Enabled,
+            },
+        },
+    }
+}
+
+/// The line in the middle of `path`'s text view, as last drawn (✎ Edit opens there).
+pub fn middle_line(ctx: &egui::Context, path: &Path) -> Option<u32> {
+    ctx.data(|d| d.get_temp(middle_id(path)))
+}
+
+pub(crate) fn note_middle_line(ctx: &egui::Context, path: &Path, line: u32) {
+    ctx.data_mut(|d| d.insert_temp(middle_id(path), line));
+}
+
+fn middle_id(path: &Path) -> Id {
+    Id::unique(("middle-line", path))
+}
+
+/// ✎ Edit for a tab: worked out before the tab borrows the file's parts.
+pub struct EditButton<'a> {
+    offer: EditOffer,
+    /// Why the last Edit failed.
+    error: Option<String>,
+    opening: bool,
+    actions: &'a mut Vec<Action>,
+}
+
+impl<'a> EditButton<'a> {
+    pub fn new(file: &OpenFile, editor: Option<&str>, actions: &'a mut Vec<Action>) -> Self {
+        Self {
+            offer: edit_offer(file, editor),
+            error: file.edit_error.as_ref().map(|e| e.hint(editor)),
+            opening: matches!(file.edit, Edit::Opening(_)),
+            actions,
+        }
+    }
+
+    /// In a right-to-left row: the button (greyed with the reason when it can't edit), then
+    /// why the last Edit failed, to its left.
+    pub fn show(&mut self, ui: &mut Ui, path: &Path) {
+        let (enabled, hint) = match &self.offer {
+            EditOffer::Hidden => return,
+            EditOffer::Enabled => (!self.opening, None),
+            EditOffer::Disabled(hint) => (false, Some(hint.clone())),
+        };
+        let mut response = bar_button_ui(ui, "✎ Edit", enabled);
+        if let Some(hint) = hint {
+            response = response.on_disabled_hover_text(hint);
+        }
+        if response.clicked() {
+            self.actions.push(Action::EditFile {
+                path: path.to_path_buf(),
+                line: middle_line(ui.ctx(), path),
+            });
+        }
+        if let Some(error) = &self.error {
+            let t = colors(ui);
+            ui.label(
+                RichText::new(error)
+                    .font(FontId::proportional(SMALL_SIZE))
+                    .color(t.text_muted),
+            );
+        }
+    }
+}
+
+/// A file being edited: the edit bar, notes, the changed or deleted bar, the find bar,
+/// then the editor.
+pub fn show(
+    ui: &mut Ui,
+    path: &Path,
+    file: &mut OpenFile,
+    font: &TermFont,
+    menu: &MenuContext,
+    actions: &mut Vec<Action>,
+) {
+    let t = colors(ui);
+    let ctx = ui.ctx().clone();
+    let tab_rect = ui.max_rect();
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let OpenFile {
+        edit, find, found, ..
+    } = file;
+    let Edit::On(ed) = edit else {
+        return;
+    };
+    let ed: &mut Editing = ed;
+
+    let dirty = ed.is_dirty();
+    let can_save = (dirty || ed.disk == DiskState::Deleted) && !ed.is_saving();
+    bar(ui, ed.status(), |ui| {
+        if bar_button_ui(ui, "Done", true).clicked() {
+            actions.push(Action::DoneEditing(path.to_path_buf()));
+        }
+        if bar_button_ui(ui, "Save", can_save).clicked() {
+            actions.push(Action::SaveFile(path.to_path_buf()));
+        }
+    });
+    let notes = ed.notes();
+    if !notes.is_empty() || ed.save_error.is_some() {
+        Frame::new()
+            .fill(t.bg_panel)
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let small = FontId::proportional(SMALL_SIZE);
+                for note in notes {
+                    ui.label(RichText::new(note).font(small.clone()).color(t.text_muted));
+                }
+                if let Some(error) = &ed.save_error {
+                    ui.label(RichText::new(error).font(small).color(t.error));
+                }
+            });
+    }
+    match ed.disk {
+        DiskState::Changed => {
+            let mut load = None;
+            bar(ui, "Claude or another program changed this file.", |ui| {
+                if bar_button_ui(ui, "Keep mine", true).clicked() {
+                    load = Some(false);
+                }
+                if bar_button_ui(ui, "Load theirs", true).clicked() {
+                    load = Some(true);
+                }
+            });
+            match load {
+                Some(true) => {
+                    keep_for_undo(&ctx, path, ed);
+                    if !ed.load_theirs() {
+                        actions.push(Action::DiscardEdits(path.to_path_buf()));
+                    }
+                    ed.focus = true;
+                }
+                Some(false) => {
+                    ed.keep_mine();
+                    ed.focus = true;
+                }
+                None => {}
+            }
+        }
+        DiskState::Deleted => bar(
+            ui,
+            "This file was deleted. Save to create it again.",
+            |_| {},
+        ),
+        DiskState::Same => {}
+    }
+
+    let lines = ed.lines();
+    if find.open {
+        let moved = find_strip(ui, &lines, find, found);
+        if !find.open {
+            // Closed (Esc): the match becomes the selection and the editor takes the keys.
+            select_hit(&ctx, path, &lines, found);
+            ed.focus = true;
+        } else if let Some(line) = moved {
+            select_hit(&ctx, path, &lines, found);
+            ctx.data_mut(|d| d.insert_temp(edit_id(path).with("reveal"), line));
+        }
+    }
+
+    let response = body(ui, path, ed, find.open.then_some(found), font);
+    let id = edit_id(path);
+    if response.secondary_clicked() {
+        let state = TextEditState::load(&ctx, id).unwrap_or_default();
+        ctx.data_mut(|d| d.insert_temp(id.with("menu-selection"), selected(&state)));
+    }
+    let mut picked = Vec::new();
+    response.context_menu(|ui| {
+        let selection = ui
+            .data(|d| d.get_temp(id.with("menu-selection")))
+            .unwrap_or((0, 0));
+        let items = editing_items(path, lines_of(&ed.text, selection), dirty, menu);
+        file_menu::show(ui, items, &mut picked);
+    });
+    for action in picked {
+        match action {
+            Action::EditCommand(_, command) => run_command(&ctx, path, ed, command),
+            other => actions.push(other),
+        }
+    }
+
+    // A click in the tab that left nothing with the keyboard gives it to the editor now, so
+    // the terminal (drawn later) doesn't take the keys.
+    let pressed_here = ui.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| tab_rect.contains(p))
+    });
+    if pressed_here && ctx.memory(|m| m.focused().is_none()) {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+}
+
+/// Before Load theirs replaces the text: make the text now an undo step, so Ctrl+Z brings
+/// it back.
+fn keep_for_undo(ctx: &egui::Context, path: &Path, ed: &Editing) {
+    let id = edit_id(path);
+    let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+    let range = state.cursor.char_range().unwrap_or_default();
+    let mut undoer = state.undoer();
+    undoer.add_undo(&(range, ed.text.clone()));
+    state.set_undoer(undoer);
+    state.store(ctx, id);
+}
+
+/// Select the find bar's current match in the editor.
+fn select_hit(ctx: &egui::Context, path: &Path, lines: &TextFile, found: &Found) {
+    let Some((line, range)) = found.current.and_then(|i| found.hits.get(i)) else {
+        return;
+    };
+    let Some(span) = lines.lines.get(*line) else {
+        return;
+    };
+    let (from, to) = (span.start + range.start, span.start + range.end);
+    let text = &lines.text;
+    if to > text.len() || !text.is_char_boundary(from) || !text.is_char_boundary(to) {
+        return;
+    }
+    let start = text[..from].chars().count();
+    let end = start + text[from..to].chars().count();
+    let id = edit_id(path);
+    let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(start),
+        CCursor::new(end),
+    )));
+    state.store(ctx, id);
+}
+
+/// The lines (1-based, first and last) a selection of chars covers. A selection ending
+/// at the start of a line leaves that line out.
+fn lines_of(text: &str, (start, end): (usize, usize)) -> (u32, u32) {
+    let (from, to) = (byte_at(text, start), byte_at(text, end));
+    let first = text[..from].matches('\n').count() as u32 + 1;
+    let mut last = first + text[from..to].matches('\n').count() as u32;
+    if to > from && text[..to].ends_with('\n') {
+        last -= 1;
+    }
+    (first, last.max(first))
+}
+
+/// Cut, Copy, Paste or Select all from the editor's menu, on the selection it was opened on.
+fn run_command(ctx: &egui::Context, path: &Path, ed: &mut Editing, command: EditCommand) {
+    let id = edit_id(path);
+    let mut state = TextEditState::load(ctx, id).unwrap_or_default();
+    let (start, end) = ctx
+        .data(|d| d.get_temp(id.with("menu-selection")))
+        .unwrap_or_else(|| selected(&state));
+    let (from, to) = (byte_at(&ed.text, start), byte_at(&ed.text, end));
+    match command {
+        EditCommand::Copy | EditCommand::Cut if from < to => {
+            ctx.copy_text(ed.text[from..to].to_owned());
+            if command == EditCommand::Cut {
+                ed.text.replace_range(from..to, "");
+                ed.edited(Instant::now());
+                state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::one(CCursor::new(start))));
+            } else {
+                state.cursor.set_char_range(Some(CCursorRange::two(
+                    CCursor::new(start),
+                    CCursor::new(end),
+                )));
+            }
+        }
+        EditCommand::Copy | EditCommand::Cut => {}
+        EditCommand::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+        EditCommand::SelectAll => {
+            let all = ed.text.chars().count();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(all))));
+        }
+    }
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// The answers to "Save changes to main.rs?".
+enum SaveAnswer {
+    Cancel,
+    DontSave,
+    Save,
+}
+
+/// The question an editor of `files` is asking, if any: "Save changes?" or "Overwrite?".
+/// Either one, when closed, gives the editor the keyboard back.
+pub fn show_questions(ctx: &egui::Context, files: &mut ProjectFiles, actions: &mut Vec<Action>) {
+    let mut asking: Vec<PathBuf> = files
+        .open
+        .iter()
+        .filter(|(_, f)| matches!(&f.edit, Edit::On(ed) if ed.ask.is_some()))
+        .map(|(p, _)| p.clone())
+        .collect();
+    asking.sort();
+    let Some(path) = asking.into_iter().next() else {
+        return;
+    };
+    let Some(ed) = files.open.get_mut(&path).and_then(OpenFile::editing) else {
+        return;
+    };
+    let Some(ask) = ed.ask else {
+        return;
+    };
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let seen = Id::unique(("editor-question", &path));
+    let first = ctx.data_mut(|d| d.get_temp::<bool>(seen).is_none());
+    ctx.data_mut(|d| d.insert_temp(seen, true));
+    let answered = match ask {
+        Ask::SaveChanges(after) => match save_question(ctx, &name, first) {
+            Some(SaveAnswer::Cancel) => {
+                ed.ask = None;
+                true
+            }
+            // The question stays until the app drops the edits: it says what to do next.
+            Some(SaveAnswer::DontSave) => {
+                actions.push(Action::DiscardEdits(path.clone()));
+                true
+            }
+            Some(SaveAnswer::Save) => {
+                ed.ask = None;
+                ed.after_save = after;
+                actions.push(Action::SaveFile(path.clone()));
+                true
+            }
+            None => false,
+        },
+        Ask::Overwrite => {
+            let mut confirm = Confirm {
+                title: format!("{name} changed on disk"),
+                text: "Claude or another program changed this file after you started editing."
+                    .to_owned(),
+                risky: "Overwrite".to_owned(),
+                ops: Vec::new(),
+                focus_cancel: first,
+                warnings: vec!["Overwriting replaces their changes with yours.".to_owned()],
+            };
+            match crate::ui::confirm::show(ctx, &mut confirm) {
+                Some(true) => {
+                    actions.push(Action::Overwrite(path.clone()));
+                    true
+                }
+                Some(false) => {
+                    ed.ask = None;
+                    // Not after a later save either.
+                    ed.after_save = After::Stay;
+                    true
+                }
+                None => false,
+            }
+        }
+    };
+    if answered {
+        ed.focus = true;
+        ctx.data_mut(|d| d.remove::<bool>(seen));
+    }
+}
+
+/// "Save changes to main.rs?" — Cancel has the keyboard, so Enter and Esc cancel.
+fn save_question(ctx: &egui::Context, name: &str, focus_cancel: bool) -> Option<SaveAnswer> {
+    let t = colors_of(ctx.global_style().visuals.dark_mode);
+    let frame = Frame::new()
+        .fill(t.bg_panel)
+        .stroke(Stroke::new(1.0, t.border))
+        .corner_radius(10)
+        .inner_margin(22)
+        .shadow(ctx.global_style().visuals.window_shadow);
+    let mut answer = None;
+    let modal = Modal::new(Id::unique("save-question"))
+        .backdrop_color(t.backdrop)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(
+                RichText::new(format!("Save changes to {name}?"))
+                    .font(strong_font(18.0))
+                    .color(t.text),
+            );
+            ui.add_space(18.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = |text: &str, fill: Color32, color: Color32| {
+                    Button::new(RichText::new(text).font(strong_font(UI_SIZE)).color(color))
+                        .fill(fill)
+                        .corner_radius(RADIUS)
+                        .min_size(vec2(80.0, 34.0))
+                };
+                if ui.add(button("Save", t.accent, t.on_accent)).clicked() {
+                    answer = Some(SaveAnswer::Save);
+                }
+                let red = t.error.gamma_multiply(0.85);
+                if ui.add(button("Don't save", red, Color32::WHITE)).clicked() {
+                    answer = Some(SaveAnswer::DontSave);
+                }
+                let cancel = ui.add(
+                    Button::new(RichText::new("Cancel").color(t.text).font(ui_font(UI_SIZE)))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, t.border_input))
+                        .corner_radius(RADIUS)
+                        .min_size(vec2(80.0, 34.0)),
+                );
+                if focus_cancel {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
+                    answer = Some(SaveAnswer::Cancel);
+                }
+            });
+        });
+    if answer.is_none() && modal.should_close() {
+        answer = Some(SaveAnswer::Cancel);
+    }
+    answer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Action;
     use crate::files::edit_text::{EDIT_LIMIT, ForEdit, decode};
+    use crate::files::editing::DiskState;
     use crate::files::highlight::{Span, Token};
+    use crate::files::load::Content;
     use crate::files::load::TextFile;
+    use crate::files::project::{Edit, OpenFile};
     use crate::testutil::{click, frame_at, has_fill, has_text_color, ready_ctx, text_center};
     use crate::theme::DARK;
+    use crate::ui::file_menu::MenuContext;
     use egui::text::{CCursor, CCursorRange};
     use egui::text_edit::TextEditState;
     use egui::{Event, Key, Modifiers};
@@ -688,5 +1160,322 @@ mod tests {
         let mut ed = editing("a\nb");
         let shapes = frame(&ctx, &font, &mut ed, 1.0, vec![]);
         assert!(has_fill(&shapes, cursor_line_fill(&DARK)));
+    }
+
+    fn menu() -> MenuContext<'static> {
+        MenuContext {
+            root: Path::new("/p"),
+            editor: Some("VS Code"),
+            claude_ready: true,
+        }
+    }
+
+    /// An open tab of `text`, being edited.
+    fn open_editing(text: &str) -> OpenFile {
+        OpenFile {
+            content: Some(Arc::new(Content::Text(
+                crate::files::edit_text::raw_text_file(text),
+            ))),
+            edit: Edit::On(Box::new(editing(text))),
+            ..Default::default()
+        }
+    }
+
+    fn ed(file: &mut OpenFile) -> &mut Editing {
+        file.editing().unwrap()
+    }
+
+    /// One frame of the whole editing tab; returns the shapes and the actions.
+    fn tab_frame(
+        ctx: &egui::Context,
+        font: &blaze_term::TermFont,
+        file: &mut OpenFile,
+        time: f64,
+        events: Vec<Event>,
+    ) -> (Vec<egui::Shape>, Vec<Action>) {
+        let mut actions = Vec::new();
+        let shapes = frame_at(ctx, time, events, |ui| {
+            show(ui, Path::new(P), file, font, &menu(), &mut actions);
+        });
+        (shapes, actions)
+    }
+
+    fn click_text(
+        ctx: &egui::Context,
+        font: &blaze_term::TermFont,
+        file: &mut OpenFile,
+        shapes: &[egui::Shape],
+        text: &str,
+    ) -> Vec<Action> {
+        let at = text_center(shapes, text).unwrap_or_else(|| panic!("no {text:?}"));
+        let mut actions = Vec::new();
+        click(ctx, at, |ui| {
+            show(ui, Path::new(P), file, font, &menu(), &mut actions);
+        });
+        actions
+    }
+
+    fn theirs() -> ForEdit {
+        ForEdit {
+            raw: decode(b"theirs").unwrap(),
+            bytes: b"theirs".to_vec(),
+            read_only: false,
+        }
+    }
+
+    fn conflict() -> OpenFile {
+        let mut file = open_editing("old");
+        let e = ed(&mut file);
+        e.text = "old mine".into();
+        e.edited(Instant::now());
+        e.disk_read(Ok(theirs()));
+        file
+    }
+
+    #[test]
+    fn the_bar_says_whether_it_is_saved() {
+        let (ctx, font) = ready_ctx();
+        let mut file = open_editing("abc");
+        let (shapes, _) = tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        assert!(text_center(&shapes, "Editing · saved").is_some());
+        let clicked = click_text(&ctx, &font, &mut file, &shapes, "Save");
+        assert!(
+            clicked.is_empty(),
+            "Save is greyed while saved: {clicked:?}"
+        );
+        let e = ed(&mut file);
+        e.text.push('x');
+        e.edited(Instant::now());
+        let (shapes, _) = tab_frame(&ctx, &font, &mut file, 5.0, vec![]);
+        assert!(text_center(&shapes, "Editing · unsaved changes").is_some());
+        let clicked = click_text(&ctx, &font, &mut file, &shapes, "Save");
+        assert_eq!(clicked, [Action::SaveFile(P.into())]);
+        let clicked = click_text(&ctx, &font, &mut file, &shapes, "Done");
+        assert_eq!(clicked, [Action::DoneEditing(P.into())]);
+    }
+
+    #[test]
+    fn a_save_error_is_red() {
+        let (ctx, font) = ready_ctx();
+        let mut file = open_editing("abc");
+        ed(&mut file).save_error = Some("Couldn't save: Access is denied.".into());
+        let (shapes, _) = tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        assert!(text_center(&shapes, "Couldn't save: Access is denied.").is_some());
+        assert!(has_text_color(&shapes, DARK.error));
+    }
+
+    #[test]
+    fn load_theirs_and_keep_mine() {
+        let (ctx, font) = ready_ctx();
+        let mut file = conflict();
+        let (shapes, _) = tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        assert!(text_center(&shapes, "Claude or another program changed this file.").is_some());
+        click_text(&ctx, &font, &mut file, &shapes, "Load theirs");
+        assert_eq!(ed(&mut file).text, "theirs");
+        assert_eq!(ed(&mut file).disk, DiskState::Same);
+
+        let (ctx, font) = ready_ctx();
+        let mut file = conflict();
+        let (shapes, _) = tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        click_text(&ctx, &font, &mut file, &shapes, "Keep mine");
+        assert_eq!(ed(&mut file).text, "old mine");
+        assert_eq!(ed(&mut file).disk, DiskState::Same);
+    }
+
+    #[test]
+    fn load_theirs_can_be_undone() {
+        // Typing less than a second old isn't an undo step in egui yet: Load theirs makes it one.
+        let (ctx, font) = ready_ctx();
+        let mut file = open_editing("old");
+        tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        tab_frame(
+            &ctx,
+            &font,
+            &mut file,
+            1.1,
+            vec![key(Key::End, Modifiers::COMMAND)],
+        );
+        tab_frame(
+            &ctx,
+            &font,
+            &mut file,
+            1.2,
+            vec![Event::Text(" mine".into())],
+        );
+        assert_eq!(ed(&mut file).text, "old mine");
+        ed(&mut file).disk_read(Ok(theirs()));
+        let (shapes, _) = tab_frame(&ctx, &font, &mut file, 1.3, vec![]);
+        let at = text_center(&shapes, "Load theirs").unwrap();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        tab_frame(&ctx, &font, &mut file, 1.35, vec![Event::PointerMoved(at)]);
+        tab_frame(&ctx, &font, &mut file, 1.4, vec![button(true)]);
+        tab_frame(&ctx, &font, &mut file, 1.45, vec![button(false)]);
+        assert_eq!(ed(&mut file).text, "theirs");
+        tab_frame(&ctx, &font, &mut file, 3.0, vec![]);
+        tab_frame(
+            &ctx,
+            &font,
+            &mut file,
+            3.1,
+            vec![key(Key::Z, Modifiers::COMMAND)],
+        );
+        assert_eq!(ed(&mut file).text, "old mine");
+        assert!(ed(&mut file).is_dirty());
+    }
+
+    #[test]
+    fn a_click_on_the_line_numbers_keeps_the_keyboard_in_the_editor() {
+        let (ctx, font) = ready_ctx();
+        let mut file = open_editing("one\ntwo\nthree");
+        let (shapes, _) = tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        tab_frame(&ctx, &font, &mut file, 1.1, vec![]);
+        let focused = || ctx.memory(|m| m.has_focus(edit_id(Path::new(P))));
+        assert!(focused());
+        let two = text_center(&shapes, "2").unwrap();
+        let button = |pressed| Event::PointerButton {
+            pos: two,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        tab_frame(&ctx, &font, &mut file, 2.0, vec![Event::PointerMoved(two)]);
+        tab_frame(&ctx, &font, &mut file, 2.1, vec![button(true)]);
+        assert!(focused(), "pressed");
+        tab_frame(&ctx, &font, &mut file, 2.2, vec![button(false)]);
+        assert!(focused(), "let go");
+        tab_frame(&ctx, &font, &mut file, 2.3, vec![]);
+        assert!(focused(), "after");
+    }
+
+    #[test]
+    fn the_edit_offer() {
+        use crate::files::edit_text::CantEdit;
+        use crate::preview::PreviewKind;
+        let with = |content: Option<Content>| OpenFile {
+            content: content.map(Arc::new),
+            ..Default::default()
+        };
+        let text = |cant: Option<CantEdit>| {
+            let mut file = crate::files::edit_text::raw_text_file("a");
+            file.cant_edit = cant;
+            file
+        };
+        let offer = |content| edit_offer(&with(content), Some("VS Code"));
+        assert_eq!(offer(None), EditOffer::Disabled("Loading…".into()));
+        assert_eq!(
+            offer(Some(Content::Missing)),
+            EditOffer::Disabled("This file was deleted.".into())
+        );
+        assert_eq!(
+            offer(Some(Content::Error("Access is denied.".into()))),
+            EditOffer::Disabled("Couldn't read this file: Access is denied.".into())
+        );
+        for hidden in [
+            Content::Binary { size: 9 },
+            Content::TooLarge { size: 9 },
+            Content::Preview {
+                kind: PreviewKind::Image,
+                size: 9,
+                source: None,
+            },
+        ] {
+            assert_eq!(offer(Some(hidden)), EditOffer::Hidden);
+        }
+        assert_eq!(offer(Some(Content::Text(text(None)))), EditOffer::Enabled);
+        assert_eq!(
+            offer(Some(Content::Preview {
+                kind: PreviewKind::Svg,
+                size: 9,
+                source: Some(text(None)),
+            })),
+            EditOffer::Enabled
+        );
+        assert_eq!(
+            offer(Some(Content::Text(text(Some(CantEdit::TooLarge(600_000)))))),
+            EditOffer::Disabled(
+                "Too large to edit in Blaze (over 512 KB). Use Open in VS Code.".into()
+            )
+        );
+        assert_eq!(
+            offer(Some(Content::Text(text(Some(CantEdit::NotUtf8))))),
+            EditOffer::Disabled("Blaze can only edit UTF-8 text.".into())
+        );
+    }
+
+    #[test]
+    fn find_selects_the_match_in_the_editor() {
+        // egui keeps no selection in a text box without the keyboard, so the match is
+        // selected when the find bar closes.
+        let (ctx, font) = ready_ctx();
+        let mut file = open_editing("a\nb\nc\nb");
+        tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        file.find.query = "b".into();
+        file.find.open_now();
+        tab_frame(&ctx, &font, &mut file, 1.1, vec![]);
+        tab_frame(&ctx, &font, &mut file, 1.2, vec![]);
+        tab_frame(
+            &ctx,
+            &font,
+            &mut file,
+            1.3,
+            vec![key(Key::Enter, Modifiers::NONE)],
+        );
+        let hit = file.found.current.unwrap();
+        tab_frame(
+            &ctx,
+            &font,
+            &mut file,
+            1.4,
+            vec![key(Key::Escape, Modifiers::NONE)],
+        );
+        tab_frame(&ctx, &font, &mut file, 1.5, vec![]);
+        let at = [(2, 3), (6, 7)][hit];
+        assert_eq!(selection(&ctx), Some(at));
+        assert!(ctx.memory(|m| m.has_focus(edit_id(Path::new(P)))));
+    }
+
+    #[test]
+    fn find_scrolls_the_match_into_view() {
+        let (ctx, font) = ready_ctx();
+        let mut text = "x\n".repeat(150);
+        text.push_str("needle\n");
+        text.push_str(&"x\n".repeat(50));
+        let mut file = open_editing(&text);
+        let (shapes, _) = tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        assert!(text_center(&shapes, "151").is_none());
+        file.find.query = "needle".into();
+        file.find.open_now();
+        let mut seen = false;
+        for i in 0..6 {
+            let (shapes, _) = tab_frame(&ctx, &font, &mut file, 1.1 + i as f64 / 10.0, vec![]);
+            seen |= text_center(&shapes, "151").is_some();
+        }
+        assert!(seen, "line 151 never came into view");
+    }
+
+    #[test]
+    fn a_closing_find_bar_gives_the_editor_the_keyboard() {
+        let (ctx, font) = ready_ctx();
+        let mut file = open_editing("a\nb\nc");
+        tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        file.find.query = "b".into();
+        file.find.open_now();
+        tab_frame(&ctx, &font, &mut file, 1.1, vec![]);
+        tab_frame(&ctx, &font, &mut file, 1.2, vec![]);
+        tab_frame(
+            &ctx,
+            &font,
+            &mut file,
+            1.3,
+            vec![key(Key::Escape, Modifiers::NONE)],
+        );
+        tab_frame(&ctx, &font, &mut file, 1.4, vec![]);
+        assert!(!file.find.open);
+        assert!(ctx.memory(|m| m.has_focus(edit_id(Path::new(P)))));
     }
 }

@@ -50,8 +50,14 @@ pub fn bar_in(ui: &mut Ui, rect: Rect, left: &str, right: impl FnOnce(&mut Ui)) 
 
 /// A small button for the bar.
 pub fn bar_button(ui: &mut Ui, text: &str, hint: &str) -> bool {
+    bar_button_ui(ui, text, true).on_hover_text(hint).clicked()
+}
+
+/// A small button for the bar, greyed unless `enabled`.
+pub fn bar_button_ui(ui: &mut Ui, text: &str, enabled: bool) -> egui::Response {
     let t = colors(ui);
-    ui.add(
+    ui.add_enabled(
+        enabled,
         Button::new(
             RichText::new(text)
                 .font(FontId::proportional(SMALL_SIZE))
@@ -62,8 +68,6 @@ pub fn bar_button(ui: &mut Ui, text: &str, hint: &str) -> bool {
         .corner_radius(CornerRadius::same(4))
         .min_size(vec2(26.0, 20.0)),
     )
-    .on_hover_text(hint)
-    .clicked()
 }
 
 /// Segmented switch, e.g. ["Picture", "Source"]. Returns true when changed.

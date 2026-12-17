@@ -16,6 +16,7 @@ use crate::files::load::Content;
 use crate::files::project::OpenFile;
 use crate::files::table::Table;
 use crate::theme::*;
+use crate::ui::editor::EditButton;
 use crate::ui::files_panel::text_view;
 use crate::ui::widgets::note;
 
@@ -121,7 +122,7 @@ pub fn table_bar_text(table: &Table) -> String {
 }
 
 /// Draws `file`, whose content is a table.
-pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
+pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont, mut edit: EditButton) {
     let t = colors(ui);
     let version = file.version;
     let OpenFile {
@@ -139,6 +140,8 @@ pub fn show(ui: &mut Ui, path: &Path, file: &mut OpenFile, font: &TermFont) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut tab = usize::from(view.show_source);
     bar(ui, &table_bar_text(table), |ui| {
+        edit.show(ui, path);
+        ui.add_space(8.0);
         switch(ui, &["Table", "Text"], &mut tab);
     });
     view.show_source = tab == 1;
@@ -368,7 +371,9 @@ mod tests {
         ctx.run_ui(input(), |_| {}).textures_delta.clear();
         for _ in 0..2 {
             let mut output = ctx.run_ui(input(), |ui| {
-                show(ui, &path, &mut file, &font);
+                let mut actions = Vec::new();
+                let edit = EditButton::new(&file, None, &mut actions);
+                show(ui, &path, &mut file, &font, edit);
             });
             output.textures_delta.clear();
             let texts: Vec<String> = output
