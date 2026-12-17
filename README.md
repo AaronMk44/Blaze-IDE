@@ -132,12 +132,8 @@ the Code side.
 
 [Releases](../../releases) have builds for Windows (x64),
 macOS (Apple silicon and Intel) and Linux (x64). You still need Claude Code installed.
-The builds are not signed: Windows SmartScreen may warn the first time, and on macOS run
-`xattr -dr com.apple.quarantine /Applications/Blaze.app` once after dragging Blaze from the
-disk image to Applications (or allow it under System Settings → Privacy & Security).
-
-To build the macOS app yourself, run `bash build-macos.sh` on a Mac (add
-`x86_64-apple-darwin` for Intel). It writes `dist/blaze-<version>-macos-arm64.dmg`.
+The builds are not signed: Windows SmartScreen may warn the first time, and macOS asks
+before the first start (see [Install on macOS](#install-on-macos)).
 
 The CI and Release workflows only run when started by hand (Actions tab → Run workflow),
 never on push. Run Release on a tag like `v0.1.0` to build all four and attach them to a
@@ -165,6 +161,35 @@ It builds the release `blaze.exe` and then the setup file `dist\blaze-setup-<ver
 - Close Blaze before you update or uninstall. If it is open, setup asks you to close it; it
   never closes Blaze itself, since that would end your running Claude sessions.
 - Uninstall from Windows' Installed apps. Your settings (`config.toml`, above) stay.
+
+## Install on macOS
+
+1. Download the disk image for your Mac from [Releases](../../releases):
+   `blaze-<version>-macos-arm64.dmg` for Apple silicon (M1 and later), or
+   `blaze-<version>-macos-x64.dmg` for an Intel Mac. Not sure which you have? Apple menu →
+   About This Mac: "Chip: Apple M…" is Apple silicon, "Processor: Intel…" is Intel.
+2. Open the disk image and drag **Blaze** onto **Applications**. Then eject the disk image.
+3. Blaze isn't signed with an Apple developer certificate, so macOS stops the first start
+   of a downloaded copy. Allow it once, either way:
+   - In Terminal: `xattr -dr com.apple.quarantine /Applications/Blaze.app`
+   - Or open Blaze, close the warning, then go to System Settings → Privacy & Security and
+     click **Open Anyway** next to the note about Blaze.
+4. Open Blaze from Applications or Launchpad. The first time it reads a project in Documents,
+   Desktop or Downloads, macOS asks whether Blaze may use that folder: allow it.
+
+Needs macOS 11 or later, and Claude Code installed. Blaze finds `claude` the way your
+terminal does: started from Finder, it takes the `PATH` of your login shell. If it still
+says it can't find `claude`, set `claude_path = "..."` in
+`~/Library/Application Support/blaze/config.toml` (`which claude` in Terminal prints the
+path).
+
+To update, drag the new version onto Applications and choose Replace (close Blaze first:
+that ends its running sessions). To remove Blaze, move it from Applications to the Trash;
+your settings stay in `~/Library/Application Support/blaze/`.
+
+To build the app yourself, run `bash build-macos.sh` on a Mac with Rust and the Xcode
+command line tools (add `x86_64-apple-darwin` for Intel). It writes
+`dist/blaze-<version>-macos-arm64.dmg`.
 
 ## Build from source
 
