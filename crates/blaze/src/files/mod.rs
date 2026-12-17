@@ -3,6 +3,7 @@
 
 pub mod changes;
 pub mod edit_text;
+pub mod editing;
 pub mod find;
 pub mod fuzzy;
 pub mod highlight;
