@@ -418,6 +418,7 @@ mod tests {
             lines: std::iter::once(0..s.len()).collect(),
             longest: s.len(),
             highlight: true,
+            cant_edit: None,
         }))
     }
 

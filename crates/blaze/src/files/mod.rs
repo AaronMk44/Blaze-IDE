@@ -2,6 +2,7 @@
 //! changed on disk. No drawing here.
 
 pub mod changes;
+pub mod edit_text;
 pub mod find;
 pub mod fuzzy;
 pub mod highlight;

@@ -4,6 +4,7 @@ use std::io;
 use std::ops::Range;
 use std::path::Path;
 
+use super::edit_text::{CantEdit, EDIT_LIMIT};
 use super::markdown::{self, Doc, is_markdown};
 use super::table::{Table, separator};
 use crate::preview::{PreviewKind, preview_kind};
@@ -76,6 +77,8 @@ pub struct TextFile {
     pub longest: usize,
     /// Small enough to color.
     pub highlight: bool,
+    /// Why Blaze can't edit this file (None: it can).
+    pub cant_edit: Option<CantEdit>,
 }
 
 impl TextFile {
@@ -146,6 +149,13 @@ fn load_text(path: &Path, limits: &Limits) -> Content {
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
     let mut file = text_file(raw);
     file.highlight = bytes.len() as u64 <= limits.highlight;
+    file.cant_edit = if bytes.len() as u64 > EDIT_LIMIT {
+        Some(CantEdit::TooLarge(bytes.len() as u64))
+    } else if std::str::from_utf8(&bytes).is_err() {
+        Some(CantEdit::NotUtf8)
+    } else {
+        None
+    };
     // Bigger ones stay text: drawing them as a preview would be slow.
     if is_markdown(path) && file.highlight && bytes.len() as u64 <= MARKDOWN_LIMIT {
         return Content::Markdown {
@@ -198,6 +208,7 @@ pub(crate) fn text_file(raw: &str) -> TextFile {
         lines,
         longest,
         highlight: true,
+        cant_edit: None,
     }
 }
 
@@ -434,5 +445,21 @@ mod tests {
             load_with_limits(&path, &limits(10, 1000, 1000)),
             Content::Text(_)
         ));
+    }
+
+    #[test]
+    fn load_notes_files_blaze_cant_edit() {
+        use crate::files::edit_text::{CantEdit, EDIT_LIMIT};
+        let t = TempDir::new("load-cant-edit");
+        assert_eq!(
+            text(&t, "latin.txt", b"caf\xe9\n").cant_edit,
+            Some(CantEdit::NotUtf8)
+        );
+        let big = vec![b'a'; EDIT_LIMIT as usize + 1];
+        assert_eq!(
+            text(&t, "big.txt", &big).cant_edit,
+            Some(CantEdit::TooLarge(EDIT_LIMIT + 1))
+        );
+        assert_eq!(text(&t, "ok.txt", b"fine\n").cant_edit, None);
     }
 }
