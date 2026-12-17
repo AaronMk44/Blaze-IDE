@@ -20,7 +20,7 @@ use crate::files::find::{FindBar, Found};
 use crate::files::highlight::{Span, Token};
 use crate::files::line_pick::LinePick;
 use crate::files::load::{Content, TextFile, format_size};
-use crate::files::project::{OpenFile, ProjectFiles, Tab as CodeTab};
+use crate::files::project::{Edit, OpenFile, ProjectFiles, Tab as CodeTab};
 use crate::files::search::SearchPanel;
 use crate::files::tree::{DirListing, Row, RowKind};
 use crate::git::state::{GitAction, GitPanel};
@@ -592,6 +592,11 @@ fn code_view(
     {
         file.open_find();
     }
+    // Being edited: the editor, whatever the file's preview.
+    if let Edit::On(ed) = &mut file.edit {
+        crate::ui::editor::body(ui, path, ed, None, font);
+        return;
+    }
     // Only text has lines to go to; previews ignore the line.
     if !matches!(
         file.content.as_deref(),
@@ -673,7 +678,7 @@ pub(crate) fn text_tab(
 
 /// Scroll offset that shows `line` (1-based) a third of the way down a view `view_h` tall.
 /// A line past the end shows the end; an empty file counts as one line.
-fn jump_offset(line: u32, lines: usize, row_h: f32, view_h: f32) -> f32 {
+pub(crate) fn jump_offset(line: u32, lines: usize, row_h: f32, view_h: f32) -> f32 {
     let line = (line as usize).clamp(1, lines.max(1));
     ((line - 1) as f32 * row_h - view_h / 3.0).max(0.0)
 }
@@ -738,7 +743,11 @@ pub(crate) fn highlight(job: &mut LayoutJob, marks: &[(std::ops::Range<usize>, C
 }
 
 /// The marks for line `line` (0-based): every hit on it, the current one stronger.
-fn line_marks(found: &Found, line: usize, t: &Colors) -> Vec<(std::ops::Range<usize>, Color32)> {
+pub(crate) fn line_marks(
+    found: &Found,
+    line: usize,
+    t: &Colors,
+) -> Vec<(std::ops::Range<usize>, Color32)> {
     let first = found.hits.partition_point(|(l, _)| *l < line);
     found.hits[first..]
         .iter()
@@ -757,7 +766,12 @@ fn line_marks(found: &Found, line: usize, t: &Colors) -> Vec<(std::ops::Range<us
 
 /// The find bar over a file's text: finds again when the text or the query changed, and
 /// moves between matches. Returns the line (1-based) to bring into view.
-fn find_strip(ui: &mut Ui, file: &TextFile, bar: &mut FindBar, found: &mut Found) -> Option<u32> {
+pub(crate) fn find_strip(
+    ui: &mut Ui,
+    file: &TextFile,
+    bar: &mut FindBar,
+    found: &mut Found,
+) -> Option<u32> {
     let t = colors(ui);
     let mut moved = found.refresh(file, bar);
     let count = if bar.query.is_empty() {
@@ -1002,7 +1016,7 @@ pub(crate) fn line_job(
     job
 }
 
-fn format(token: Token, fonts: &CodeFonts, t: &Colors) -> TextFormat {
+pub(crate) fn format(token: Token, fonts: &CodeFonts, t: &Colors) -> TextFormat {
     let (color, font) = match token {
         Token::Plain => (t.text, &fonts.regular),
         Token::Comment => (t.code_comment, &fonts.regular),

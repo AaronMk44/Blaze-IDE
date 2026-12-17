@@ -9,7 +9,7 @@ use std::path::Path;
 use super::load::{TextFile, looks_binary};
 
 /// Bigger files aren't edited in Blaze: egui lays out the whole text after each change.
-pub const EDIT_LIMIT: u64 = 1024 * 1024;
+pub const EDIT_LIMIT: u64 = 512 * 1024;
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 /// How many spaces Shift+Tab takes away when the indent unit is a tab.
@@ -216,7 +216,7 @@ pub fn indent_unit(text: &str) -> String {
 }
 
 /// The byte offset of char `at` in `text` (its end when past it).
-fn byte_at(text: &str, at: usize) -> usize {
+pub(crate) fn byte_at(text: &str, at: usize) -> usize {
     text.char_indices().nth(at).map_or(text.len(), |(b, _)| b)
 }
 
@@ -543,11 +543,11 @@ mod tests {
     fn cant_edit_hints() {
         assert_eq!(
             CantEdit::TooLarge(2_000_000).hint(Some("VS Code")),
-            "Too large to edit in Blaze (over 1 MB). Use Open in VS Code."
+            "Too large to edit in Blaze (over 512 KB). Use Open in VS Code."
         );
         assert_eq!(
             CantEdit::TooLarge(2_000_000).hint(None),
-            "Too large to edit in Blaze (over 1 MB). Use another editor."
+            "Too large to edit in Blaze (over 512 KB). Use another editor."
         );
         assert_eq!(
             CantEdit::NotUtf8.hint(None),

@@ -85,6 +85,8 @@ pub struct Editing {
     pub cursor_line: u32,
     /// Colors per line. After an edit the old ones stay until new ones arrive.
     pub spans: Option<Arc<Vec<Vec<Span>>>>,
+    /// The view has set this session up (fresh cursor, undo sized for the file).
+    pub view_ready: bool,
     /// Grows with every change to `text`.
     pub generation: u64,
     /// The text as last read or saved.
@@ -122,6 +124,7 @@ impl Editing {
             focus: true,
             cursor_line: 1,
             spans: None,
+            view_ready: false,
             generation: 0,
             base: Expect::Same(read.bytes),
             theirs: None,

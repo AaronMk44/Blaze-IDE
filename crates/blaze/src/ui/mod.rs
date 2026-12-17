@@ -5,6 +5,7 @@ pub mod branch_dialogs;
 pub mod close_prompt;
 pub mod confirm;
 pub mod diff_view;
+pub mod editor;
 pub mod file_menu;
 pub mod files_panel;
 pub mod find_bar;
