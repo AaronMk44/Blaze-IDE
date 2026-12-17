@@ -455,6 +455,28 @@ pub fn takes_keyboard(action: &Action) -> bool {
     )
 }
 
+/// Where the keyboard goes when the palette closes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeysTo {
+    Terminal,
+    /// The editor that had the keyboard before the palette opened.
+    Editor,
+    /// The command opens a box (or the editor) that takes the keyboard itself.
+    Itself,
+}
+
+/// After the palette closes, having run `actions` (none for Esc). `editor_had_keys`: an
+/// editor had the keyboard when the palette opened.
+pub fn keys_after(actions: &[Action], editor_had_keys: bool) -> KeysTo {
+    if actions.iter().any(takes_keyboard) {
+        KeysTo::Itself
+    } else if editor_had_keys {
+        KeysTo::Editor
+    } else {
+        KeysTo::Terminal
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,6 +859,25 @@ mod tests {
         };
         assert!(has(&unsaved, "File: Save all"));
         assert_eq!(actions_of(&unsaved, "File: Save all"), [Action::SaveAll]);
+    }
+
+    #[test]
+    fn the_keyboard_goes_back_where_it_was() {
+        let copy = Action::CopyText("x".into());
+        // Esc, or a command that opens nothing: back to the editor that had the keyboard.
+        assert_eq!(keys_after(&[], true), KeysTo::Editor);
+        assert_eq!(keys_after(&[Action::SaveAll], true), KeysTo::Editor);
+        assert_eq!(keys_after(&[], false), KeysTo::Terminal);
+        assert_eq!(
+            keys_after(std::slice::from_ref(&copy), false),
+            KeysTo::Terminal
+        );
+        // A command with a box (or the editor) of its own keeps it.
+        assert_eq!(keys_after(&[Action::FindInFiles], true), KeysTo::Itself);
+        assert_eq!(
+            keys_after(&[Action::SaveFile("/p/a.rs".into())], false),
+            KeysTo::Itself
+        );
     }
 
     #[test]

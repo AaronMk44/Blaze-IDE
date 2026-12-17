@@ -117,7 +117,7 @@ Claude does most of the editing. For a small fix you don't need another editor.
   or closed. Commit and Merge say that they use what's saved on disk.
 - "Add lines to Claude" and "Open in your editor" are greyed while the file has unsaved
   changes, because Claude reads the file on disk.
-- Blaze edits UTF-8 text up to 512 KB. Bigger files and other encodings open in your editor
+- Blaze edits UTF-8 text up to 1 MB. Bigger files and other encodings open in your editor
   instead.
 
 ### Git tab

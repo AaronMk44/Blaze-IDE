@@ -9,7 +9,7 @@ use std::path::Path;
 use super::load::{TextFile, looks_binary};
 
 /// Bigger files aren't edited in Blaze: egui lays out the whole text after each change.
-pub const EDIT_LIMIT: u64 = 512 * 1024;
+pub const EDIT_LIMIT: u64 = 1024 * 1024;
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 /// How many spaces Shift+Tab takes away when the indent unit is a tab.
@@ -40,6 +40,8 @@ pub enum CantEdit {
     Binary,
     Missing,
     Error(String),
+    /// Open for editing in another project's files (nested projects share files): the name.
+    EditedElsewhere(String),
 }
 
 impl CantEdit {
@@ -60,6 +62,9 @@ impl CantEdit {
             CantEdit::Binary => "Blaze can only edit text.".to_owned(),
             CantEdit::Missing => "This file was deleted.".to_owned(),
             CantEdit::Error(e) => format!("Couldn't read this file: {e}"),
+            CantEdit::EditedElsewhere(name) => {
+                format!("Already being edited in {name}. Finish there first.")
+            }
         }
     }
 }
@@ -543,11 +548,11 @@ mod tests {
     fn cant_edit_hints() {
         assert_eq!(
             CantEdit::TooLarge(2_000_000).hint(Some("VS Code")),
-            "Too large to edit in Blaze (over 512 KB). Use Open in VS Code."
+            "Too large to edit in Blaze (over 1 MB). Use Open in VS Code."
         );
         assert_eq!(
             CantEdit::TooLarge(2_000_000).hint(None),
-            "Too large to edit in Blaze (over 512 KB). Use another editor."
+            "Too large to edit in Blaze (over 1 MB). Use another editor."
         );
         assert_eq!(
             CantEdit::NotUtf8.hint(None),

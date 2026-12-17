@@ -448,6 +448,19 @@ pub fn body(
     response
 }
 
+/// Drop what the editor of `path` kept in egui's memory (the laid-out text, the cursor and
+/// up to 32 MB of undo steps) once it stops editing: Done, Don't save, a closed tab.
+pub fn forget(ctx: &egui::Context, path: &Path) {
+    let id = edit_id(path);
+    ctx.data_mut(|d| {
+        d.remove::<Arc<(LaidFrom, Arc<Galley>)>>(id.with("galley"));
+        d.remove::<TextEditState>(id);
+        d.remove::<f32>(id.with("scroll-to"));
+        d.remove::<u32>(id.with("reveal"));
+        d.remove::<(usize, usize)>(id.with("menu-selection"));
+    });
+}
+
 /// Whether a tab offers ✎ Edit, and why not when greyed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditOffer {
@@ -650,14 +663,15 @@ pub fn show(
     }
 
     // A click in the tab that left nothing with the keyboard gives it to the editor now, so
-    // the terminal (drawn later) doesn't take the keys.
-    let pressed_here = ui.input(|i| {
-        i.pointer.any_pressed()
+    // the terminal (drawn later) doesn't take the keys. egui drops the editor's focus when a
+    // click elsewhere (Save, the bar's text) is let go, so both halves of a click count.
+    let clicked_here = ui.input(|i| {
+        (i.pointer.any_pressed() || i.pointer.any_released())
             && i.pointer
                 .interact_pos()
                 .is_some_and(|p| tab_rect.contains(p))
     });
-    if pressed_here && ctx.memory(|m| m.focused().is_none()) {
+    if clicked_here && ctx.memory(|m| m.focused().is_none()) {
         ctx.memory_mut(|m| m.request_focus(id));
     }
 }
@@ -959,7 +973,7 @@ mod tests {
     /// A timing: run it alone (`cargo test -p blaze --bin blaze a_keystroke_in -- --ignored`),
     /// not among hundreds of tests sharing the CPU.
     #[test]
-    #[ignore = "timing: run alone with --ignored"]
+    #[ignore = "timing: run alone, in a release build: cargo test --release -p blaze --bin blaze a_keystroke_in -- --ignored"]
     fn a_keystroke_in_a_full_size_file_lays_out_in_time() {
         let (ctx, font) = ready_ctx();
         let line = "    let shop_app = make_order(\"fix-login\", 42); // note\n";
@@ -1401,7 +1415,7 @@ mod tests {
         assert_eq!(
             offer(Some(Content::Text(text(Some(CantEdit::TooLarge(600_000)))))),
             EditOffer::Disabled(
-                "Too large to edit in Blaze (over 512 KB). Use Open in VS Code.".into()
+                "Too large to edit in Blaze (over 1 MB). Use Open in VS Code.".into()
             )
         );
         assert_eq!(
@@ -1520,6 +1534,58 @@ mod tests {
         assert!(
             ctx.memory(|m| m.focused().is_some()),
             "Cancel has the keyboard again"
+        );
+    }
+
+    #[test]
+    fn a_click_on_save_or_the_bar_keeps_the_keyboard_in_the_editor() {
+        let (ctx, font) = ready_ctx();
+        let mut file = open_editing("abc");
+        tab_frame(&ctx, &font, &mut file, 1.0, vec![]);
+        tab_frame(&ctx, &font, &mut file, 1.1, vec![Event::Text("x".into())]);
+        let (shapes, _) = tab_frame(&ctx, &font, &mut file, 1.2, vec![]);
+        let focused = || ctx.memory(|m| m.has_focus(edit_id(Path::new(P))));
+        assert!(focused());
+        let mut time = 2.0;
+        for target in ["Save", "Editing · unsaved changes"] {
+            let at = text_center(&shapes, target).unwrap();
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            for events in [
+                vec![Event::PointerMoved(at)],
+                vec![button(true)],
+                vec![button(false)],
+            ] {
+                tab_frame(&ctx, &font, &mut file, time, events);
+                time += 0.1;
+                assert!(focused(), "{target}");
+            }
+            tab_frame(&ctx, &font, &mut file, time, vec![]);
+            assert!(focused(), "{target}, a frame later");
+        }
+    }
+
+    #[test]
+    fn a_finished_editor_leaves_nothing_behind() {
+        let (ctx, font) = ready_ctx();
+        let mut ed = editing("one\ntwo");
+        frame(&ctx, &font, &mut ed, 1.0, vec![]);
+        frame(&ctx, &font, &mut ed, 1.1, vec![Event::Text("x".into())]);
+        let id = edit_id(Path::new(P));
+        let galley = |ctx: &egui::Context| {
+            ctx.data(|d| d.get_temp::<Arc<(LaidFrom, Arc<Galley>)>>(id.with("galley")))
+                .is_some()
+        };
+        assert!(galley(&ctx) && TextEditState::load(&ctx, id).is_some());
+        forget(&ctx, Path::new(P));
+        assert!(!galley(&ctx), "the laid-out text");
+        assert!(
+            TextEditState::load(&ctx, id).is_none(),
+            "the cursor and undo steps"
         );
     }
 }

@@ -220,6 +220,8 @@ impl Editing {
         match read {
             Ok(read) => {
                 if self.base == Expect::Same(read.bytes.clone()) {
+                    // Back to what Blaze knows (a change undone): no bar.
+                    self.back_to_base();
                     DiskOutcome::Nothing
                 } else if !self.is_dirty() {
                     self.take(read);
@@ -232,6 +234,7 @@ impl Editing {
             }
             Err(CantEdit::Missing) => {
                 if self.base == Expect::Missing {
+                    self.back_to_base();
                     return DiskOutcome::Nothing;
                 }
                 self.theirs = Some(Theirs::Gone);
@@ -245,6 +248,12 @@ impl Editing {
                 DiskOutcome::Conflict
             }
         }
+    }
+
+    /// The disk holds what Blaze last read or saved again: drop the changed or deleted bar.
+    fn back_to_base(&mut self) {
+        self.theirs = None;
+        self.disk = DiskState::Same;
     }
 
     /// Replace the text with what's on disk, keeping the cursor's line.
@@ -545,6 +554,28 @@ mod tests {
             (ed.disk, ed.ask),
             (DiskState::Deleted, Some(Ask::Overwrite))
         );
+    }
+
+    #[test]
+    fn a_change_that_goes_back_clears_the_bar() {
+        // Claude changes the file, then reverts it (git checkout -- file).
+        let mut ed = conflict(b"theirs");
+        assert_eq!(ed.disk_read(Ok(read(b"old"))), DiskOutcome::Nothing);
+        assert_eq!(ed.disk, DiskState::Same);
+        let (_, expect) = ed.save_job().unwrap();
+        assert_eq!(
+            expect,
+            Expect::Same(b"old".to_vec()),
+            "no Overwrite question"
+        );
+        // Deleted, then put back the same (git stash, git stash pop).
+        let mut ed = Editing::new(read(b"old"), None);
+        typed(&mut ed, " mine");
+        assert_eq!(ed.disk_read(Err(CantEdit::Missing)), DiskOutcome::Deleted);
+        assert_eq!(ed.disk_read(Ok(read(b"old"))), DiskOutcome::Nothing);
+        assert_eq!(ed.disk, DiskState::Same);
+        ed.load_theirs();
+        assert_eq!(ed.text, "old mine", "nothing of theirs left to load");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! Panels only read state and push [`Action`]s; the actions are applied after drawing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -408,6 +408,11 @@ pub struct App {
     allow_close: bool,
     /// "Save all and exit" was clicked: close once every save has worked.
     exit_after_save: bool,
+    /// The editor (its file) that had the keyboard before the palette or "Close Blaze?"
+    /// opened: it gets the keyboard back when they close.
+    editor_keys: Option<PathBuf>,
+    /// Files being edited last frame: an editor that stops leaves nothing in egui's memory.
+    editing_paths: HashSet<PathBuf>,
     /// Project folders the files worker watches now.
     watching: Vec<PathBuf>,
     /// The "needs you" count in the window title.
@@ -500,6 +505,8 @@ impl App {
             focus_keep_working: false,
             allow_close: false,
             exit_after_save: false,
+            editor_keys: None,
+            editing_paths: HashSet::new(),
             watching: Vec::new(),
             titled_waiting: 0,
             notifier: Notifier::new(ctx.clone()),
@@ -1498,9 +1505,9 @@ impl App {
             Action::RunCommand { id, actions } => {
                 self.quick_open = None;
                 commands::remember(&mut self.recent_commands, &id);
-                // Back to the terminal that had the keyboard, unless the command opens a box
-                // of its own.
-                self.focus_terminal = !actions.iter().any(commands::takes_keyboard);
+                // Back to the editor or terminal that had the keyboard, unless the command
+                // opens a box of its own.
+                self.keys_back(commands::keys_after(&actions, self.editor_keys.is_some()));
                 for action in actions {
                     self.apply(ctx, action);
                 }
@@ -1508,6 +1515,20 @@ impl App {
             Action::FindInTab => self.find_in_tab(),
             Action::EditFile { path, line } => {
                 self.open_file_at(path.clone(), line);
+                // One editor per file: the editing actions find it by its path.
+                let Some(key) = self.shown_files_key() else {
+                    return;
+                };
+                if let Some(other) = edited_elsewhere(&self.files, &key, &path) {
+                    let name = self.files_name(other);
+                    if let Some(file) =
+                        (self.files.get_mut(&key)).and_then(|pf| pf.open.get_mut(&path))
+                    {
+                        file.edit_error =
+                            Some(crate::files::edit_text::CantEdit::EditedElsewhere(name));
+                    }
+                    return;
+                }
                 let read = self
                     .active_files()
                     .is_some_and(|pf| pf.start_edit(&path, line));
@@ -1515,7 +1536,11 @@ impl App {
                     let _ = self.files_worker.tx.send(FilesCmd::ReadForEdit { path });
                 }
             }
-            Action::SaveFile(path) => self.save_file(&path, false),
+            Action::SaveFile(path) => {
+                // The Save button or the palette: the editor keeps (gets back) the keyboard.
+                self.save_file(&path, false);
+                self.focus_editor(&path);
+            }
             Action::Overwrite(path) => self.save_file(&path, true),
             Action::SaveAll => {
                 let unsaved: Vec<PathBuf> = self
@@ -1580,7 +1605,7 @@ impl App {
             }
             Action::CloseQuickOpen => {
                 self.quick_open = None;
-                self.focus_terminal = true;
+                self.keys_back(commands::keys_after(&[], self.editor_keys.is_some()));
             }
             Action::ToggleShells => {
                 let Some(id) = self.active_project().map(|p| p.id.clone()) else {
@@ -1778,7 +1803,7 @@ impl App {
             Action::RunSnippet(id) => self.run_snippet(&id),
             Action::KeepWorking => {
                 self.close_prompt = false;
-                self.focus_terminal = true;
+                self.keys_back(commands::keys_after(&[], self.editor_keys.is_some()));
             }
             Action::Git(action) => self.git_action(ctx, action),
             Action::ConfirmExit => {
@@ -2039,8 +2064,9 @@ impl App {
                 Shortcut::NextRunning => self.apply(ctx, Action::StepRunning(true)),
                 Shortcut::ToggleShells => self.apply(ctx, Action::ToggleShells),
                 Shortcut::Save => {
+                    // The keyboard stays where it is, a terminal included.
                     if let Some(path) = unsaved.clone() {
-                        self.apply(ctx, Action::SaveFile(path));
+                        self.save_file(&path, false);
                     }
                 }
                 Shortcut::Search | Shortcut::Find => match shortcuts::find_in(shortcut, has_keys) {
@@ -2193,7 +2219,7 @@ impl App {
         if let Some(open) = self.quick_open.as_mut() {
             if open.switch(page) {
                 self.quick_open = None;
-                self.focus_terminal = true;
+                self.keys_back(commands::keys_after(&[], self.editor_keys.is_some()));
             }
             return;
         }
@@ -2256,6 +2282,69 @@ impl App {
                 });
             }
         }
+    }
+
+    /// A files state as people know it: "shop-app", or "shop-app (fix-login)" for a branch
+    /// folder.
+    fn files_name(&self, key: &str) -> String {
+        let (id, folder) = key.split_once('|').unwrap_or((key, ""));
+        let name = (self.cfg.project(id)).map_or_else(|| id.to_owned(), |p| p.name.clone());
+        match Path::new(folder).file_name() {
+            Some(f) => format!("{name} ({})", f.to_string_lossy()),
+            None => name,
+        }
+    }
+
+    /// Editors that stopped since last frame (Done, Don't save, a closed tab or project) drop
+    /// their text layout and undo steps.
+    fn forget_finished_editors(&mut self, ctx: &egui::Context) {
+        let now: HashSet<PathBuf> = (self.files.values())
+            .flat_map(|pf| pf.open.iter())
+            .filter(|(_, f)| matches!(f.edit, Edit::On(_)))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in self.editing_paths.difference(&now) {
+            ui::editor::forget(ctx, path);
+        }
+        self.editing_paths = now;
+    }
+
+    /// The palette or "Close Blaze?" closed: give the keyboard back.
+    fn keys_back(&mut self, to: commands::KeysTo) {
+        self.focus_terminal = false;
+        match to {
+            commands::KeysTo::Itself => {}
+            commands::KeysTo::Terminal => self.focus_terminal = true,
+            commands::KeysTo::Editor => {
+                let path = self.editor_keys.clone();
+                if !path.is_some_and(|p| self.focus_editor(&p)) {
+                    self.focus_terminal = true;
+                }
+            }
+        }
+    }
+
+    /// Give the editor of `path` the keyboard (next frame). False when it isn't being edited.
+    fn focus_editor(&mut self, path: &Path) -> bool {
+        let mut found = false;
+        for pf in self.files.values_mut() {
+            if let Some(ed) = pf.open.get_mut(path).and_then(OpenFile::editing) {
+                ed.focus = true;
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// The file whose editor has the keyboard now, in the shown files.
+    fn focused_editor(&self, ctx: &egui::Context) -> Option<PathBuf> {
+        let focused = ctx.memory(|m| m.focused())?;
+        let pf = self.shown_files()?;
+        (pf.open.iter())
+            .filter(|(_, f)| matches!(f.edit, Edit::On(_)))
+            .map(|(p, _)| p)
+            .find(|p| ui::editor::edit_id(p) == focused)
+            .cloned()
     }
 
     /// The names of every file with unsaved changes, in any project or folder.
@@ -2847,6 +2936,9 @@ impl eframe::App for App {
             let (project, session) = (clicked.project, clicked.session);
             self.apply(&ctx, Action::ShowSession { project, session });
         }
+        if self.quick_open.is_none() && !self.modal_open() {
+            self.editor_keys = self.focused_editor(&ctx);
+        }
         self.hold_close(&ctx);
         self.track_keys(&ctx);
         self.handle_shortcuts(&ctx);
@@ -2913,6 +3005,7 @@ impl eframe::App for App {
             self.apply(&ctx, action);
         }
         self.tick_exit_after_save(&ctx);
+        self.forget_finished_editors(&ctx);
         self.remember_tabs();
 
         if self.cfg_dirty {
@@ -2976,6 +3069,23 @@ fn files_for_root<'a>(
 
 /// The key of a project's files-panel state for `folder`: the project id for the project
 /// folder, `"<id>|<folder>"` for one of its branch folders.
+/// The files state other than `key` editing `path` (opening or open), if any.
+pub fn edited_elsewhere<'a>(
+    files: &'a HashMap<String, ProjectFiles>,
+    key: &str,
+    path: &Path,
+) -> Option<&'a str> {
+    (files.iter())
+        .find(|(k, pf)| {
+            *k != key
+                && pf
+                    .open
+                    .get(path)
+                    .is_some_and(|f| !matches!(f.edit, Edit::Off))
+        })
+        .map(|(k, _)| k.as_str())
+}
+
 pub fn files_key(project_id: &str, project: &Path, folder: &Path) -> String {
     if same_path(folder, project) {
         project_id.to_owned()
@@ -3036,6 +3146,32 @@ fn browser_command(url: &str) -> Option<std::process::Command> {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn a_file_is_edited_in_one_place_at_a_time() {
+        // shop-app and shop-app/web are both projects: one file, two files states.
+        let path = PathBuf::from("/w/shop-app/web/main.rs");
+        let mut files = HashMap::new();
+        for key in ["p1", "p2"] {
+            let mut pf = ProjectFiles::new(PathBuf::from("/w"));
+            pf.open.insert(path.clone(), OpenFile::default());
+            files.insert(key.to_owned(), pf);
+        }
+        assert_eq!(edited_elsewhere(&files, "p2", &path), None);
+        files
+            .get_mut("p1")
+            .unwrap()
+            .open
+            .get_mut(&path)
+            .unwrap()
+            .edit = Edit::Opening(None);
+        assert_eq!(edited_elsewhere(&files, "p2", &path), Some("p1"));
+        assert_eq!(
+            edited_elsewhere(&files, "p1", &path),
+            None,
+            "its own editor"
+        );
+    }
 
     #[test]
     fn branch_folders_are_counted_one_batch_at_a_time_and_not_too_often() {
