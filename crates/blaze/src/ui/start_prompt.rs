@@ -60,8 +60,10 @@ pub fn local_text(target: &LocalTarget) -> String {
             target.url
         )
     };
-    if target.auto_mode {
-        text.push_str(" Starts in auto mode: it runs steps without asking each time.");
+    if target.hands_off {
+        text.push_str(
+            " Asks fewer questions: edits and commands inside the project run without asking.",
+        );
     }
     text
 }
@@ -259,7 +261,7 @@ mod tests {
         let target = LocalTarget {
             url: "http://127.0.0.1:11434".into(),
             model: "flint-1.1".into(),
-            auto_mode: false,
+            hands_off: false,
             context: None,
         };
         let (texts, actions) = resume_texts(LastRun::Other("flint-1.1".into()), Some(&target));
@@ -328,13 +330,13 @@ mod tests {
         let at = |url: &str| LocalTarget {
             url: url.into(),
             model: "m".into(),
-            auto_mode: false,
+            hands_off: false,
             context: None,
         };
-        assert!(!local_text(&at("http://127.0.0.1:11434")).contains("auto mode"));
-        let mut auto = at("http://127.0.0.1:11434");
-        auto.auto_mode = true;
-        assert!(local_text(&auto).contains("Starts in auto mode"));
+        assert!(!local_text(&at("http://127.0.0.1:11434")).contains("fewer questions"));
+        let mut quiet = at("http://127.0.0.1:11434");
+        quiet.hands_off = true;
+        assert!(local_text(&quiet).contains("Asks fewer questions"));
         assert!(local_text(&at("http://127.0.0.1:11434")).starts_with("Runs on this computer"));
         assert!(
             local_text(&at("http://192.168.0.108:11434"))

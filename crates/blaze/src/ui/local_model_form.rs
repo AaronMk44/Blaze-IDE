@@ -5,7 +5,7 @@ use egui::{
 };
 
 use crate::app::{Action, App};
-use crate::engine::{DEFAULT_URL, LocalModelForm};
+use crate::engine::{DEFAULT_URL, LocalModelForm, SANDBOX};
 use crate::local_words::short_count;
 use crate::theme::*;
 use crate::ui::widgets::*;
@@ -146,19 +146,33 @@ fn fields(ui: &mut Ui, form: &mut LocalModelForm, actions: &mut Vec<Action>) {
         .wrap(),
     );
     ui.add_space(14.0);
-    checkbox(ui, &mut form.auto_mode, "Start local sessions in auto mode");
+    checkbox(
+        ui,
+        &mut form.hands_off,
+        "Ask fewer questions in local sessions",
+    );
     ui.add_space(4.0);
     ui.add(
         Label::new(
-            RichText::new(
-                "Sessions then run commands and edits without asking each time. The local model \
-                 itself judges which steps are safe, and it is a weaker judge than Claude.",
-            )
-            .size(SMALL_SIZE)
-            .color(t.text_faint),
+            RichText::new(hands_off_text(SANDBOX))
+                .size(SMALL_SIZE)
+                .color(t.text_faint),
         )
         .wrap(),
     );
+}
+
+/// What ticking the box does, on a computer with or without Claude Code's sandbox.
+fn hands_off_text(sandbox: bool) -> &'static str {
+    if sandbox {
+        "File edits run without asking, and so do commands, which are kept inside the project \
+         folder. You are still asked the first time a command reaches a website, and when one \
+         needs to leave the project folder. Nothing checks whether a step is wise: Claude's \
+         auto mode can't run on a local model."
+    } else {
+        "File edits run without asking. Other commands still ask: on Windows nothing can keep \
+         them inside the project folder. Claude's auto mode can't run on a local model."
+    }
 }
 
 /// What "Find models" came back with.
@@ -264,6 +278,15 @@ fn footer(ui: &mut Ui, saved: bool, actions: &mut Vec<Action>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hands_off_text_says_what_still_asks() {
+        assert!(hands_off_text(true).contains("first time a command reaches a website"));
+        assert!(hands_off_text(false).contains("Other commands still ask"));
+        for text in [hands_off_text(true), hands_off_text(false)] {
+            assert!(text.contains("auto mode can't run on a local model"));
+        }
+    }
 
     #[test]
     fn a_found_model_shows_its_context_size_when_known() {

@@ -108,11 +108,18 @@ session only, so nothing in it is sent to Anthropic.
   that ran on a local model is never resumed or forked without asking, even after the local
   model is turned off, because resuming it on Claude sends its whole conversation to
   Anthropic. The dialog says so before you choose.
-- **Auto mode.** Tick `Start local sessions in auto mode` in the dialog and local sessions
-  start with `--permission-mode auto`: Claude Code runs commands and edits without asking
-  each time. The local model itself judges which steps are safe, and it is a weaker judge
-  than Claude, so use it in folders where a wrong step can be undone. Sessions on Claude
-  are not changed by this.
+- **Fewer questions.** Tick `Ask fewer questions in local sessions` in the dialog and local
+  sessions start in Claude Code's accept-edits mode with its command sandbox on: file edits
+  run without asking, and so do shell commands, which the sandbox keeps inside the project
+  folder (macOS and Linux). You are still asked the first time a command reaches a website,
+  and when a command needs to leave the sandbox. On Windows there is no sandbox, so only
+  file edits stop asking. Nothing checks whether a step is wise, so use it in folders where
+  a wrong step can be undone. Sessions on Claude are not changed by this.
+- **Why not auto mode.** Claude Code's auto mode can't be used with a local model: its
+  safety check runs on Anthropic's servers, which a local session never reaches, so every
+  checked step asks ("Auto mode can't check actions in this session"). Running the check on
+  the local model takes most of a minute per step, often fails, and is being removed from
+  Claude Code.
 - **You can see where each one runs.** While the session on screen is running on a local
   model, everything orange in Blaze turns blue (the logo, buttons, links, highlights, the
   "needs you" marks, code keywords); on Claude it is its usual orange. What Claude Code
@@ -204,7 +211,7 @@ GitHub release.
 Settings live in `config.toml` in your config folder (`%APPDATA%\blaze\` on Windows,
 `~/.config/blaze/` on Linux, `~/Library/Application Support/blaze/` on macOS). Set `BLAZE_CONFIG`
 to use another file. If `claude` isn't on your PATH, set `claude_path = "..."` in that file.
-The local model is the `[local_model]` table there (`url`, `model`, `auto_mode` and `context`); the dialog writes it.
+The local model is the `[local_model]` table there (`url`, `model`, `hands_off` and `context`); the dialog writes it.
 Blaze writes only this file. It reads `~/.claude/projects` but never writes there.
 
 ## Install on Windows

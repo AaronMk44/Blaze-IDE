@@ -83,7 +83,7 @@ mod tests {
         LocalTarget {
             url: DEFAULT_URL.into(),
             model: "flint-1.1".into(),
-            auto_mode: true,
+            hands_off: true,
             context: Some(262_144),
         }
     }

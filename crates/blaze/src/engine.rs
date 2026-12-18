@@ -24,12 +24,26 @@ pub enum Engine {
 pub struct LocalTarget {
     pub url: String,
     pub model: String,
-    /// Start in Claude Code's auto mode: it runs steps without asking each time, and the
-    /// model itself judges which ones are safe.
-    pub auto_mode: bool,
+    /// Start asking fewer questions: file edits, and commands kept inside the project by
+    /// Claude Code's sandbox, run without asking (see [`LocalTarget::args`]).
+    pub hands_off: bool,
     /// How many tokens the model reads at once, when known.
     pub context: Option<u32>,
 }
+
+/// Claude Code can keep the commands it runs inside the project folder (macOS, Linux).
+/// On Windows it has no such sandbox outside WSL.
+pub const SANDBOX: bool = cfg!(not(windows));
+
+/// Claude Code settings for a hands-off local session: run shell commands in the sandbox
+/// and don't ask about the ones that stay inside it.
+///
+/// Claude Code's own auto mode is no use to a local model. Its safety check runs on
+/// Anthropic's servers, which a local session never reaches, so every checked step asks
+/// ("Auto mode can't check actions in this session"). Running the check on the local model
+/// (`CLAUDE_CODE_AUTO_MODE_SERVER=0`) takes most of a minute per step and often fails,
+/// and Claude Code is removing that switch.
+const SANDBOX_SETTINGS: &str = r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}"#;
 
 impl LocalTarget {
     /// The environment that sends `claude` to the local server instead of Anthropic. Every
@@ -70,8 +84,11 @@ impl LocalTarget {
     /// environment), it would be refused for an unknown model instead of answered.
     pub fn args(&self) -> Vec<String> {
         let mut args = vec!["--model".to_owned(), self.model.clone()];
-        if self.auto_mode {
-            args.extend(["--permission-mode".to_owned(), "auto".to_owned()]);
+        if self.hands_off {
+            args.extend(["--permission-mode".to_owned(), "acceptEdits".to_owned()]);
+            if SANDBOX {
+                args.extend(["--settings".to_owned(), SANDBOX_SETTINGS.to_owned()]);
+            }
         }
         args
     }
@@ -141,8 +158,8 @@ pub struct StartPrompt {
 pub struct LocalModelForm {
     pub url: String,
     pub model: String,
-    /// Start local sessions in auto mode.
-    pub auto_mode: bool,
+    /// Start local sessions asking fewer questions.
+    pub hands_off: bool,
     /// How many tokens the model reads at once, as typed; empty when not known.
     pub context: String,
     /// A local model is saved now, so "Turn off" is offered.
@@ -162,7 +179,7 @@ impl LocalModelForm {
         Self {
             url: if url.is_empty() { DEFAULT_URL } else { url }.to_owned(),
             model: saved.model.trim().to_owned(),
-            auto_mode: saved.auto_mode,
+            hands_off: saved.hands_off,
             context: saved.context.map(|n| n.to_string()).unwrap_or_default(),
             saved: saved.target().is_some(),
             focus_model: true,
@@ -183,7 +200,7 @@ impl LocalModelForm {
         Ok(LocalModel {
             url,
             model: model.to_owned(),
-            auto_mode: self.auto_mode,
+            hands_off: self.hands_off,
             context: context_typed(&self.context)?,
         })
     }
@@ -418,7 +435,7 @@ mod tests {
         LocalTarget {
             url: DEFAULT_URL.into(),
             model: "flint-1.1".into(),
-            auto_mode: false,
+            hands_off: false,
             context: None,
         }
     }
@@ -489,14 +506,27 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_is_only_asked_for_when_it_is_on() {
+    fn hands_off_accepts_edits_and_sandboxes_commands_only_when_it_is_on() {
         let mut target = target();
         assert!(!target.args().iter().any(|a| a == "--permission-mode"));
-        target.auto_mode = true;
+        assert!(!target.args().iter().any(|a| a == "--settings"));
+        target.hands_off = true;
+        let args = target.args();
         assert_eq!(
-            target.args(),
-            ["--model", "flint-1.1", "--permission-mode", "auto"]
+            args[..4],
+            ["--model", "flint-1.1", "--permission-mode", "acceptEdits"]
         );
+        // Never Claude Code's auto mode: its check can't reach a local model.
+        assert!(!args.iter().any(|a| a == "auto"));
+        if SANDBOX {
+            assert_eq!(args[4], "--settings");
+            let settings: serde_json::Value = serde_json::from_str(&args[5]).unwrap();
+            assert_eq!(settings["sandbox"]["enabled"], true);
+            assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], true);
+            assert_eq!(args.len(), 6);
+        } else {
+            assert_eq!(args.len(), 4);
+        }
     }
 
     #[test]
@@ -504,7 +534,7 @@ mod tests {
         let at = |url: &str| LocalTarget {
             url: url.into(),
             model: "m".into(),
-            auto_mode: false,
+            hands_off: false,
             context: None,
         };
         assert!(at("http://127.0.0.1:11434").on_this_computer());
@@ -654,12 +684,12 @@ mod tests {
             LocalModel {
                 url: "http://localhost:11434".into(),
                 model: "flint-1.1".into(),
-                auto_mode: false,
+                hands_off: false,
                 context: None,
             }
         );
-        form.auto_mode = true;
-        assert!(form.check().unwrap().auto_mode);
+        form.hands_off = true;
+        assert!(form.check().unwrap().hands_off);
         form.context = " 262,144 ".into();
         assert_eq!(form.check().unwrap().context, Some(262_144));
         for wrong in ["lots", "12", "-5", "262k"] {

@@ -36,9 +36,10 @@ pub struct LocalModel {
     /// The server's address; empty means Ollama on this computer.
     pub url: String,
     pub model: String,
-    /// Start local sessions in Claude Code's auto mode (`--permission-mode auto`).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub auto_mode: bool,
+    /// Start local sessions asking fewer questions (see `LocalTarget::args`). Named
+    /// `auto_mode` when it started Claude Code's auto mode, which a local model can't use.
+    #[serde(alias = "auto_mode", skip_serializing_if = "std::ops::Not::not")]
+    pub hands_off: bool,
     /// How many tokens the model reads at once (its context size), when known. Claude Code
     /// is told, so it doesn't assume a million.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,7 +62,7 @@ impl LocalModel {
         Some(LocalTarget {
             url: if url.is_empty() { DEFAULT_URL } else { url }.to_owned(),
             model: model.to_owned(),
-            auto_mode: self.auto_mode,
+            hands_off: self.hands_off,
             context: self.context,
         })
     }
@@ -456,9 +457,9 @@ mod tests {
         assert_eq!(target.model, "flint-1.1");
         local.url.clear();
         assert_eq!(local.target().unwrap().url, DEFAULT_URL);
-        assert!(!local.target().unwrap().auto_mode);
-        local.auto_mode = true;
-        assert!(local.target().unwrap().auto_mode);
+        assert!(!local.target().unwrap().hands_off);
+        local.hands_off = true;
+        assert!(local.target().unwrap().hands_off);
         assert_eq!(local.target().unwrap().context, None);
         local.context = Some(262_144);
         assert_eq!(local.target().unwrap().context, Some(262_144));
@@ -472,12 +473,15 @@ mod tests {
         c.local_model.model = "flint-1.1".into();
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(text.contains("[local_model]"), "{text}");
-        assert!(!text.contains("auto_mode"), "off isn't written: {text}");
+        assert!(!text.contains("hands_off"), "off isn't written: {text}");
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back, c);
-        c.local_model.auto_mode = true;
+        c.local_model.hands_off = true;
         let text = toml::to_string_pretty(&c).unwrap();
-        assert!(text.contains("auto_mode = true"), "{text}");
+        assert!(text.contains("hands_off = true"), "{text}");
+        // A file written when the setting was called auto_mode still turns it on.
+        let old: Config = toml::from_str(&text.replace("hands_off", "auto_mode")).unwrap();
+        assert!(old.local_model.hands_off);
         assert!(!text.contains("context"), "unknown isn't written: {text}");
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back, c);
