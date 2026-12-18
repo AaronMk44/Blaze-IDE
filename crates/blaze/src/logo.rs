@@ -3,6 +3,8 @@
 
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
 
+use crate::theme::{DARK_LOCAL, local_look};
+
 /// The bolt keeps one look in both themes (the window icon stays dark).
 const BOLT: Color32 = Color32::from_rgb(0xE8, 0x95, 0x5F);
 const BOLT_DEEP: Color32 = Color32::from_rgb(0xC8, 0x74, 0x3F);
@@ -14,9 +16,20 @@ const UPPER: [[f32; 2]; 3] = [[0.605, 0.080], [0.250, 0.531], [0.506, 0.531]];
 /// Lower half (darker).
 const LOWER: [[f32; 2]; 3] = [[0.506, 0.463], [0.767, 0.463], [0.392, 0.923]];
 
+/// The bolt's two colors: orange, or blue while the session on screen runs on a local
+/// model. The window icon stays orange.
+fn bolt_colors(local: bool) -> (Color32, Color32) {
+    if local {
+        (DARK_LOCAL.accent, DARK_LOCAL.accent_deep)
+    } else {
+        (BOLT, BOLT_DEEP)
+    }
+}
+
 /// Draw the bolt alone (no square) into `rect`.
 pub fn paint_bolt(painter: &Painter, rect: Rect) {
-    for (tri, color) in [(UPPER, BOLT), (LOWER, BOLT_DEEP)] {
+    let (upper, lower) = bolt_colors(local_look());
+    for (tri, color) in [(UPPER, upper), (LOWER, lower)] {
         let points = tri.iter().map(|p| place(rect, *p)).collect();
         painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
     }
@@ -104,6 +117,13 @@ mod tests {
     fn pixel(icon: &egui::IconData, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * icon.width + x) * 4) as usize;
         icon.rgba[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn the_bolt_is_orange_and_blue_for_a_local_model() {
+        assert_eq!(bolt_colors(false), (BOLT, BOLT_DEEP));
+        let (upper, lower) = bolt_colors(true);
+        assert!(upper.b() > upper.r() && lower.b() > lower.r());
     }
 
     #[test]

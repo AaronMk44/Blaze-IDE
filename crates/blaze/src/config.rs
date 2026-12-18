@@ -9,6 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use blaze_sessions::paths::same_path;
+
+use crate::engine::{DEFAULT_URL, LocalTarget};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -21,7 +23,48 @@ pub struct Config {
     /// SSH mode's saved servers. Passwords are never here (Windows Credential Manager).
     pub servers: Vec<Server>,
     pub snippets: Vec<Snippet>,
+    /// The local model sessions can run on instead of Claude.
+    #[serde(skip_serializing_if = "LocalModel::is_unset")]
+    pub local_model: LocalModel,
     pub ui: UiState,
+}
+
+/// A local model server (Ollama) and the model to use on it. Off while `model` is empty.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LocalModel {
+    /// The server's address; empty means Ollama on this computer.
+    pub url: String,
+    pub model: String,
+    /// Start local sessions in Claude Code's auto mode (`--permission-mode auto`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_mode: bool,
+    /// How many tokens the model reads at once (its context size), when known. Claude Code
+    /// is told, so it doesn't assume a million.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<u32>,
+}
+
+impl LocalModel {
+    /// Nothing worth saving.
+    pub fn is_unset(&self) -> bool {
+        self.url.trim().is_empty() && self.model.trim().is_empty()
+    }
+
+    /// Where a local session goes, when a model is set.
+    pub fn target(&self) -> Option<LocalTarget> {
+        let model = self.model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        let url = self.url.trim().trim_end_matches('/');
+        Some(LocalTarget {
+            url: if url.is_empty() { DEFAULT_URL } else { url }.to_owned(),
+            model: model.to_owned(),
+            auto_mode: self.auto_mode,
+            context: self.context,
+        })
+    }
 }
 
 /// A saved SSH server.
@@ -398,6 +441,51 @@ mod tests {
             },
         );
         c
+    }
+
+    #[test]
+    fn local_model_is_off_until_a_model_is_named() {
+        let mut local = LocalModel::default();
+        assert!(local.is_unset());
+        assert_eq!(local.target(), None);
+        local.url = "http://localhost:11434/".into();
+        assert_eq!(local.target(), None, "an address alone isn't enough");
+        local.model = " flint-1.1 ".into();
+        let target = local.target().unwrap();
+        assert_eq!(target.url, "http://localhost:11434");
+        assert_eq!(target.model, "flint-1.1");
+        local.url.clear();
+        assert_eq!(local.target().unwrap().url, DEFAULT_URL);
+        assert!(!local.target().unwrap().auto_mode);
+        local.auto_mode = true;
+        assert!(local.target().unwrap().auto_mode);
+        assert_eq!(local.target().unwrap().context, None);
+        local.context = Some(262_144);
+        assert_eq!(local.target().unwrap().context, Some(262_144));
+    }
+
+    #[test]
+    fn local_model_is_saved_only_when_set() {
+        let mut c = sample();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("local_model"), "{text}");
+        c.local_model.model = "flint-1.1".into();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("[local_model]"), "{text}");
+        assert!(!text.contains("auto_mode"), "off isn't written: {text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back, c);
+        c.local_model.auto_mode = true;
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("auto_mode = true"), "{text}");
+        assert!(!text.contains("context"), "unknown isn't written: {text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back, c);
+        c.local_model.context = Some(262_144);
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("context = 262144"), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back, c);
     }
 
     #[test]

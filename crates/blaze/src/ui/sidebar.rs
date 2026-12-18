@@ -28,6 +28,9 @@ pub fn show(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             brand(ui);
             mode_switch(app, ui, actions);
             totals(app, ui, actions);
+            if app.cfg.ui.mode == Mode::Code {
+                local_model_row(app, ui, actions);
+            }
             CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
                 if app.cfg.ui.mode == Mode::Ssh {
                     crate::ui::servers::list(app, ui, actions);
@@ -187,6 +190,50 @@ fn totals(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
                 footer_row(ui, &footer, actions);
             });
         });
+}
+
+/// "Local model: off" or the model's name, above the footer. Click opens the dialog.
+fn local_model_row(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let t = colors(ui);
+    let model = app.cfg.local_model.target().map(|target| target.model);
+    Panel::bottom("local_model")
+        .exact_size(26.0)
+        .frame(Frame::new().inner_margin(Margin::symmetric(16, 0)))
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let (text, color) = local_model_text(model.as_deref());
+                let color = if color { t.text_secondary } else { t.text_faint };
+                let width = ui.available_width();
+                let galley = one_line(ui, &text, ui_font(SMALL_SIZE), color, width);
+                let hover = match &model {
+                    Some(_) => {
+                        "Blaze asks whether each session runs on Claude or on this model. Click to change it."
+                    }
+                    None => {
+                        "Run sessions on a model on your own computer instead of Claude. Click to set one up."
+                    }
+                };
+                let button = egui::Label::new(galley)
+                    .selectable(false)
+                    .sense(Sense::click());
+                if ui
+                    .add(button)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    actions.push(Action::OpenLocalModel);
+                }
+            });
+        });
+}
+
+/// The row's text, and whether a model is set (drawn stronger).
+fn local_model_text(model: Option<&str>) -> (String, bool) {
+    match model {
+        Some(model) => (format!("Local model: {model}"), true),
+        None => ("Local model: off".to_owned(), false),
+    }
 }
 
 /// What the footer shows.
@@ -419,8 +466,12 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
         let new_width = 70.0;
         let search_width = ui.available_width() - new_width - 12.0 - ui.spacing().item_spacing.x;
         search_field(ui, &mut app.search, search_width);
-        let new =
-            accent_button(ui, "+ New").on_hover_text("Start a new Claude session in this project");
+        let hint = if app.cfg.local_model.target().is_some() {
+            "Start a new session in this project. Blaze asks whether it runs on Claude or on your local model."
+        } else {
+            "Start a new Claude session in this project"
+        };
+        let new = accent_button(ui, "+ New").on_hover_text(hint);
         if new.clicked() {
             actions.push(Action::NewSession);
         }
@@ -438,6 +489,7 @@ fn sessions(app: &mut App, ui: &mut Ui, actions: &mut Vec<Action>) {
             needs_you: l.needs_you(),
             started: l.started,
             title: &l.title,
+            local: l.local.as_ref().map(|t| t.model.as_str()),
         })
         .collect();
     let rows = session_rows(
@@ -547,10 +599,13 @@ fn session_row(ui: &mut Ui, row: &Row, selected: bool, actions: &mut Vec<Action>
         When::Started(at) => started(local(at)),
         When::LastActive(at) => session_when(local(at), local(SystemTime::now())),
     };
-    let meta = match &row.branch {
+    let mut meta = match &row.branch {
         Some(branch) => format!("{branch} · {when}"),
         None => when,
     };
+    if let Some(model) = &row.local {
+        meta = format!("{meta} · local: {model}");
+    }
     painter.galley(
         pos2(x, y + 1.0),
         one_line(ui, &meta, ui_font(SMALL_SIZE), t.text_faint, width),

@@ -6,6 +6,7 @@ use egui::{Align, CentralPanel, Frame, Layout, Margin, Panel, RichText, Sense, U
 
 use crate::app::{Action, App};
 use crate::config::Project;
+use crate::engine::{LastRun, last_run};
 use crate::files::listing::from_relative;
 use crate::files::project::root_text;
 use crate::theme::*;
@@ -80,10 +81,22 @@ fn header(app: &App, ui: &mut Ui, project: &Project, id: &str, actions: &mut Vec
         _ => "not running",
     };
     let short_id: String = id.chars().take(8).collect();
-    let sub = match branch {
+    let mut sub = match branch {
         Some(b) => format!("⎇ {b} · {short_id} · {mode}"),
         None => format!("{short_id} · {mode}"),
     };
+    // Where it runs, or what it last ran on when that wasn't Claude.
+    match live.filter(|l| l.running()) {
+        Some(l) => match &l.local {
+            Some(target) => sub.push_str(&format!(" · local model {}", target.model)),
+            None => sub.push_str(" · Claude"),
+        },
+        None => {
+            if let LastRun::Other(model) = last_run(meta.and_then(|m| m.model.as_deref())) {
+                sub.push_str(&format!(" · last ran on local model {model}"));
+            }
+        }
+    }
 
     Panel::top("session_header")
         .exact_size(52.0)
@@ -145,7 +158,8 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
                 ended_banner(ui, id, has_meta, app.live[i].term.exit_code(), actions);
             }
             let modal = app.modal_open();
-            let term = &mut app.live[i].term;
+            let live = &mut app.live[i];
+            let (term, words) = (&mut live.term, live.words.as_ref());
             let wants_focus = app.focus_terminal || ui.ctx().memory(|m| m.focused().is_none());
             if wants_focus
                 && !modal
@@ -168,6 +182,10 @@ fn body(app: &mut App, ui: &mut Ui, project: &Project, id: &str, actions: &mut V
                 && index.is_some()
             {
                 view = view.file_links(FileLinks { root, find: &find });
+            }
+            // A local model's terminal names the model where `claude` would name Claude.
+            if let Some(words) = words {
+                view = view.reword(words);
             }
             let response = view.show(ui);
 

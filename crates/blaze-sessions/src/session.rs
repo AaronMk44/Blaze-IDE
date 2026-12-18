@@ -46,6 +46,9 @@ pub struct SessionMeta {
     pub last_activity: SystemTime,
     /// File size in bytes.
     pub size: u64,
+    /// The model that wrote the latest reply we read (e.g. `claude-opus-5-5`, or the name of
+    /// a local model). None when no reply is in the parts of the file we read.
+    pub model: Option<String>,
 }
 
 impl SessionMeta {
@@ -140,6 +143,7 @@ pub fn read_session(path: &Path) -> io::Result<Option<SessionMeta>> {
         started_ms: acc.started_ms,
         last_activity: meta.modified()?,
         size,
+        model: acc.model,
     }))
 }
 
@@ -183,6 +187,7 @@ struct Collected {
     ai_title: Option<String>,
     custom_title: Option<String>,
     summary: Option<String>,
+    model: Option<String>,
 }
 
 impl Collected {
@@ -211,6 +216,9 @@ impl Collected {
             Some("user") if self.first_message.is_none() => {
                 self.first_message = typed_prompt(&rec);
             }
+            Some("assistant") if rec.is_sidechain != Some(true) => {
+                keep_latest(&mut self.model, reply_model(&rec));
+            }
             _ => {}
         }
     }
@@ -220,6 +228,17 @@ fn keep_latest(slot: &mut Option<String>, value: Option<String>) {
     if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
         *slot = Some(v);
     }
+}
+
+/// The model named in a reply. Replies Claude Code writes itself (`<synthetic>`, for an
+/// error or an interrupted turn) name no model.
+fn reply_model(rec: &Record<'_>) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        model: Option<String>,
+    }
+    let reply: Reply = serde_json::from_str(rec.message?.get()).ok()?;
+    reply.model.filter(|m| !m.starts_with('<'))
 }
 
 /// The first line of a prompt a person typed, or `None` for everything else: meta records,

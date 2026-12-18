@@ -5,9 +5,11 @@
 
 mod app;
 mod config;
+mod engine;
 mod files;
 mod git;
 mod launch;
+mod local_words;
 mod logo;
 mod memory;
 mod model;

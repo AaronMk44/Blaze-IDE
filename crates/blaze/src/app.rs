@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use blaze_sessions::{HistoryFolder, SessionMeta};
-use blaze_term::{TermFont, Terminal, TerminalOptions, TerminalView};
+use blaze_term::{Rewording, TermFont, Terminal, TerminalOptions, TerminalView};
 
 use crate::config::{self, Config, Mode, Project, Server};
+use crate::engine::{self, Engine, LastRun, LocalModelForm, LocalTarget, StartPrompt};
 use crate::files::project::ProjectFiles;
 use crate::git::state::{GitAction, RepoState};
 use crate::launch::{Launch, LaunchMode, find_claude};
@@ -30,6 +31,7 @@ use crate::workers::files::{
 };
 use crate::workers::folder_picker::FolderPicker;
 use crate::workers::git::{self as git_worker, GitWorker};
+use crate::workers::local_models::ModelLister;
 use crate::workers::ports::{self as ports_worker, PortsWorker};
 use crate::workers::preview::{PreviewWorker, Timing, this_program};
 use crate::workers::sessions::{self, Cmd, Detected, Detection, Event, FolderInfo, SessionWorker};
@@ -52,6 +54,10 @@ pub struct ProjectSessions {
 pub struct Live {
     pub project: String,
     pub launch: Launch,
+    /// The local model it runs on; none when it runs on Claude.
+    pub local: Option<LocalTarget>,
+    /// For a local model: what its terminal shows in place of Claude's own labels.
+    pub words: Option<Rewording>,
     /// Shown until the session file has a title.
     pub title: String,
     pub started: SystemTime,
@@ -175,6 +181,18 @@ pub enum Action {
     Fork(String),
     Stop(String),
     CopyId(String),
+    /// "Where should this session run?": the answer.
+    StartOn(Engine),
+    /// "Where should this session run?": don't start it.
+    CancelStart,
+    /// The Local model dialog.
+    OpenLocalModel,
+    CloseLocalModel,
+    /// Ask the server in the dialog which models it has.
+    FindLocalModels,
+    SaveLocalModel,
+    /// Stop offering a local model (the address is kept).
+    TurnOffLocalModel,
     DismissNotice,
     /// Files panel: open or close a folder in the tree.
     ToggleDir(PathBuf),
@@ -248,6 +266,10 @@ pub struct App {
     pub ssh: Vec<SshLive>,
     pub server_form: Option<ServerForm>,
     pub snippet_form: Option<SnippetForm>,
+    /// A session waiting for the answer to "where should it run?".
+    pub start_prompt: Option<StartPrompt>,
+    /// The Local model dialog, when open.
+    pub local_form: Option<LocalModelForm>,
     /// "Close Blaze?" is showing.
     pub close_prompt: bool,
     /// Give "Keep working" the keyboard on the next frame.
@@ -267,6 +289,8 @@ pub struct App {
     /// Runs the helper process that decodes previews.
     preview: PreviewWorker,
     picker: FolderPicker,
+    /// Lists a local server's models for the Local model dialog.
+    lister: ModelLister,
     /// Sends the title-bar theme again when winit drops it.
     title_bar: theme::TitleBar,
 }
@@ -317,6 +341,8 @@ impl App {
             ssh: Vec::new(),
             server_form: None,
             snippet_form: None,
+            start_prompt: None,
+            local_form: None,
             close_prompt: false,
             focus_keep_working: false,
             allow_close: false,
@@ -330,6 +356,7 @@ impl App {
             ports_worker: ports_worker::spawn(ctx.clone()),
             preview,
             picker: FolderPicker::default(),
+            lister: ModelLister::default(),
             title_bar: theme::TitleBar::default(),
         };
         app.track();
@@ -413,6 +440,15 @@ impl App {
     /// The session whose terminal is on screen.
     fn shown_session(&self) -> Option<&str> {
         self.selected_session(&self.active_project()?.id)
+    }
+
+    /// The session on screen is running on a local model (the window turns blue for it).
+    fn shown_runs_local(&self) -> bool {
+        self.cfg.ui.mode == Mode::Code
+            && self
+                .shown_session()
+                .and_then(|id| self.live_index(id))
+                .is_some_and(|i| self.live[i].running() && self.live[i].local.is_some())
     }
 
     pub fn last_activity(&self, project_id: &str) -> Option<SystemTime> {
@@ -677,6 +713,8 @@ impl App {
     /// Dev servers tab's "Stop …?".
     pub fn modal_open(&self) -> bool {
         self.close_prompt
+            || self.start_prompt.is_some()
+            || self.local_form.is_some()
             || self.ports.confirm.is_some()
             || self
                 .cfg
@@ -882,12 +920,12 @@ impl App {
                 if self.live_index(&session).is_some() {
                     self.focus_terminal = true;
                 } else {
-                    self.start(ctx, &project, Launch::resume(&session));
+                    self.request_start(ctx, &project, Launch::resume(&session));
                 }
             }
             Action::NewSession => {
                 if let Some(project) = self.cfg.ui.active_project.clone() {
-                    self.start(ctx, &project, Launch::new_session());
+                    self.request_start(ctx, &project, Launch::new_session());
                 }
             }
             Action::Resume(session) => {
@@ -901,13 +939,26 @@ impl App {
                     self.select_session(&project, &session);
                     self.focus_terminal = true;
                 } else {
-                    self.start(ctx, &project, Launch::resume(&session));
+                    self.request_start(ctx, &project, Launch::resume(&session));
                 }
             }
             Action::Fork(session) => {
                 if let Some(project) = self.cfg.ui.active_project.clone() {
-                    self.start(ctx, &project, Launch::fork(&session));
+                    self.request_start(ctx, &project, Launch::fork(&session));
                 }
+            }
+            Action::StartOn(engine) => self.answer_start(ctx, engine),
+            Action::CancelStart => self.start_prompt = None,
+            Action::OpenLocalModel => {
+                self.local_form = Some(LocalModelForm::new(&self.cfg.local_model));
+            }
+            Action::CloseLocalModel => self.local_form = None,
+            Action::FindLocalModels => self.find_local_models(ctx),
+            Action::SaveLocalModel => self.save_local_model(),
+            Action::TurnOffLocalModel => {
+                self.cfg.local_model.model.clear();
+                self.cfg_dirty = true;
+                self.local_form = None;
             }
             Action::Stop(session) => {
                 if let Some(i) = self.live_index(&session)
@@ -1358,8 +1409,129 @@ impl App {
         self.cfg_dirty = true;
     }
 
-    /// Start `claude` for a session in a new terminal and show it.
-    fn start(&mut self, ctx: &egui::Context, project_id: &str, launch: Launch) {
+    /// Start a session, or first ask where it should run. Nothing that could run in two
+    /// places is started without the answer, and neither is a resume or fork of a session
+    /// that last ran on a local model (see [`engine::must_ask`]).
+    fn request_start(&mut self, ctx: &egui::Context, project_id: &str, launch: Launch) {
+        let source = launch.source.as_deref();
+        let meta = source.and_then(|id| self.meta(project_id, id));
+        let mut last = engine::last_run(meta.and_then(|m| m.model.as_deref()));
+        // A session Blaze started on a local model may have no reply in its file yet.
+        if last == LastRun::Unknown
+            && let Some(i) = source.and_then(|id| self.live_index(id))
+            && let Some(target) = &self.live[i].local
+        {
+            last = LastRun::Other(target.model.clone());
+        }
+        let local_ready = self.cfg.local_model.target().is_some();
+        if !engine::must_ask(launch.mode, local_ready, &last) {
+            self.start(ctx, project_id, launch, None);
+            return;
+        }
+        if let Err(e) = &self.claude {
+            self.notice = Some(e.clone());
+            return;
+        }
+        let title = meta.map(|m| m.title.clone());
+        self.start_prompt = Some(StartPrompt {
+            project: project_id.to_owned(),
+            launch,
+            title,
+            last,
+        });
+    }
+
+    /// "Where should this session run?" was answered: start it there.
+    fn answer_start(&mut self, ctx: &egui::Context, engine: Engine) {
+        let Some(prompt) = self.start_prompt.take() else {
+            return;
+        };
+        let local = match engine {
+            Engine::Claude => None,
+            Engine::Local => match self.cfg.local_model.target() {
+                Some(target) => Some(target),
+                None => {
+                    // No local model is set up: keep the question and open the dialog.
+                    self.start_prompt = Some(prompt);
+                    self.local_form = Some(LocalModelForm::new(&self.cfg.local_model));
+                    return;
+                }
+            },
+        };
+        self.start(ctx, &prompt.project, prompt.launch, local);
+    }
+
+    fn find_local_models(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.local_form.as_mut() else {
+            return;
+        };
+        match engine::clean_url(&form.url) {
+            Ok(url) => {
+                form.error = None;
+                form.found = None;
+                form.asking = Some(url.clone());
+                self.lister.ask(ctx, url);
+            }
+            Err(e) => form.error = Some(e),
+        }
+    }
+
+    /// Take the server's list of models, if the dialog still waits for it.
+    fn poll_lister(&mut self) {
+        let Some((url, answer)) = self.lister.poll() else {
+            return;
+        };
+        let Some(form) = self.local_form.as_mut() else {
+            return;
+        };
+        if form.asking.as_deref() != Some(url.as_str()) {
+            return;
+        }
+        form.asking = None;
+        // A server with one model: fill it in, unless a name is typed already.
+        if let Ok(models) = &answer {
+            match models.as_slice() {
+                [only] if form.model.trim().is_empty() => form.pick(only),
+                _ => {
+                    // The model typed is on the server: take its context size if none is typed.
+                    let typed = form.model.trim();
+                    if form.context.trim().is_empty()
+                        && let Some(size) = models
+                            .iter()
+                            .find(|m| m.name == typed)
+                            .and_then(|m| m.context)
+                    {
+                        form.context = size.to_string();
+                    }
+                }
+            }
+        }
+        form.found = Some(answer);
+    }
+
+    fn save_local_model(&mut self) {
+        let Some(form) = self.local_form.as_mut() else {
+            return;
+        };
+        match form.check() {
+            Ok(local) => {
+                self.cfg.local_model = local;
+                self.cfg_dirty = true;
+                self.local_form = None;
+            }
+            Err(e) => form.error = Some(e),
+        }
+    }
+
+    /// Start `claude` for a session in a new terminal and show it: on the local model
+    /// `local`, or on Claude when there is none.
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        project_id: &str,
+        launch: Launch,
+        local: Option<LocalTarget>,
+    ) {
         let claude = match &self.claude {
             Ok(path) => path.clone(),
             Err(e) => {
@@ -1381,10 +1553,17 @@ impl App {
                 format!("Fork of {}", source.as_deref().unwrap_or("session"))
             }
         };
+        let mut args = launch.args();
+        let mut env = HashMap::new();
+        if let Some(target) = &local {
+            args.extend(target.args());
+            env = target.env();
+        }
         let options = TerminalOptions {
             program: Some(claude.to_string_lossy().into_owned()),
-            args: launch.args(),
+            args,
             cwd: Some(cwd.clone()),
+            env,
             ..Default::default()
         };
         match Terminal::spawn(ctx, options) {
@@ -1395,6 +1574,8 @@ impl App {
                 self.live.push(Live {
                     project: project_id.to_owned(),
                     launch,
+                    words: local.as_ref().map(crate::local_words::rewording),
+                    local,
                     title,
                     started: SystemTime::now(),
                     term,
@@ -1436,7 +1617,7 @@ impl App {
         let _ = self.worker.tx.send(Cmd::WatchHistory(false));
         self.track();
         if start_session {
-            self.start(ctx, &id, Launch::new_session());
+            self.request_start(ctx, &id, Launch::new_session());
         }
     }
 
@@ -1474,11 +1655,13 @@ impl eframe::App for App {
         self.tick_git(&ctx);
         self.tick_ports(&ctx);
         self.poll_picker();
+        self.poll_lister();
         self.tick_detect(&ctx);
         self.tick_stoppers(&ctx);
         self.tick_needs_you(&ctx);
         self.hold_close(&ctx);
         self.handle_shortcuts(&ctx);
+        theme::set_local_look(&ctx, self.shown_runs_local());
         let (system, focused) = (ctx.system_theme(), ctx.input(|i| i.focused));
         if let Some(theme) = self.title_bar.update(self.cfg.ui.theme, system, focused) {
             ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
@@ -1496,6 +1679,14 @@ impl eframe::App for App {
         ui::server_form::show(self, &ctx, &mut actions);
         ui::snippet_form::show(self, &ctx, &mut actions);
         ui::close_prompt::show(self, &ctx, &mut actions);
+        if !self.close_prompt {
+            // The dialog is opened from the question too, and then shows in its place.
+            if self.local_form.is_some() {
+                ui::local_model_form::show(self, &ctx, &mut actions);
+            } else if self.start_prompt.is_some() {
+                ui::start_prompt::show(self, &ctx, &mut actions);
+            }
+        }
         if !self.close_prompt
             && let Some(id) = self.cfg.ui.active_project.clone()
             && let Some(confirm) = self

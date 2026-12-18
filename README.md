@@ -91,6 +91,58 @@ they do in a terminal.
 - The tab stays current on its own: commits, pulls and switches Claude makes in its terminal
   show up within about a second.
 
+### Local models
+
+A session can run on a model on your own computer instead of Claude. Blaze still starts
+Claude Code; it points it at a local model server ([Ollama](https://ollama.com)) for that
+session only, so nothing in it is sent to Anthropic.
+
+- **Set it up.** Click `Local model: off` above the footer. The address is filled in for
+  Ollama on this computer; `Find models` lists what the server has (download one first, for
+  example `ollama pull flint-1.1`). `Turn off` in the same dialog stops offering it.
+- **Blaze asks every time.** With a local model set up, every new session, resume and fork
+  first asks where it should run: `Claude` or `Local model`. Nothing is picked for you: no
+  button has the keyboard and Enter does nothing. `C` picks Claude, `L` picks the local
+  model, `Esc` starts nothing.
+- **Resuming is never automatic.** The question says what the session last ran on. A session
+  that ran on a local model is never resumed or forked without asking, even after the local
+  model is turned off, because resuming it on Claude sends its whole conversation to
+  Anthropic. The dialog says so before you choose.
+- **Auto mode.** Tick `Start local sessions in auto mode` in the dialog and local sessions
+  start with `--permission-mode auto`: Claude Code runs commands and edits without asking
+  each time. The local model itself judges which steps are safe, and it is a weaker judge
+  than Claude, so use it in folders where a wrong step can be undone. Sessions on Claude
+  are not changed by this.
+- **You can see where each one runs.** While the session on screen is running on a local
+  model, everything orange in Blaze turns blue (the logo, buttons, links, highlights, the
+  "needs you" marks, code keywords); on Claude it is its usual orange. What Claude Code
+  draws inside the terminal keeps its own colors, and so does the window icon.
+  A running session's header also ends in `Claude` or `local model <name>`, and sessions on
+  a local model are marked `local: <name>` in the list.
+- **The terminal names the local model, not Claude.** A local session still runs through
+  Claude Code, which would name Claude on its start screen, in its hints and in its
+  questions. Blaze shows those in other words: the start screen reads `Local model` with the
+  model's name, where it runs and how much it reads at once; `Claude` becomes the model's
+  name (`Auto mode lets flint-1.1 handle permission prompts…`) and `Claude Code` becomes
+  `this tool`; Claude's mascot is not drawn. Only the picture changes: what you type, what
+  the model writes and what commands print are shown exactly as they are, and copying text
+  gives the original words. A few things still say Claude: web addresses, the word
+  `Anthropic`, and a phrase that is split across two lines.
+- **Context size.** The dialog's `Context size (tokens)` is how much the model reads at
+  once; `Find models` fills it in from the server. Blaze passes it to Claude Code
+  (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`), which otherwise assumes a million tokens, says so on
+  its start screen, and tidies up a long conversation too late.
+- With no local model set up, and for sessions that only ever ran on Claude, nothing changes:
+  Blaze starts `claude` straight away.
+- Blaze tells the two apart by the model named in the session's latest reply. A session with
+  no reply yet has nothing to go by, and counts as a Claude session once the local model is
+  turned off.
+- If Claude Code's own settings files set `ANTHROPIC_BASE_URL` in an `env` block, that wins
+  over what Blaze passes. Blaze also passes the local model's name, so such a session fails
+  with an unknown-model error instead of quietly running on Claude.
+- A local model is slower and weaker than Claude, cannot read images, and only some of
+  Claude Code's tools work fully through Ollama.
+
 ### SSH mode
 
 The `Code | SSH` switch under the Blaze name swaps the window to your servers. Code is
@@ -152,6 +204,7 @@ GitHub release.
 Settings live in `config.toml` in your config folder (`%APPDATA%\blaze\` on Windows,
 `~/.config/blaze/` on Linux, `~/Library/Application Support/blaze/` on macOS). Set `BLAZE_CONFIG`
 to use another file. If `claude` isn't on your PATH, set `claude_path = "..."` in that file.
+The local model is the `[local_model]` table there (`url`, `model`, `auto_mode` and `context`); the dialog writes it.
 Blaze writes only this file. It reads `~/.claude/projects` but never writes there.
 
 ## Install on Windows

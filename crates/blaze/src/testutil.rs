@@ -60,6 +60,16 @@ pub fn in_process_helper() -> (
 /// Draw `f` in an 800×600 window using `preference` (fonts and Blaze's styles installed)
 /// and return every painted shape.
 pub fn shapes(preference: egui::ThemePreference, f: impl FnMut(&mut egui::Ui)) -> Vec<egui::Shape> {
+    shapes_on_frame(1, preference, f)
+}
+
+/// Like [`shapes`], after drawing `f` `frames` times: a dialog measures itself on its first
+/// frame and only paints from the second.
+pub fn shapes_on_frame(
+    frames: usize,
+    preference: egui::ThemePreference,
+    mut f: impl FnMut(&mut egui::Ui),
+) -> Vec<egui::Shape> {
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
     crate::theme::apply_style(&ctx, preference);
@@ -72,7 +82,10 @@ pub fn shapes(preference: egui::ThemePreference, f: impl FnMut(&mut egui::Ui)) -
     };
     // The fonts take effect from the next frame.
     ctx.run_ui(input(), |_| {}).textures_delta.clear();
-    let mut output = ctx.run_ui(input(), f);
+    for _ in 1..frames {
+        ctx.run_ui(input(), &mut f).textures_delta.clear();
+    }
+    let mut output = ctx.run_ui(input(), &mut f);
     output.textures_delta.clear(); // no painter here
     output.shapes.into_iter().map(|s| s.shape).collect()
 }

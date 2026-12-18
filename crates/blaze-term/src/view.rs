@@ -20,6 +20,7 @@ use crate::colors::{dim, dim_color};
 use crate::fonts::TermFont;
 use crate::input::{self, MouseAction, MouseButton};
 use crate::links::{FileLinks, Found, LinkTarget, link_at, osc8_target};
+use crate::reword::{Rewording, Slot};
 use crate::rows;
 use crate::terminal::Terminal;
 
@@ -96,6 +97,7 @@ pub struct TerminalView<'a> {
     terminal: &'a mut Terminal,
     font: &'a TermFont,
     files: Option<FileLinks<'a>>,
+    words: Option<&'a Rewording>,
 }
 
 impl<'a> TerminalView<'a> {
@@ -104,7 +106,15 @@ impl<'a> TerminalView<'a> {
             terminal,
             font,
             files: None,
+            words: None,
         }
+    }
+
+    /// Show some of the program's phrases in other words. Only what is drawn changes:
+    /// copying, links and [`Terminal::screen_text`] still see what the program printed.
+    pub fn reword(mut self, words: &'a Rewording) -> Self {
+        self.words = Some(words);
+        self
     }
 
     /// Let Ctrl+click open paths to the project's files too, not only web links.
@@ -124,6 +134,7 @@ impl<'a> TerminalView<'a> {
             terminal,
             font,
             files,
+            words,
         } = self;
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
@@ -196,7 +207,7 @@ impl<'a> TerminalView<'a> {
 
         // ---- Draw ----
         let painter = ui.painter_at(rect);
-        draw(&painter, terminal, font, &grid, focused, ppp, row_h);
+        draw(&painter, terminal, font, &grid, focused, ppp, row_h, words);
         draw_link_underline(&painter, terminal, &grid);
 
         // ---- Context menu (only when the program isn't using the mouse) ----
@@ -674,7 +685,52 @@ fn scroll_wheel(
     }
 }
 
+/// Swap the phrases of `words` on the rows it doesn't leave alone.
+fn reword_rows(cells: &mut [SnapCell], cols: usize, words: &Rewording) {
+    if cols == 0 {
+        return;
+    }
+    // One character per cell: an empty cell reads as a space, and the second half of a
+    // wide character as something that is neither a space nor a letter.
+    let seen = |cell: &SnapCell| match cell.c {
+        _ if cell.spacer => '\u{1}',
+        '\0' => ' ',
+        c => c,
+    };
+    let heads = cells.chunks(cols).map(|line| {
+        let second = line.get(1).map_or(' ', seen);
+        let blank = line.iter().all(|cell| seen(cell) == ' ');
+        (seen(&line[0]), second, blank)
+    });
+    let alone = words.left_alone(heads);
+    let mut text = Vec::with_capacity(cols);
+    for (line, alone) in cells.chunks_mut(cols).zip(alone) {
+        if alone {
+            continue;
+        }
+        text.clear();
+        text.extend(line.iter().map(seen));
+        let Some(slots) = words.row(&text) else {
+            continue;
+        };
+        let old = line.to_vec();
+        for (cell, slot) in line.iter_mut().zip(slots) {
+            *cell = match slot {
+                Slot::Keep(col) => old[col].clone(),
+                Slot::Put(c, col) => SnapCell {
+                    c,
+                    extra: None,
+                    wide: false,
+                    spacer: false,
+                    ..old[col].clone()
+                },
+            };
+        }
+    }
+}
+
 /// Copy the visible cells out of the terminal (short lock), then draw them.
+#[allow(clippy::too_many_arguments)]
 fn draw(
     painter: &Painter,
     terminal: &mut Terminal,
@@ -683,6 +739,7 @@ fn draw(
     focused: bool,
     ppp: f32,
     row_h: f32,
+    words: Option<&Rewording>,
 ) {
     let (cols, rows) = (grid.cols, grid.rows);
     let palette = terminal.palette().clone();
@@ -749,6 +806,10 @@ fn draw(
                 spacer: flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
             };
         }
+    }
+
+    if let Some(words) = words {
+        reword_rows(&mut cells, cols, words);
     }
 
     // A focused block cursor is drawn as inverted cell colors.
@@ -948,9 +1009,47 @@ impl TextRun {
 mod tests {
     use super::*;
     use crate::links::LinkTarget;
+    use crate::reword::Reword;
     use crate::terminal::TerminalOptions;
     use alacritty_terminal::vte::ansi::Processor;
     use egui::{RawInput, Vec2};
+
+    #[test]
+    fn reworded_cells_take_the_style_of_the_phrase_and_wide_characters_stay_whole() {
+        let words = Rewording {
+            rules: vec![Reword::new("Tool", "Big kit")],
+            keep: vec!['>'],
+        };
+        let row = |text: &str| -> Vec<SnapCell> {
+            text.chars()
+                .map(|c| SnapCell {
+                    c,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        // Two rows of 14 cells: a label with a wide character, then a message.
+        let mut cells = row("* 界  Tool x   ");
+        cells[2].wide = true;
+        cells[3].spacer = true;
+        for cell in &mut cells[5..9] {
+            cell.fg = Color32::RED;
+            cell.bold = true;
+        }
+        cells.extend(row("> Tool x      "));
+        reword_rows(&mut cells, 14, &words);
+
+        let text = |cells: &[SnapCell]| cells.iter().map(|c| c.c).collect::<String>();
+        assert_eq!(text(&cells[..14]), "* 界  Big kit x");
+        assert!(cells[2].wide && cells[3].spacer);
+        assert!(cells[5..12].iter().all(|c| c.fg == Color32::RED && c.bold));
+        assert!(!cells[4].bold && !cells[12].bold && !cells[13].bold);
+        assert_eq!(
+            text(&cells[14..]),
+            "> Tool x      ",
+            "a message is left alone"
+        );
+    }
 
     const CTRL: Modifiers = Modifiers {
         alt: false,

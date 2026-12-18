@@ -1,6 +1,7 @@
 //! Colors (a dark and a light set), fonts and egui style (BLAZE_SPEC.md §6).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use blaze_term::{FontBytes, TermFont};
 use egui::{
@@ -104,9 +105,40 @@ impl TitleBar {
 pub fn apply_style(ctx: &egui::Context, preference: egui::ThemePreference) {
     // Ctrl+Minus / Ctrl+Plus must reach the terminal, not zoom the window.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    ctx.style_mut_of(Theme::Dark, |s| style(s, &DARK));
-    ctx.style_mut_of(Theme::Light, |s| style(s, &LIGHT));
+    apply_sets(ctx, local_look());
     ctx.set_theme(preference);
+}
+
+/// Blaze is blue instead of orange: the session on screen runs on a local model.
+static LOCAL_LOOK: AtomicBool = AtomicBool::new(false);
+
+pub fn local_look() -> bool {
+    LOCAL_LOOK.load(Ordering::Relaxed)
+}
+
+/// Turn the blue look on while the session on screen runs on a local model, and off again
+/// for anything else, so the window itself says where what you type goes.
+pub fn set_local_look(ctx: &egui::Context, on: bool) {
+    if LOCAL_LOOK.swap(on, Ordering::Relaxed) != on {
+        apply_sets(ctx, on);
+        ctx.request_repaint();
+    }
+}
+
+/// Build egui's dark and light styles from the orange sets, or from the blue ones.
+fn apply_sets(ctx: &egui::Context, local: bool) {
+    ctx.style_mut_of(Theme::Dark, |s| style(s, palette(true, local)));
+    ctx.style_mut_of(Theme::Light, |s| style(s, palette(false, local)));
+}
+
+/// The color set for a theme, in the usual look or the local-model one.
+pub fn palette(dark: bool, local: bool) -> &'static Colors {
+    match (dark, local) {
+        (true, false) => &DARK,
+        (false, false) => &LIGHT,
+        (true, true) => &DARK_LOCAL,
+        (false, true) => &LIGHT_LOCAL,
+    }
 }
 
 fn style(style: &mut Style, c: &Colors) {
@@ -324,13 +356,37 @@ pub const LIGHT: Colors = Colors {
     page_note: Color32::from_gray(90),
 };
 
+/// The dark look while the session on screen runs on a local model: blue everywhere Blaze
+/// is orange (buttons and links, the "needs you" marks, keywords and numbers in code).
+pub const DARK_LOCAL: Colors = Colors {
+    accent: hex(0x6AA5F2),
+    accent_deep: hex(0x4A84D6),
+    on_accent: hex(0x0C1626),
+    needs_you: hex(0x6AA5F2),
+    code_keyword: hex(0x6AA5F2),
+    // Teal, to stay apart from keywords and from the blue of types.
+    code_number: hex(0x5CC6D0),
+    ..DARK
+};
+
+/// The light look for a local model; the blues are deep enough to read on white.
+pub const LIGHT_LOCAL: Colors = Colors {
+    accent: hex(0x1F5FB8),
+    accent_deep: hex(0x174A94),
+    on_accent: hex(0xFFFFFF),
+    needs_you: hex(0x1F5FB8),
+    code_keyword: hex(0x1F5FB8),
+    code_number: hex(0x0E6F86),
+    ..LIGHT
+};
+
 /// The set for `ui`: dark or light, by its style.
 pub fn colors(ui: &egui::Ui) -> &'static Colors {
     colors_of(ui.visuals().dark_mode)
 }
 
 pub fn colors_of(dark: bool) -> &'static Colors {
-    if dark { &DARK } else { &LIGHT }
+    palette(dark, local_look())
 }
 
 /// Give `ui` (and everything inside it) the dark style, whatever the window's theme.
@@ -430,6 +486,64 @@ mod tests {
             assert!(contrast(c, l.bg_panel) >= 3.0, "{name}");
         }
         assert!(contrast(l.on_accent, l.accent) >= 4.5, "on_accent");
+    }
+
+    #[test]
+    fn the_local_look_turns_every_orange_blue_and_nothing_else() {
+        for (usual, local) in [(DARK, DARK_LOCAL), (LIGHT, LIGHT_LOCAL)] {
+            // Every color that is orange in the usual look.
+            for (name, was, now) in [
+                ("accent", usual.accent, local.accent),
+                ("accent_deep", usual.accent_deep, local.accent_deep),
+                ("needs_you", usual.needs_you, local.needs_you),
+                ("code_keyword", usual.code_keyword, local.code_keyword),
+                ("code_number", usual.code_number, local.code_number),
+            ] {
+                assert!(was.r() > was.b(), "{name} was orange");
+                assert!(now.b() > now.r(), "{name} is blue now");
+            }
+            let the_rest = Colors {
+                accent: usual.accent,
+                accent_deep: usual.accent_deep,
+                on_accent: usual.on_accent,
+                needs_you: usual.needs_you,
+                code_keyword: usual.code_keyword,
+                code_number: usual.code_number,
+                ..local
+            };
+            assert_eq!(the_rest, usual);
+            // Readable: code on a panel, marks and links, and text on an accent button.
+            assert!(contrast(local.code_keyword, local.bg_panel) >= 4.5);
+            assert!(contrast(local.code_number, local.bg_panel) >= 4.5);
+            assert!(contrast(local.accent, local.bg_panel) >= 3.0);
+            assert!(contrast(local.needs_you, local.bg_panel) >= 3.0);
+            assert!(contrast(local.on_accent, local.accent) >= 4.5);
+        }
+        assert_eq!(palette(true, false), &DARK);
+        assert_eq!(palette(false, false), &LIGHT);
+        assert_eq!(palette(true, true), &DARK_LOCAL);
+        assert_eq!(palette(false, true), &LIGHT_LOCAL);
+    }
+
+    #[test]
+    fn the_local_look_builds_both_styles_from_the_blue_sets() {
+        // `apply_sets`, not `set_local_look`: the switch is shared by the whole program,
+        // and other tests draw with the usual look at the same time.
+        let ctx = egui::Context::default();
+        apply_sets(&ctx, true);
+        assert_eq!(
+            ctx.style_of(Theme::Dark).visuals.hyperlink_color,
+            DARK_LOCAL.accent
+        );
+        assert_eq!(
+            ctx.style_of(Theme::Light).visuals.hyperlink_color,
+            LIGHT_LOCAL.accent
+        );
+        apply_sets(&ctx, false);
+        assert_eq!(
+            ctx.style_of(Theme::Dark).visuals.hyperlink_color,
+            DARK.accent
+        );
     }
 
     #[test]

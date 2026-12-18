@@ -174,3 +174,44 @@ fn matches_searches_title_and_first_message_ignoring_case() {
     assert!(s.matches(""));
     assert!(!s.matches("login"));
 }
+
+#[test]
+fn model_is_the_one_named_in_the_latest_reply() {
+    assert_eq!(
+        read("ai_title.jsonl").model.as_deref(),
+        Some("claude-opus-5-5")
+    );
+    // No reply in the file.
+    assert_eq!(read("custom_title.jsonl").model, None);
+}
+
+#[test]
+fn model_skips_subagent_replies_and_the_ones_claude_code_writes_itself() {
+    let dir = TempDir::new("model");
+    let body = [
+        line(serde_json::json!({
+            "type": "user", "message": {"role": "user", "content": "Fix the build"},
+            "timestamp": "2026-12-05T09:00:00.000Z", "cwd": r"C:\work\x", "sessionId": "s"
+        })),
+        line(serde_json::json!({
+            "type": "assistant", "message": {"role": "assistant", "model": "claude-opus-5-5", "content": []}
+        })),
+        line(serde_json::json!({
+            "type": "assistant", "message": {"role": "assistant", "model": "flint-1.1", "content": []}
+        })),
+        line(serde_json::json!({
+            "type": "assistant", "isSidechain": true,
+            "message": {"role": "assistant", "model": "claude-haiku-5-5", "content": []}
+        })),
+        line(serde_json::json!({
+            "type": "assistant", "message": {"role": "assistant", "model": "<synthetic>", "content": []}
+        })),
+    ]
+    .join("\n");
+    let file = dir.path().join("mixed.jsonl");
+    std::fs::write(&file, body).unwrap();
+    assert_eq!(
+        read_session(&file).unwrap().unwrap().model.as_deref(),
+        Some("flint-1.1")
+    );
+}

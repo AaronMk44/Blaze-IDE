@@ -4,6 +4,8 @@ use std::time::SystemTime;
 
 use blaze_sessions::SessionMeta;
 
+use crate::engine::{LastRun, last_run};
+
 /// A live terminal, as far as the session list cares.
 #[derive(Clone, Copy, Debug)]
 pub struct LiveRef<'a> {
@@ -14,6 +16,8 @@ pub struct LiveRef<'a> {
     pub started: SystemTime,
     /// Shown until the session file has a title ("New session", "Fork of …").
     pub title: &'a str,
+    /// The local model it runs on; none when it runs on Claude.
+    pub local: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +38,8 @@ pub struct Row {
     pub when: When,
     pub running: bool,
     pub needs_you: bool,
+    /// The local model it runs on (running) or last ran on (earlier); none for Claude.
+    pub local: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +72,7 @@ pub fn session_rows(
                 when: When::Started(l.started),
                 running: true,
                 needs_you: l.needs_you,
+                local: l.local.map(str::to_owned),
             },
             Some(_) => continue,
             None if q.is_empty() || l.title.to_lowercase().contains(&q) => Row {
@@ -76,6 +83,7 @@ pub fn session_rows(
                 when: When::Started(l.started),
                 running: true,
                 needs_you: l.needs_you,
+                local: l.local.map(str::to_owned),
             },
             None => continue,
         };
@@ -94,6 +102,10 @@ pub fn session_rows(
             when: When::LastActive(s.last_activity),
             running: false,
             needs_you: false,
+            local: match last_run(s.model.as_deref()) {
+                LastRun::Other(model) => Some(model),
+                LastRun::Claude | LastRun::Unknown => None,
+            },
         })
         .collect();
 
@@ -137,6 +149,7 @@ mod tests {
             started_ms: None,
             last_activity: ago(mins_ago),
             size: 100,
+            model: None,
         }
     }
 
@@ -171,6 +184,7 @@ mod tests {
             needs_you: false,
             started,
             title: "ignored",
+            local: None,
         }];
         let rows = session_rows(&s, &live, "", None);
         assert_eq!(ids(&rows.running), ["a"]);
@@ -192,6 +206,7 @@ mod tests {
                 needs_you: true,
                 started: ago(3),
                 title: "",
+                local: None,
             },
             LiveRef {
                 id: "n",
@@ -199,6 +214,7 @@ mod tests {
                 needs_you: true,
                 started: ago(0),
                 title: "New session",
+                local: None,
             },
         ];
         let rows = session_rows(&s, &live, "", None);
@@ -213,6 +229,7 @@ mod tests {
             needs_you: false,
             started: ago(0),
             title: "New session",
+            local: None,
         }];
         let rows = session_rows(&[], &live, "", Some("dev"));
         assert_eq!(rows.running[0].title, "New session");
@@ -230,6 +247,7 @@ mod tests {
                 needs_you: false,
                 started: ago(5),
                 title: "x",
+                local: None,
             },
             LiveRef {
                 id: "gone",
@@ -237,6 +255,7 @@ mod tests {
                 needs_you: false,
                 started: ago(5),
                 title: "New session",
+                local: None,
             },
         ];
         let rows = session_rows(&s, &live, "", None);
@@ -254,6 +273,7 @@ mod tests {
                 needs_you: false,
                 started: ago(30),
                 title: "Old",
+                local: None,
             },
             LiveRef {
                 id: "new",
@@ -261,6 +281,7 @@ mod tests {
                 needs_you: false,
                 started: ago(1),
                 title: "New",
+                local: None,
             },
         ];
         let rows = session_rows(&[], &live, "", None);
@@ -280,6 +301,7 @@ mod tests {
                 needs_you: false,
                 started: ago(1),
                 title: "",
+                local: None,
             },
             LiveRef {
                 id: "n",
@@ -287,6 +309,7 @@ mod tests {
                 needs_you: false,
                 started: ago(0),
                 title: "New session",
+                local: None,
             },
         ];
         let rows = session_rows(&s, &live, "SQLX", None);
@@ -297,5 +320,28 @@ mod tests {
         assert_eq!(ids(&rows.earlier), ["b"]);
         let rows = session_rows(&s, &live, "new sess", None);
         assert_eq!(ids(&rows.running), ["n"]);
+    }
+
+    #[test]
+    fn rows_name_the_local_model() {
+        let mut ran_local = meta("a", "A", "a", 5);
+        ran_local.model = Some("flint-1.1".into());
+        let mut ran_claude = meta("b", "B", "b", 6);
+        ran_claude.model = Some("claude-opus-5-5".into());
+        let s = [ran_local, ran_claude, meta("c", "C", "c", 7)];
+        // "c" runs on a local model now; its file has no reply yet.
+        let live = [LiveRef {
+            id: "c",
+            running: true,
+            needs_you: false,
+            started: ago(1),
+            title: "ignored",
+            local: Some("qwen3-coder"),
+        }];
+        let rows = session_rows(&s, &live, "", None);
+        assert_eq!(rows.running[0].local.as_deref(), Some("qwen3-coder"));
+        assert_eq!(ids(&rows.earlier), ["a", "b"]);
+        assert_eq!(rows.earlier[0].local.as_deref(), Some("flint-1.1"));
+        assert_eq!(rows.earlier[1].local, None);
     }
 }
