@@ -226,7 +226,11 @@ for the Code side.
 [Releases](../../releases) have builds for Windows (x64),
 macOS (Apple silicon and Intel) and Linux (x64). You still need Claude Code installed.
 The builds are not signed: Windows SmartScreen may warn the first time, and on macOS run
-`xattr -d com.apple.quarantine blaze` once (or right-click → Open).
+`xattr -dr com.apple.quarantine /Applications/Blaze.app` once after dragging Blaze from the
+disk image to Applications (or allow it under System Settings → Privacy & Security).
+
+To build the macOS app yourself, run `bash build-macos.sh` on a Mac (add
+`x86_64-apple-darwin` for Intel). It writes `dist/blaze-<version>-macos-arm64.dmg`.
 
 The CI and Release workflows only run when started by hand (Actions tab → Run workflow),
 never on push. Run Release on a tag like `v0.1.0` to build all four and attach them to a
